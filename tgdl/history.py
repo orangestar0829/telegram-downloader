@@ -17,6 +17,15 @@ _DEFAULT_BUSY_TIMEOUT_MS = 30_000
 _REALTIME_BUSY_TIMEOUT_MS = 25
 _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
+_MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
+_MEDIA_ALTERNATE_SECONDS = 90
+_MEDIA_NOT_READY = """
+    AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
+         WHERE r.peer_id={peer} AND r.message_id={message}
+           AND (r.retry_after IS NULL OR (r.retry_after>?
+               AND NOT (r.fallback_until>? AND r.fallback_from<>?
+                        AND r.fallback_token IS NULL))))
+"""
 
 def default_history_path() -> Path:
     """Use the portable data folder, or the installed user's writable data."""
@@ -37,6 +46,19 @@ class PendingMedia:
 class UnreadableRetry:
     misses: int
     delay_seconds: int | None
+
+
+@dataclass(frozen=True)
+class MediaRetry:
+    rounds: int
+    delay_seconds: int | None
+    alternate_window: bool = False
+
+    def text(self) -> str:
+        if self.delay_seconds is None:
+            return "已停止自动重试，可在「下载重试」手动重试"
+        delay = f"{self.delay_seconds // 3600} 小时后重试"
+        return "允许已配置的备用账号尝试一次，否则 " + delay if self.alternate_window else delay
 
 
 class DownloadHistory:
@@ -176,6 +198,16 @@ class DownloadHistory:
                     CHECK ((misses = {_UNREADABLE_LIMIT} AND retry_after IS NULL)
                         OR (misses < {_UNREADABLE_LIMIT} AND retry_after IS NOT NULL)),
                     PRIMARY KEY (account_id, peer_id, message_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS media_timeout_retry (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    rounds INTEGER NOT NULL, retry_after REAL,
+                    fallback_until REAL NOT NULL DEFAULT 0,
+                    fallback_from TEXT NOT NULL DEFAULT '',
+                    fallback_token TEXT,
+                    PRIMARY KEY(peer_id, message_id)
                 )"""
             )
             self._connection.execute(
@@ -442,9 +474,10 @@ class DownloadHistory:
                    AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
+                   {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (target, realtime, realtime, selected, selected, now, account_id, now,
-                 account_id, now, limit),
+                 account_id, now, now, now, account_id, limit),
             )]
 
     def pending_for_peer(self, peer_id: int, *, account_id: str,
@@ -475,9 +508,10 @@ class DownloadHistory:
                    AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
+                   {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (peer_id, realtime, realtime, selected, selected, now, account_id, now,
-                 account_id, now, limit),
+                 account_id, now, now, now, account_id, limit),
             )]
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
@@ -490,7 +524,7 @@ class DownloadHistory:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             result = self._connection.execute(
-                """INSERT INTO download_claims(peer_id,message_id,account_id,expires_at,claim_token)
+                f"""INSERT INTO download_claims(peer_id,message_id,account_id,expires_at,claim_token)
                    SELECT ?,?,?,?,? WHERE
                      EXISTS (SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?
                              AND NOT (peer_id>0 AND target=('-'||peer_id)))
@@ -502,6 +536,7 @@ class DownloadHistory:
                      AND NOT EXISTS (SELECT 1 FROM account_unreadable_media
                                      WHERE account_id=? AND peer_id=? AND message_id=?
                                        AND (retry_after IS NULL OR retry_after>?))
+                     {_MEDIA_NOT_READY.format(peer="?", message="?")}
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
                      claim_token=excluded.claim_token
@@ -509,7 +544,8 @@ class DownloadHistory:
                 (peer_id, message_id, account_id, now + ttl, token,
                  peer_id, message_id, peer_id, message_id,
                  account_id, peer_id, message_id, now,
-                 account_id, peer_id, message_id, now, now),
+                 account_id, peer_id, message_id, now,
+                 peer_id, message_id, now, now, account_id, now),
             )
             return token if result.rowcount == 1 else None
 
@@ -552,6 +588,79 @@ class DownloadHistory:
                     (account_id, peer_id, message_id, now + cooldown),
                 )
             return owned
+
+    def is_media_alternate(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self._lock:
+            return self._connection.execute(
+                """SELECT 1 FROM media_timeout_retry WHERE peer_id=? AND message_id=?
+                   AND retry_after>?""", (peer_id, message_id, now),
+            ).fetchone() is not None
+
+    def begin_media_alternate(self, account_id: str, peer_id: int, message_id: int, *,
+                              token: str, now: float | None = None) -> bool:
+        """Spend the one alternate attempt only after reading eligible metadata."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
+                return False
+            return self._connection.execute(
+                """UPDATE media_timeout_retry SET fallback_token=?
+                   WHERE peer_id=? AND message_id=? AND retry_after>?
+                     AND fallback_until>? AND fallback_from<>? AND fallback_token IS NULL""",
+                (token, peer_id, message_id, now, now, account_id),
+            ).rowcount == 1
+
+    def finish_media_timeout(self, account_id: str, peer_id: int, message_id: int, *,
+                             token: str, now: float | None = None) -> MediaRetry | None:
+        key = (peer_id, message_id)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            if not self._release_claim_locked(account_id, peer_id, message_id, token, now):
+                return None
+            previous = self._connection.execute(
+                "SELECT rounds,fallback_token FROM media_timeout_retry WHERE peer_id=? AND message_id=?",
+                key,
+            ).fetchone()
+            if previous is not None and previous[1] == token:
+                rounds = previous[0]  # The alternate is part of the first round.
+            else:
+                rounds = min((previous[0] if previous else 0) + 1, len(_MEDIA_RETRY_SECONDS) + 1)
+            delay = _MEDIA_RETRY_SECONDS[rounds - 1] if rounds <= len(_MEDIA_RETRY_SECONDS) else None
+            # Account-private basic chats never have a usable alternate.
+            alternate = previous is None and peer_id > 0
+            self._connection.execute(
+                """INSERT INTO media_timeout_retry
+                   (peer_id,message_id,rounds,retry_after,fallback_until,fallback_from)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(peer_id,message_id) DO UPDATE SET
+                   rounds=excluded.rounds,retry_after=excluded.retry_after,
+                   fallback_until=excluded.fallback_until,fallback_from=excluded.fallback_from,
+                   fallback_token=NULL""",
+                (*key, rounds, None if delay is None else now + delay,
+                 now + _MEDIA_ALTERNATE_SECONDS if alternate else 0, account_id if alternate else ""),
+            )
+            return MediaRetry(rounds, delay, alternate)
+
+    def stopped_media_downloads(self, limit: int = 200) -> list[PendingMedia]:
+        with self._lock:
+            return [PendingMedia(*row) for row in self._connection.execute(
+                """SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
+                   FROM media_timeout_retry r JOIN pending_media p USING(peer_id,message_id)
+                   WHERE r.retry_after IS NULL ORDER BY p.rowid DESC LIMIT ?""", (limit,),
+            )]
+
+    def retry_stopped_media(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            if self._has_live_claim_locked(peer_id, message_id, now):
+                return False
+            return self._connection.execute(
+                """DELETE FROM media_timeout_retry WHERE peer_id=? AND message_id=?
+                   AND retry_after IS NULL""", (peer_id, message_id),
+            ).rowcount == 1
 
     def finish_unreadable_claim(self, account_id: str, peer_id: int, message_id: int, *,
                                 token: str, now: float | None = None) -> UnreadableRetry | None:
@@ -711,7 +820,8 @@ class DownloadHistory:
             (peer_id, message_id, kind, str(path),
              datetime.now(timezone.utc).isoformat(), account_id),
         )
-        for table in ("scan_failures", "pending_media", "account_attempt_backoff", "account_unreadable_media"):
+        for table in ("scan_failures", "pending_media", "account_attempt_backoff", "account_unreadable_media",
+                      "media_timeout_retry"):
             self._connection.execute(
                 f"DELETE FROM {table} WHERE peer_id=? AND message_id=?", (peer_id, message_id),
             )

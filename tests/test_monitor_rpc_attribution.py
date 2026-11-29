@@ -206,3 +206,78 @@ def test_cdn_media_counts_only_successful_bodies_never_cdn_floods(monkeypatch):
         assert account.flood_snapshot()["FLOOD_WAIT"] == cdn.flood_snapshot()["FLOOD_WAIT"] == (0, 0)
 
     asyncio.run(run())
+
+
+def test_retry_exhaustion_is_attributed_with_auto_throttle_off(monkeypatch):
+    from telethon import errors
+    from telethon.client import users
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import InputDocumentFileLocation
+    from tgdl.monitor_rpc import MediaFetchTimeout
+
+    async def no_sleep(_):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_sleep))
+
+    async def scenario():
+        client = DiagnosticTelegramClient(MemorySession(), 123, "x", request_retries=1)
+        def request(offset):
+            return GetFileRequest(InputDocumentFileLocation(1, 2, b"x", ""), offset, 4096)
+
+        class FakeSender:
+            def __init__(self):
+                self.count = {}
+            def send(self, req, ordered=False):
+                loop = asyncio.get_running_loop()
+                future = loop.create_future()
+                ordinal = self.count.get(req.offset, 0)
+                self.count[req.offset] = ordinal + 1
+                if req.offset == 4096 and ordinal == 1:
+                    loop.call_soon(future.set_result, SimpleNamespace(bytes=b"recovered"))
+                elif req.offset == 8192 and ordinal == 1:
+                    loop.call_soon(future.set_exception, RpcCallFailError(req))
+                else:
+                    loop.call_soon(future.set_exception, errors.TimeoutError(req))
+                return future
+
+        sender = FakeSender()
+        client._tgdl_observe_sender(sender)
+        policy = Recorder()
+        policy.enabled = False
+        with monitor_media_requests(client, policy):
+            results = await asyncio.gather(
+                client._call(sender, request(0)), client._call(sender, request(4096)),
+                client._call(sender, request(8192)), return_exceptions=True,
+            )
+        assert isinstance(results[0], MediaFetchTimeout)
+        assert results[1].bytes == b"recovered"
+        assert type(results[2]) is ValueError
+        assert type((await asyncio.gather(client._call(sender, request(12288)),
+                                          return_exceptions=True))[0]) is ValueError
+
+    asyncio.run(scenario())
+
+
+def test_only_final_transfer_error_spends_media_retry(monkeypatch, tmp_path):
+    from tgdl.monitor_rpc import MediaFetchTimeout
+
+    async def scenario():
+        flow = MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1)
+        rpc_timeout = MediaFetchTimeout("exhausted")
+        for failures, expected in [
+            ([rpc_timeout, OSError("local publish failure")], False),
+            ([OSError("local publish failure"), rpc_timeout], True),
+        ]:
+            remaining = iter(failures)
+            async def fail(*args, **kwargs):
+                raise next(remaining)
+            monkeypatch.setattr(downloader, "_download_one", fail)
+            stats = downloader.DownloadStats()
+            assert await downloader._download_with_retry(
+                object(), message(), tmp_path, "file", stats, skip_existing=True,
+                retries=1, monitor_flow=flow,
+            ) is None
+            assert stats.failed == 1 and stats.media_timeout is expected
+
+    asyncio.run(scenario())

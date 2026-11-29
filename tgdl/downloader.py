@@ -10,7 +10,7 @@ import tempfile
 import time
 import threading
 import unicodedata
-from contextlib import closing
+from contextlib import closing, nullcontext
 from collections.abc import AsyncIterable
 from collections.abc import Callable, Set
 from datetime import datetime, timezone
@@ -54,7 +54,7 @@ from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
-from tgdl.monitor_rpc import monitor_media_requests
+from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia
@@ -516,6 +516,7 @@ class DownloadStats:
         self.saved = 0
         self.skipped = 0
         self.failed = 0
+        self.media_timeout = False
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -1000,7 +1001,7 @@ async def _download_one(
                 media_started = time.monotonic()
                 governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
                 with (
-                    monitor_media_requests(client, governor),
+                    (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                     tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
                 ):
                     def progress(current: int, total: int) -> None:
@@ -1254,6 +1255,7 @@ async def _download_with_retry(
                                 f"{dest_dir.parent.name} / {base}", 0, 0, "限流等待")
                 raise
             if attempt >= retries:
+                stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
                 stats.failed += 1
                 if on_progress is not None:
                     on_progress(f"{peer_id or 0}:{message.id}:{base}",

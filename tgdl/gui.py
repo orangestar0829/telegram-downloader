@@ -19,6 +19,7 @@ import os
 import queue
 import stat
 import subprocess
+import sqlite3
 import sys
 import threading
 import time
@@ -677,6 +678,7 @@ class _App:
         self.monitor_button = ttk.Button(actions, text="启动当前账号监控", command=self._monitor_start_stop)
         self.monitor_button.pack(side="left")
         ttk.Button(actions, text="取消当前账号下载", command=self._cancel_current_download).pack(side="left", padx=6)
+        ttk.Button(actions, text="下载重试", command=self._open_stopped_downloads).pack(side="left")
         ttk.Label(actions, text="停止会等文件下完；取消会中断下载并暂停监控", foreground="#555").pack(
             side="left", padx=10
         )
@@ -686,6 +688,62 @@ class _App:
         ).pack(anchor="w", padx=6)
         self._monitor_refresh()
         return frame
+
+    def _open_stopped_downloads(self) -> None:
+        def load():
+            history = DownloadHistory(busy_timeout_ms=100)
+            try:
+                return history.stopped_media_downloads()
+            finally:
+                history.close()
+
+        try:
+            rows = load()
+        except sqlite3.Error:
+            self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
+            return
+        if not rows:
+            self.messagebox.showinfo("下载重试", "没有已停止自动重试的文件。", parent=self.root)
+            return
+
+        win = self.tk.Toplevel(self.root)
+        win.title("下载重试")
+        win.transient(self.root)
+        frame = self.ttk.Frame(win, padding=8)
+        frame.pack(fill="both", expand=True)
+        tree = self.ttk.Treeview(frame, columns=("channel", "id", "file"),
+                                 show="headings", height=8, selectmode="browse")
+        for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
+                                   ("file", "文件名", 160)):
+            tree.heading(name, text=title)
+            tree.column(name, width=width)
+        scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        for index, item in enumerate(rows):
+            tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base))
+
+        def retry_selected():
+            selection = tree.selection()
+            if not selection:
+                return
+            item = rows[int(selection[0])]
+            try:
+                history = DownloadHistory(busy_timeout_ms=100)
+                try:
+                    reset = history.retry_stopped_media(item.peer_id, item.message_id)
+                finally:
+                    history.close()
+            except sqlite3.Error:
+                self.messagebox.showerror("下载重试", "下载记录忙，请稍后再试。", parent=win)
+                return
+            tree.delete(selection[0])
+            if reset:
+                self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
+
+        self.ttk.Button(win, text="重试所选", command=retry_selected).pack(pady=(0, 8))
+        self._show_centered_settings(win)
 
     def _monitor_refresh(self):
         self._refresh_monitor_button()
@@ -1298,10 +1356,12 @@ class _App:
                                    transfer_settings=settings, claim_token=token):
                     cooldown = 0
                     unreadable_reply = False
+                    media_timeout = False
                     try:
+                        alternate = history.is_media_alternate(job.peer_id, job.message_id)
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
-                        if item.get("mode") == "realtime":
+                        if realtime or alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
                                 self.client, target, expected_peer_id=job.peer_id,
@@ -1330,6 +1390,10 @@ class _App:
                         }:
                             cooldown = 3600
                             return
+                        if alternate and not history.begin_media_alternate(
+                            "default", job.peer_id, job.message_id, token=claim_token,
+                        ):
+                            return
                         folder = peer_download_folder(
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
@@ -1348,6 +1412,7 @@ class _App:
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
                         )
+                        media_timeout = stats.media_timeout
                         if stats.failed:
                             cooldown = 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
@@ -1363,7 +1428,13 @@ class _App:
                         cooldown = 60
                         print(f"[监控] 下载 {job.title}/{job.message_id} 失败：{exc}")
                     finally:
-                        if unreadable_reply:
+                        if media_timeout:
+                            retry = history.finish_media_timeout(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                            )
+                            if retry is not None:
+                                print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                        elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
                             )

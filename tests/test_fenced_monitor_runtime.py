@@ -161,3 +161,38 @@ def test_monitor_heartbeat_distinguishes_lost_lease_from_committed_cleanup(
         asyncio.run(scenario())
     finally:
         history.close()
+
+
+@pytest.mark.parametrize("account_id", ["default", "other"])
+def test_final_media_timeout_releases_slot_and_other_job_runs(tmp_path, monkeypatch, account_id):
+    db = tmp_path / "tgdl_download_history.sqlite3"
+    _, download_module, worker_coro, stop = monitor_worker(account_id, tmp_path, monkeypatch, db)
+    history = DownloadHistory(db)
+    jobs = [PendingMedia(123, mid, "@shared", "shared", "video", str(mid)) for mid in (1, 2)]
+    history.enqueue_media(jobs)
+    seen = []
+
+    async def download(_client, message, _folder, base, stats, *,
+                       peer_id, history, claim_token, on_claim_committed, **_):
+        seen.append(message.id)
+        if message.id == 1:
+            stats.failed += 1
+            stats.media_timeout = True
+            return None
+        assert history.mark_claim_saved(
+            account_id, peer_id, message.id, "video", Path(base), token=claim_token
+        )
+        on_claim_committed()
+        stop()
+        return Path(base)
+
+    monkeypatch.setattr(download_module, "_download_with_retry", download)
+    try:
+        asyncio.run(asyncio.wait_for(worker_coro, 10))
+        assert seen == [1, 2]
+        assert history.contains(123, 2)
+        assert not history.has_live_claim(123, 1)
+        assert history.pending_for_peer(123, account_id=account_id) == []
+        assert history.pending_for_peer(123, account_id="eligible-alternate") == [jobs[0]]
+    finally:
+        history.close()

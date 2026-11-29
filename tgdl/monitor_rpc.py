@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 @dataclass
 class _Transfer:
     client: object
-    governor: MonitorAutoThrottle
+    governor: MonitorAutoThrottle | None
     active: bool = True
 
 
@@ -26,13 +26,12 @@ _transfer: ContextVar[_Transfer | None] = ContextVar("tgdl_monitor_media_transfe
 def monitor_media_requests(client: object, governor: MonitorAutoThrottle | None) -> Iterator[None]:
     # Child chunk tasks / wait_for(anext) inherit this scope. Other downloads
     # sharing the same client (including manual and gallery) do not.
-    scope = _Transfer(client, governor) if governor is not None else None
+    scope = _Transfer(client, governor)
     token = _transfer.set(scope)
     try:
         yield
     finally:
-        if scope is not None:
-            scope.active = False
+        scope.active = False
         _transfer.reset(token)
 
 
@@ -47,7 +46,7 @@ class MediaRequest:
 
     def current_governor(self) -> MonitorAutoThrottle | None:
         governor = self.scope.governor
-        if self.scope.active and governor.enabled and governor.generation == self.generation:
+        if self.scope.active and governor is not None and governor.enabled and governor.generation == self.generation:
             return governor
         return None
 
@@ -61,8 +60,17 @@ class MediaRequest:
 
 def capture_request(client: object, sender: object) -> MediaRequest | None:
     scope = _transfer.get()
-    if scope and scope.active and scope.client is client and scope.governor.enabled:
+    if scope and scope.active and scope.client is client and scope.governor is not None and scope.governor.enabled:
         return MediaRequest(scope, scope.governor.generation, time.monotonic(), sender,
                             getattr(sender, "_send_loop_handle", None),
                             getattr(sender, "_reconnecting", False))
     return None
+
+
+class MediaFetchTimeout(ValueError):
+    """A monitored Telegram media RPC exhausted Telethon's retries with a timeout."""
+
+
+def in_monitor_media_transfer(client: object) -> bool:
+    scope = _transfer.get()
+    return bool(scope and scope.active and scope.client is client)

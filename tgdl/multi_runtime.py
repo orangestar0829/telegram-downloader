@@ -300,12 +300,15 @@ class AccountMonitorRuntime:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
         unreadable_reply = False
+        media_timeout = False
+        alternate = False
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
         label = "实时下载" if realtime else "监控下载"
         try:
             # Do not import invites when real-time mode needs to reopen a peer.
-            if realtime:
+            alternate = history.is_media_alternate(peer, mid)
+            if realtime or alternate:
                 from tgdl.realtime import resolve_realtime_peer
                 entity = await resolve_realtime_peer(
                     self.client, target, expected_peer_id=peer,
@@ -331,6 +334,10 @@ class AccountMonitorRuntime:
             if kind is None or kind not in enabled_kinds:
                 cooldown = 3600
                 self.log(f"[下载跳过] {target} 消息 {mid} 不符合本账号监控类型")
+                return
+            if alternate and not history.begin_media_alternate(
+                self.account.id, peer, mid, token=claim_token,
+            ):
                 return
             folder = peer_download_folder(
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
@@ -358,7 +365,8 @@ class AccountMonitorRuntime:
                 ),
                 monitor_flow=flow,
             )
-            if stats.failed:
+            media_timeout = stats.media_timeout
+            if stats.failed and not media_timeout:
                 cooldown = 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
@@ -387,7 +395,10 @@ class AccountMonitorRuntime:
                 # An inaccessible account cannot consume this work. Real-time
                 # subscriptions may regain permission without restarting;
                 # their read-only resolver rechecks on each new attempt.
-                if realtime:
+                if alternate:
+                    cooldown = 300
+                    self.log(f"[备用账号跳过] {job.title}/{mid} 频道暂不可读取")
+                elif realtime:
                     cooldown = 300
                     self.log(f"[实时下载] {target} 频道暂不可用，稍后重试: {exc}")
                 else:
@@ -396,7 +407,11 @@ class AccountMonitorRuntime:
             else:
                 self.log(f"[下载异常] {target} 消息 {mid}: {exc}")
         finally:
-            if unreadable_reply:
+            if media_timeout:
+                retry = history.finish_media_timeout(self.account.id, peer, mid, token=claim_token)
+                if retry is not None:
+                    self.log(f"[下载超时] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
+            elif unreadable_reply:
                 retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
                 if retry is not None and on_unreadable is not None:
                     on_unreadable(job, retry)
