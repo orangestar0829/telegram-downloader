@@ -61,7 +61,9 @@ from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
 from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
-from tgdl.temp_cleanup import PEER_DOWNLOADS_DIR, is_link_or_reparse_point, own_temporary
+from tgdl.temp_cleanup import (
+    PEER_DOWNLOADS_DIR, is_link_or_reparse_point, own_temporary, temporary_root,
+)
 
 PHOTO_TYPES = {"photo"}
 VIDEO_TYPES = {"video", "animation"}
@@ -982,14 +984,12 @@ async def _download_one(
     )
     transfer.emit("等待缓存" if use_chunks and temp_download_dir is not None else "准备下载",
                   total=expected_size, force=True)
-    temp_parent = dest_dir
-    if use_chunks and temp_download_dir is not None:
-        candidate = Path(temp_download_dir).expanduser()
-        candidate.mkdir(parents=True, exist_ok=True)
-        temp_parent = candidate
+    ssd_parent = (Path(temp_download_dir).expanduser()
+                  if use_chunks and temp_download_dir is not None else None)
+    temp_parent = temporary_root(ssd_parent if ssd_parent is not None else dest_dir, create=True)
     # Per-task directories keep failed/cancelled partial files isolated.
     async with optional_staging_reservation(
-        temp_parent if use_chunks and temp_download_dir is not None else None,
+        ssd_parent,
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
@@ -1124,7 +1124,8 @@ async def _download_one(
                     # one sequential publishing pass at a time.
                     async with _STAGED_PUBLISH_LOCK:
                         require_claim()
-                        with tempfile.TemporaryDirectory(prefix="tgdl-publish-", dir=dest_dir) as publishing:
+                        publish_root = temporary_root(dest_dir, create=True)
+                        with tempfile.TemporaryDirectory(prefix="tgdl-publish-", dir=publish_root) as publishing:
                             with own_temporary(Path(publishing)):
                                 partial = Path(publishing) / f"data{suffix}"
                                 with saved_path.open("rb") as source, partial.open("xb") as sink:

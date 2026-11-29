@@ -12,7 +12,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from tgdl.temp_cleanup import staging_orphan_bytes
+from tgdl.temp_cleanup import is_link_or_reparse_point, staging_orphan_bytes, temporary_root
 
 GIB = 1024 ** 3
 MAX_CACHE_BYTES = 20 * GIB
@@ -37,8 +37,12 @@ class _CacheBudget:
     def _orphan_bytes(self) -> int:
         """Count leftover temporary files, without double counting this run."""
         total = 0
-        for root in self._roots:
+        scan_roots = set(self._roots)
+        scan_roots.update(temporary_root(parent) for parent in self._roots)
+        for root in scan_roots:
             try:
+                if is_link_or_reparse_point(root):
+                    continue
                 candidates = list(root.glob("tgdl-*"))
             except OSError:
                 continue

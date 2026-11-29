@@ -130,3 +130,71 @@ def test_gui_single_instance_guard_rejects_another_live_instance(tmp_path):
         pytest.skip("Installed Telegram Downloader GUI is already running")
     with gui_instance_guard(tmp_path):
         pass
+
+
+def test_startup_only_scans_dedicated_cache_and_keeps_active_and_legacy(tmp_path, monkeypatch):
+    from tgdl.temp_cleanup import temporary_root
+
+    root = tmp_path / "downloads"
+    media = root / "channel" / "videos"
+    media.mkdir(parents=True)
+    ssd = tmp_path / "ssd"
+    cache = temporary_root(media, create=True)
+    ssd_cache = temporary_root(ssd, create=True)
+    finished = media / "finished.mp4"
+    finished.write_bytes(b"finished")
+    old = media / "tgdl-old"
+    orphan = cache / "tgdl-publish-orphan"
+    active = ssd_cache / "tgdl-active"
+    for folder in (old, orphan, active):
+        folder.mkdir()
+    for folder in (old, orphan):
+        with own_temporary(folder):
+            (folder / "data.mp4").write_bytes(b"partial")
+
+    real_iterdir = Path.iterdir
+    inspected = []
+    def iterdir(path):
+        inspected.append(path)
+        assert path != media, "startup must not enumerate finished media"
+        assert path != ssd, "startup must not enumerate the configured SSD parent"
+        return real_iterdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", iterdir)
+        with own_temporary(active):
+            (active / "data.mp4").write_bytes(b"transferring")
+            result = inspect_cleanup(ssd, root, include_old_layout=False)
+            assert result.deleted == 1 and result.active == 1
+            assert not result.failed
+            assert cache in inspected and ssd_cache in inspected
+            assert not orphan.exists()
+            assert active.exists() and old.exists()
+    assert finished.read_bytes() == b"finished"
+    report = inspect_cleanup(ssd, root)
+    assert report.deleted == 2 and not report.failed
+    assert not old.exists() and not active.exists()
+    assert finished.read_bytes() == b"finished"
+
+
+def test_startup_does_not_follow_cache_junction(tmp_path, monkeypatch):
+    from tgdl.temp_cleanup import temporary_root
+
+    media = tmp_path / "channel" / "photos"
+    cache = temporary_root(media, create=True)
+    orphan = cache / "tgdl-orphan"
+    orphan.mkdir()
+    with own_temporary(orphan):
+        (orphan / "data.jpg").write_bytes(b"untouched")
+    real_lstat = Path.lstat
+
+    def fake_lstat(path):
+        if path == cache:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x0400)
+        return real_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    assert inspect_cleanup(None, tmp_path, include_old_layout=False).deleted == 0
+    assert (orphan / "data.jpg").read_bytes() == b"untouched"
+    with pytest.raises(OSError, match="Unsafe download cache"):
+        temporary_root(media, create=True)

@@ -5,6 +5,7 @@ import aiohttp
 import pytest
 
 from tgdl import http_fetch
+from tgdl.temp_cleanup import CACHE_DIR
 
 
 class Response:
@@ -38,7 +39,8 @@ def test_interrupted_http_download_leaves_no_final_or_partial_file(tmp_path):
 
     with pytest.raises(ConnectionError):
         asyncio.run(fetch(tmp_path, chunks, 6))
-    assert list((tmp_path / "media").iterdir()) == []
+    assert list((tmp_path / "media").iterdir()) == [tmp_path / "media" / CACHE_DIR]
+    assert not list((tmp_path / "media" / CACHE_DIR).iterdir())
 
 
 def test_http_cancel_before_publication_cleans_staging(tmp_path):
@@ -56,7 +58,8 @@ def test_http_cancel_before_publication_cleans_staging(tmp_path):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert list((tmp_path / "media").iterdir()) == []
+        assert list((tmp_path / "media").iterdir()) == [tmp_path / "media" / CACHE_DIR]
+        assert not list((tmp_path / "media" / CACHE_DIR).iterdir())
 
     asyncio.run(scenario())
 
@@ -67,7 +70,8 @@ def test_http_validates_known_length_before_atomic_publish(tmp_path):
 
     with pytest.raises(aiohttp.ClientPayloadError):
         asyncio.run(fetch(tmp_path, chunks, 6))
-    assert list((tmp_path / "media").iterdir()) == []
+    assert list((tmp_path / "media").iterdir()) == [tmp_path / "media" / CACHE_DIR]
+    assert not list((tmp_path / "media" / CACHE_DIR).iterdir())
     result, path = asyncio.run(fetch(tmp_path, chunks, 3))
     assert result == "media"
     assert path.name == "message.mp4"
@@ -81,7 +85,8 @@ def test_http_byte_limit_uses_streamed_bytes_not_buffered_file_size(tmp_path, mo
 
     monkeypatch.setattr(http_fetch, "MAX_BYTES", 4)
     assert asyncio.run(fetch(tmp_path, chunks, None)) == ("too-large", None)
-    assert list((tmp_path / "media").iterdir()) == []
+    assert list((tmp_path / "media").iterdir()) == [tmp_path / "media" / CACHE_DIR]
+    assert not list((tmp_path / "media" / CACHE_DIR).iterdir())
 
 
 def test_http_media_never_retains_executable_extension(tmp_path, monkeypatch):

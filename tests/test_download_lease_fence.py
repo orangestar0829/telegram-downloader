@@ -8,6 +8,7 @@ import pytest
 
 from tgdl import downloader, history as ledger
 from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.temp_cleanup import CACHE_DIR
 
 PEER = 100
 MESSAGE = 12
@@ -97,7 +98,8 @@ def test_expired_completed_transfer_cannot_replace_new_attempt(work, account):
     assert later.owns_claim(account, PEER, MESSAGE, token=newer[0])
     assert later.pending_count() == 1
     assert _downloaded_by(db) is None
-    assert list(folder.iterdir()) == []
+    assert list(folder.iterdir()) == [folder / CACHE_DIR]
+    assert not list((folder / CACHE_DIR).iterdir())
 
     completed, stats = _download(FakeClient(), later, folder, newer[0], account=account)
     assert stats.saved == 1
@@ -121,7 +123,8 @@ def test_cross_volume_copy_is_fenced_after_awaiting(work, monkeypatch):
         _download(FakeClient(), first, folder, token)
     assert later.owns_claim("B", PEER, MESSAGE, token=newer[0])
     assert _downloaded_by(db) is None
-    assert list(folder.iterdir()) == []
+    assert list(folder.iterdir()) == [folder / CACHE_DIR]
+    assert not list((folder / CACHE_DIR).iterdir())
 
 
 def test_stale_attempt_cannot_adopt_a_valid_existing_file(work, monkeypatch):

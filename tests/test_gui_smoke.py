@@ -213,3 +213,85 @@ def test_settings_dialog_is_positioned_before_showing_on_its_parent():
     )
     app._show_centered_settings(window)
     assert calls == ["measure", "+580+410", "show"]
+
+
+def test_startup_cleanup_waits_for_main_window_and_runs_off_tk(monkeypatch):
+    import threading
+    from pathlib import Path
+    from tgdl.temp_cleanup import CleanupResult
+
+    app = object.__new__(gui._App)
+    app.root = object()
+    app._closing = False
+    app._startup_cache_started = False
+    account_ids = ("default", "second", "same-as-second")
+    app._account_registry = SimpleNamespace(
+        accounts=lambda: [SimpleNamespace(id=aid) for aid in account_ids],
+        env_path=Path,
+    )
+    app._cleanup_path = lambda raw: Path(raw) if raw else None
+    app._log_account = lambda *_: None
+    monkeypatch.setattr(gui, "read_env_values", lambda path: {
+        "temp_download_dir": "",
+        "download_dir": "one" if path == Path("default") else "two",
+    })
+    main_thread = threading.get_ident()
+    worker_done = threading.Event()
+    calls = []
+
+    def detect(ssd, downloads, *, include_old_layout):
+        calls.append((threading.get_ident(), ssd, downloads, include_old_layout))
+        if downloads == Path("two"):
+            worker_done.set()
+        return CleanupResult()
+
+    monkeypatch.setattr(gui, "inspect_cleanup", detect)
+    app._on_startup_cache_map(SimpleNamespace(widget=object()))
+    assert not calls
+    app._on_startup_cache_map(SimpleNamespace(widget=app.root))
+    app._on_startup_cache_map(SimpleNamespace(widget=app.root))
+    assert worker_done.wait(2)
+    assert len(calls) == 2
+    assert all(identity != main_thread and ssd is None and not include_old_layout
+               for identity, ssd, _, include_old_layout in calls)
+
+
+def test_mapped_window_remains_responsive_during_slow_cleanup():
+    import threading
+
+    import pytest
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    try:
+        root.withdraw()
+        app = object.__new__(gui._App)
+        app.root = root
+        app._closing = False
+        app._startup_cache_started = False
+
+        def slow_cleanup():
+            entered.set()
+            release.wait(5)
+            done.set()
+
+        app._startup_cache_cleanup = slow_cleanup
+        root.bind("<Map>", app._on_startup_cache_map, add="+")
+        root.update()
+        assert not entered.is_set()
+        root.deiconify()
+        root.update()
+        assert entered.wait(2)
+        ticks = []
+        root.after(0, lambda: ticks.append(root.winfo_viewable()))
+        root.update()
+        assert ticks == [1] and not done.is_set()
+    finally:
+        release.set()
+        if entered.is_set():
+            assert done.wait(2)
+        root.destroy()

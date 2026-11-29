@@ -260,15 +260,6 @@ class _App:
         self.api_hash_var = tk.StringVar(value=env["api_hash"])
         self.download_dir_var = tk.StringVar(value=env["download_dir"] or str(default_download_dir()))
         self.temp_download_dir_var = tk.StringVar(value=env["temp_download_dir"])
-        # The GUI lock is acquired before initialization; no other GUI
-        # process can race our startup orphan cleanup.
-        startup_cache = inspect_cleanup(
-            self._cleanup_path(env["temp_download_dir"]),
-            self._cleanup_path(env["download_dir"]),
-        )
-        self._log_startup(startup_cache.summary() + "\n")
-        for error in startup_cache.failed:
-            self._log_startup(f"[缓存清理] {error}\n")
         self.proxy_host_var = tk.StringVar(value=env["proxy_host"])
         self.proxy_port_var = tk.StringVar(value=env["proxy_port"])
         self.proxy_username_var = tk.StringVar(value=env["proxy_username"])
@@ -372,6 +363,8 @@ class _App:
         self.root.after(100, self._drain_log)
         self.root.after(1000, self._refresh_main_account_status)
         self.root.after_idle(self._check_saved_sessions_at_startup)
+        self._startup_cache_started = False
+        self.root.bind("<Map>", self._on_startup_cache_map, add="+")
 
     # ---------- UI ----------
     def _slot_plan(self, account_id=None, *, rows=None, concurrency=None):
@@ -3452,6 +3445,35 @@ class _App:
             return None
         path = Path(raw).expanduser()
         return path if path.is_absolute() else data_dir() / path
+
+    def _on_startup_cache_map(self, event) -> None:
+        if event.widget is not self.root or self._startup_cache_started or self._closing:
+            return
+        self._startup_cache_started = True
+        threading.Thread(target=self._startup_cache_cleanup, daemon=True).start()
+
+    def _startup_cache_cleanup(self) -> None:
+        # Do not touch Tk from the worker. Report through the normal log queue.
+        seen = set()
+        for account in self._account_registry.accounts():
+            if self._closing:
+                return
+            try:
+                env = read_env_values(self._account_registry.env_path(account.id))
+                paths = (self._cleanup_path(env["temp_download_dir"]),
+                         self._cleanup_path(env["download_dir"]))
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._log_account(account.id, f"[缓存清理] 读取目录设置失败：{exc}")
+                continue
+            if paths in seen:
+                continue
+            seen.add(paths)
+            report = inspect_cleanup(*paths, include_old_layout=False)
+            if self._closing:
+                return
+            self._log_account(account.id, report.summary())
+            for error in report.failed:
+                self._log_account(account.id, f"[缓存清理] {error}")
 
     def _manual_cache_cleanup(self, ssd_raw=None, hdd_raw=None, *, owner_id=None):
         owner = self._selected_view_account() if owner_id is None else owner_id

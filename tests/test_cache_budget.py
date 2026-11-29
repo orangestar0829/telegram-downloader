@@ -151,3 +151,17 @@ def test_regular_media_under_staging_root_does_not_consume_cache(tmp_path, monke
         await budget.release(2)
 
     asyncio.run(run())
+
+
+def test_dedicated_cache_orphans_count_against_ssd_budget(tmp_path):
+    from tgdl.temp_cleanup import own_temporary, temporary_root
+
+    orphan = temporary_root(tmp_path, create=True) / "tgdl-orphan"
+    orphan.mkdir()
+    with own_temporary(orphan):
+        (orphan / "pending.mp4").write_bytes(b"12345")
+    budget = cache_budget._CacheBudget()
+    budget._roots.add(tmp_path.resolve())
+    assert budget._orphan_bytes() >= 5
+    budget._owned_directories.add(orphan.resolve())
+    assert budget._orphan_bytes() == 0

@@ -9,7 +9,7 @@ from tqdm import tqdm
 
 from tgdl.downloader import ANIM_EXTS, IMAGE_EXTS, VIDEO_EXTS, kind_from_name_and_mime, unique_path
 from tgdl.public_http import public_response
-from tgdl.temp_cleanup import own_temporary
+from tgdl.temp_cleanup import own_temporary, temporary_root
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -91,7 +91,9 @@ async def download_http_asset(
         total = 0
         # Keep partial files out of the final directory's visible filenames;
         # exceptions and cancellation unwind both contexts without publishing.
-        with tempfile.TemporaryDirectory(prefix="tgdl-", dir=dest_dir) as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="tgdl-", dir=temporary_root(dest_dir, create=True),
+        ) as directory:
             staging = Path(directory)
             with own_temporary(staging):
                 partial = staging / "download.part"

@@ -15,6 +15,7 @@ from telethon.tl.types import (
 
 from tgdl import downloader
 from tgdl.history import DownloadHistory
+from tgdl.temp_cleanup import CACHE_DIR
 
 COMPLETE = b"complete media"
 BASE = "20261122_12"
@@ -100,7 +101,9 @@ def test_valid_collision_can_be_backfilled(tmp_path, appear_after_scan):
     assert client.calls == int(appear_after_scan)
     assert saved is None and stats.skipped == 1 and recorded
     assert alternate.read_bytes() == COMPLETE
-    assert list(folder.iterdir()) == [alternate]
+    assert {path for path in folder.iterdir() if path.name != CACHE_DIR} == {alternate}
+    if appear_after_scan:
+        assert not list((folder / CACHE_DIR).iterdir())
 
 
 def test_original_document_suffix_takes_precedence_over_mime(tmp_path):
@@ -147,7 +150,8 @@ def test_empty_or_truncated_fetch_is_not_published_or_recorded(tmp_path, known_s
         ))
         assert saved is None and stats.failed == 1 and stats.saved == 0
         assert not history.contains(PEER, 12)
-        assert list(folder.iterdir()) == []
+        assert list(folder.iterdir()) == [folder / CACHE_DIR]
+        assert not list((folder / CACHE_DIR).iterdir())
     finally:
         history.close()
 
