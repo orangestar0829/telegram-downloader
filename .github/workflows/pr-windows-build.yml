@@ -36,15 +36,28 @@ jobs:
           pyinstaller --noconfirm packaging/tgdl.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/build_uninstall_manifest.py dist/TelegramDownloader packaging/uninstall_manifest.nsh
-      - name: Install NSIS
-        run: choco install nsis -y --no-progress
+      - name: Fetch and verify NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "nsis-3.13.zip"
+          $compilerDir = Join-Path $env:RUNNER_TEMP "tgdl-nsis"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+          curl.exe --fail --location --retry 3 --max-time 60 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned NSIS compiler" }
+          $expected = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "NSIS compiler checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $compilerDir -Force
+          $makensis = Join-Path $compilerDir "nsis-3.13/Bin/makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw "NSIS compiler not found" }
+          "NSIS_MAKENSIS=$makensis" >> $env:GITHUB_ENV
       - name: Package Windows installer and portable ZIP
         shell: pwsh
         run: |
           $version = "pr-4-$($env:GITHUB_SHA.Substring(0, 12))"
-          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-          if (-not (Test-Path $makensis)) { $makensis = "makensis" }
-          & $makensis "/DVERSION=$version" packaging/installer.nsi
+          & $env:NSIS_MAKENSIS "/DVERSION=$version" packaging/installer.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType File -Path dist/TelegramDownloader/portable.flag -Force | Out-Null
           New-Item -ItemType Directory -Path dist/TelegramDownloader/data -Force | Out-Null
