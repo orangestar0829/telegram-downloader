@@ -1418,6 +1418,8 @@ class _App:
                             monitor_flow=flow,
                         )
                         if stats.media_timeout:
+                            # Keep the observed timeout if metadata recheck raises or is cancelled.
+                            media_timeout = True
                             unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
                             media_timeout = not unreadable_reply
                         if stats.failed:
@@ -1438,6 +1440,7 @@ class _App:
                         if media_timeout:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
+                                cooldown=cooldown,
                             )
                             if retry is not None:
                                 print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
@@ -2304,12 +2307,11 @@ class _App:
         # Only A's manual download/parse/gallery tasks have an independent
         # cancellation and lifecycle in the legacy main window. Never direct
         # those actions to account A while B is selected.
-        safe_default = account_id == "default"
         for widget in (
             self.download_btn, self.load_gallery_btn, self.save_sel_btn,
             self.parse_btn,
         ):
-            widget.configure(state="normal" if safe_default else "disabled")
+            self._restore_task_button(widget)
         self._populate_gallery([])
         self._gallery_entity = None
         self._gallery_title = ""
@@ -2810,26 +2812,52 @@ class _App:
                 raise RuntimeError("已取消")
             return value if secret else value.strip()
 
+    def _task_running(self, button) -> bool:
+        future = getattr(self, "_button_tasks", {}).get(button)
+        return future is not None and not future.done()
+
+    def _restore_task_button(self, button) -> None:
+        legacy_only = button in (
+            self.load_gallery_btn, self.parse_btn, self.download_btn, self.save_sel_btn,
+        )
+        disabled = self._task_running(button) or (
+            legacy_only and self._selected_view_account() != "default"
+        )
+        button.config(state="disabled" if disabled else "normal")
+
     def _run_task(self, coro, button) -> None:
+        if button is not None and self._task_running(button):
+            coro.close()
+            return
+        tasks = getattr(self, "_button_tasks", None)
+        if tasks is None:
+            tasks = self._button_tasks = {}
         if button is not None:
             button.config(state="disabled")
-        future = self.loop.submit(coro)
+        try:
+            future = self.loop.submit(coro)
+        except Exception:
+            coro.close()
+            if button is not None:
+                self._restore_task_button(button)
+            raise
+        if button is not None:
+            tasks[button] = future
 
         def finished(fut) -> None:
             try:
                 fut.result()
+            except concurrent.futures.CancelledError:
+                pass
             except Exception as exc:  # noqa: BLE001
                 self._log(f"\n[错误] {exc}\n")
             finally:
                 if button is not None:
                     def restore():
-                        legacy_only = button in (
-                            self.load_gallery_btn, self.parse_btn, self.download_btn,
-                            self.save_sel_btn,
-                        )
-                        state = ("disabled" if legacy_only and
-                                 self._selected_view_account() != "default" else "normal")
-                        button.config(state=state)
+                        # A queued callback from the previous task cannot unlock its successor.
+                        if tasks.get(button) is fut:
+                            tasks.pop(button)
+                            self._restore_task_button(button)
                     self.root.after(0, restore)
 
         future.add_done_callback(finished)
@@ -3362,6 +3390,9 @@ class _App:
         self._monitor_totals.pop(target, None)
 
     def on_parse(self) -> None:
+        if self._task_running(self.parse_btn):
+            self._restore_task_button(self.parse_btn)
+            return
         if self._selected_view_account() != "default":
             self.messagebox.showinfo("解析链接", "此入口尚未接入 B 账号，请先切回原账号。")
             return

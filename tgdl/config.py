@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -97,14 +98,19 @@ def _file_env(path: Path) -> dict[str, str]:
     return {key: value or "" for key, value in parsed.items()}
 
 
+def _account_env(path: Path) -> dict[str, str]:
+    """Default/CLI: file > process; other accounts: file only. Never export."""
+    source = {}
+    if path.resolve() == ENV_PATH.resolve():
+        source = {key: os.environ[key] for key in _ENV_KEYS
+                  if key != "MONITOR_AUTO_THROTTLE" and key in os.environ}
+    source.update(_file_env(path))
+    return source
+
+
 def resolve_api_credentials(env: dict[str, str] | None = None) -> tuple[str, str] | None:
-    """Use this account file for credentials, otherwise packaged defaults."""
-    if env is None:
-        # Each account is isolated: never inject .env into global os.environ.
-        # The default account's authoritative config is accounts/default/.env.
-        source = _file_env(ENV_PATH)
-    else:
-        source = env
+    """Use default/CLI inputs or an isolated explicit mapping, then bundled keys."""
+    source = _account_env(ENV_PATH) if env is None else env
     api_id = (source.get("TELEGRAM_API_ID", "") or "").strip()
     api_hash = (source.get("TELEGRAM_API_HASH", "") or "").strip()
     if api_id and api_hash:
@@ -118,7 +124,7 @@ def credentials_available() -> bool:
 
 
 def read_env_values(path: Path | None = None) -> dict[str, str]:
-    """Read the same literal .env values as the runtime, with GUI defaults."""
+    """Read the runtime's literal account inputs, with GUI defaults."""
     values = {
         "api_id": "", "api_hash": "", "phone": "",
         "download_dir": str(default_download_dir()),
@@ -130,7 +136,7 @@ def read_env_values(path: Path | None = None) -> dict[str, str]:
         "monitor_auto_throttle": "0",
     }
     source_path = Path(path) if path is not None else ENV_PATH
-    for key, value in _file_env(source_path).items():
+    for key, value in _account_env(source_path).items():
         field = _ENV_KEYS.get(key)
         if field and value:
             values[field] = value
@@ -252,11 +258,9 @@ def update_env(values: dict[str, str], path: Path | None = None) -> Path:
 
 def load_settings(*, env_path: Path | None = None, session_path: Path | None = None) -> Settings:
     settings_path = Path(env_path) if env_path is not None else ENV_PATH
-    file_values = _file_env(settings_path)
-    # Missing account credentials may use the optional bundled API keys, but
-    # never those from another account or a stale legacy root .env.
-    creds = resolve_api_credentials(file_values)
-    raw = file_values.get
+    values = _account_env(settings_path)
+    creds = resolve_api_credentials(values)
+    raw = values.get
     phone = raw("TELEGRAM_PHONE", "").strip() or None
     dd_raw = raw("DOWNLOAD_DIR", "")
     download_dir = Path(dd_raw).expanduser() if dd_raw else default_download_dir()

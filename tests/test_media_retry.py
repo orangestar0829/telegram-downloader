@@ -1,4 +1,5 @@
 import time
+from contextlib import closing
 from pathlib import Path
 
 from tgdl.history import DownloadHistory, PendingMedia
@@ -80,3 +81,30 @@ def test_alternate_window_ends_when_no_monitor_can_claim(tmp_path):
         assert history.try_claim("A", PEER, MID, now=3701)
     finally:
         history.close()
+
+
+def test_timeout_server_wait_is_account_private_and_survives_alternate_and_restart(tmp_path):
+    database = tmp_path / "history.sqlite3"
+    with closing(DownloadHistory(database)) as history:
+        history.enqueue_media([ITEM])
+        token = history.try_claim("A", PEER, MID, now=100)
+        result = history.finish_media_timeout(
+            "A", PEER, MID, token=token, cooldown=100000, now=101,
+        )
+        assert (result.rounds, result.delay_seconds, result.alternate_window) == (1, 3600, True)
+        other = history.try_claim("B", PEER, MID, now=102)
+        assert other  # A's server wait must not block B's existing alternate window.
+        assert history.begin_media_alternate("B", PEER, MID, token=other, now=102)
+        assert history.finish_media_timeout(
+            "B", PEER, MID, token=other, now=103,
+        ).rounds == 1
+        assert history.finish_media_timeout(
+            "A", PEER, MID, token=token, cooldown=200000, now=104,
+        ) is None  # A stale owner must not extend the wait or count another round.
+
+    with closing(DownloadHistory(database)) as history:
+        assert history.pending_for_peer(PEER, account_id="B", now=3704) == [ITEM]
+        assert history.pending_for_peer(PEER, account_id="A", now=100100) == []
+        assert history.try_claim("A", PEER, MID, now=100100) is None
+        assert history.pending_for_peer(PEER, account_id="A", now=100101) == [ITEM]
+        assert history.try_claim("A", PEER, MID, now=100101)

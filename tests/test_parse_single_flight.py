@@ -227,3 +227,83 @@ def test_old_completion_callback_cannot_enable_a_new_running_parse(tmp_path, mon
             await app.loop.close()
 
     asyncio.run(scenario())
+
+
+def test_submit_failure_closes_coroutine_and_allows_retry(tmp_path):
+    app, _, pump = parse_app(tmp_path)
+    working_loop = app.loop
+
+    def reject(_coro):
+        raise RuntimeError("loop unavailable")
+
+    async def work():
+        pass
+
+    unused = work()
+    app.loop = SimpleNamespace(submit=reject)
+    with pytest.raises(RuntimeError, match="loop unavailable"):
+        app._run_task(unused, app.parse_btn)
+    assert inspect.getcoroutinestate(unused) == inspect.CORO_CLOSED
+    assert app.parse_btn.options["state"] == "normal"
+    app.loop = working_loop
+
+    async def scenario():
+        app._run_task(work(), app.parse_btn)
+        await app.loop.drain()
+        pump()
+        assert app.parse_btn.options["state"] == "normal"
+
+    asyncio.run(scenario())
+
+
+def test_rendered_tk_parse_button_tracks_task_across_account_switches(tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    from tkinter import ttk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+    app, secondary, _ = parse_app(tmp_path)
+    app.root = root
+    root.title("离线解析状态回归")
+    root.geometry("360x120")
+    app.parse_btn = ttk.Button(root, text="解析所选", command=app.on_parse)
+    app.parse_btn.pack(pady=36)
+
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def parse(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+
+        monkeypatch.setattr(gui, "parse_channel", parse)
+        try:
+            root.update()
+            app.parse_btn.invoke()
+            await asyncio.wait_for(started.wait(), 1)
+            app._switch_main_account(secondary.id)
+            app._switch_main_account("default")
+            root.update()
+            assert app.parse_btn.instate(["disabled"])
+            app.parse_btn.invoke()
+            app.on_parse()
+            assert len(app.loop.tasks) == 1
+            release.set()
+            await app.loop.drain()
+            root.update()
+            assert app.parse_btn.instate(["!disabled"])
+            app.parse_btn.invoke()
+            await app.loop.drain()
+            root.update()
+            assert len(app.loop.tasks) == 2
+            assert app.parse_btn.instate(["!disabled"])
+        finally:
+            release.set()
+            await app.loop.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        root.destroy()

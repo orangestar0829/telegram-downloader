@@ -7,10 +7,11 @@ MONITOR_AUTO_THROTTLE is a newer account-only opt-in, not a legacy env input.
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
-from tgdl import cli, config
+from tgdl import cli, config, gui
 from tgdl.accounts import AccountRegistry
 from tgdl.errors import TGDLInputError
 
@@ -211,4 +212,39 @@ def test_cli_download_consumes_process_settings_through_existing_entry(isolated_
     assert seen[0]["download_dir"] == isolated_config.root / "process-downloads"
     assert seen[0]["temp_download_dir"] == isolated_config.root / "process-staging"
     assert (seen[0]["concurrency"], seen[0]["retries"], seen[0]["chunk_concurrency"]) == (5, 4, 3)
+    assert_process_unchanged()
+
+
+def test_gui_default_login_and_remember_phone_keep_effective_process_settings(
+    isolated_config, monkeypatch,
+):
+    app = object.__new__(gui._App)
+    app._closing = False
+    app._login_dialog = app._default_login_future = app.client = None
+    app._account_registry = isolated_config
+    app._extra_runtimes, app._extra_futures = {}, {}
+    app._view_account_id = "default"
+    app.api_id_var = app.api_hash_var = SimpleNamespace(get=lambda: "")
+    app.messagebox = SimpleNamespace(
+        showwarning=lambda *_: pytest.fail("process credentials must allow default login"),
+    )
+    dialogs = []
+
+    class Dialog:
+        def __init__(self, _app, _name, *, on_close, remember_phone):
+            self.flow = SimpleNamespace(authenticate=object())
+            self.remember_phone = remember_phone
+            dialogs.append(self)
+
+    def submit(coro):
+        coro.close()  # The login UI boundary is offline; no client or credentials are used.
+        return SimpleNamespace(add_done_callback=lambda _: None)
+
+    app.loop = SimpleNamespace(submit=submit)
+    monkeypatch.setattr(gui, "TelegramLoginDialog", Dialog)
+    app.on_login()
+    assert len(dialogs) == 1
+    dialogs[0].remember_phone(PROCESS_VALUES["TELEGRAM_PHONE"])
+    # Saving the successful login must not mask credentials/proxy with empty GUI defaults.
+    assert_process_settings(config.load_settings(), isolated_config)
     assert_process_unchanged()

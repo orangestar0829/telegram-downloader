@@ -369,6 +369,8 @@ class AccountMonitorRuntime:
                 monitor_flow=flow,
             )
             if stats.media_timeout:
+                # Keep the observed timeout if metadata recheck raises or is cancelled.
+                media_timeout = True
                 unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
                 media_timeout = not unreadable_reply
             if stats.failed and not stats.media_timeout:
@@ -413,7 +415,9 @@ class AccountMonitorRuntime:
                 self.log(f"[下载异常] {target} 消息 {mid}: {exc}")
         finally:
             if media_timeout:
-                retry = history.finish_media_timeout(self.account.id, peer, mid, token=claim_token)
+                retry = history.finish_media_timeout(
+                    self.account.id, peer, mid, token=claim_token, cooldown=cooldown,
+                )
                 if retry is not None:
                     self.log(f"[下载超时] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
             elif unreadable_reply:

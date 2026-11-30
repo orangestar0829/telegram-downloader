@@ -580,14 +580,19 @@ class DownloadHistory:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             owned = self._release_claim_locked(account_id, peer_id, message_id, token, now)
-            if owned and cooldown > 0:
-                self._connection.execute(
-                    """INSERT INTO account_attempt_backoff(account_id,peer_id,message_id,retry_after)
-                       VALUES (?,?,?,?) ON CONFLICT(account_id,peer_id,message_id)
-                       DO UPDATE SET retry_after=excluded.retry_after""",
-                    (account_id, peer_id, message_id, now + cooldown),
-                )
+            if owned:
+                self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
             return owned
+
+    def _set_attempt_backoff_locked(self, account_id: str, peer_id: int, message_id: int,
+                                   cooldown: float, now: float) -> None:
+        if cooldown > 0:
+            self._connection.execute(
+                """INSERT INTO account_attempt_backoff(account_id,peer_id,message_id,retry_after)
+                   VALUES (?,?,?,?) ON CONFLICT(account_id,peer_id,message_id)
+                   DO UPDATE SET retry_after=excluded.retry_after""",
+                (account_id, peer_id, message_id, now + cooldown),
+            )
 
     def is_media_alternate(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -613,13 +618,16 @@ class DownloadHistory:
             ).rowcount == 1
 
     def finish_media_timeout(self, account_id: str, peer_id: int, message_id: int, *,
-                             token: str, now: float | None = None) -> MediaRetry | None:
+                             token: str, cooldown: float = 0,
+                             now: float | None = None) -> MediaRetry | None:
+        """Count the timeout and retain this account's server wait in one transaction."""
         key = (peer_id, message_id)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if not self._release_claim_locked(account_id, peer_id, message_id, token, now):
                 return None
+            self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
             previous = self._connection.execute(
                 "SELECT rounds,fallback_token FROM media_timeout_retry WHERE peer_id=? AND message_id=?",
                 key,
