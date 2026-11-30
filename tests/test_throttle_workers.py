@@ -16,6 +16,7 @@ from tgdl.accounts import Account, AccountRegistry
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.config import load_settings, read_env_values, update_env
 from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.monitor import ScheduledScanGate
 from tgdl.slots import SlotCoordinator, make_plan
 
 
@@ -66,6 +67,7 @@ def setup_workers(account_id, tmp_path, monkeypatch, *, include_live=False):
     app = object.__new__(gui._App)
     app._account_registry = registry
     app._monitor_throttle_publications = {}
+    app._scheduled_scan_gate = ScheduledScanGate()
     app._extra_runtimes = {}
     client = SimpleNamespace(get_messages=get_messages)
 
@@ -367,7 +369,7 @@ def test_secondary_restarts_monitor_generation_without_reconnecting(tmp_path, mo
 
 
 @pytest.mark.parametrize("account_id", ["default", "secondary"])
-def test_flow_cut_drains_existing_files_and_prioritizes_realtime_then_ordinary(
+def test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery(
     tmp_path, monkeypatch, account_id,
 ):
     app, owner, db, env, launch, stop, download_module = setup_workers(
@@ -399,8 +401,14 @@ def test_flow_cut_drains_existing_files_and_prioritizes_realtime_then_ordinary(
                                peer_id, history, claim_token, on_claim_committed, monitor_flow, **_):
                 mid = message.id
                 flows[mid] = monitor_flow
+                pause = monitor_flow.pause
+                pause.register()
                 starts.put_nowait(mid)
-                await gates[mid].wait()
+                try:
+                    await gates[mid].wait()
+                    await pause.checkpoint()
+                finally:
+                    pause.unregister()
                 assert history.mark_claim_saved(
                     account_id, peer_id, mid, "video", Path(base), token=claim_token,
                 )
@@ -421,21 +429,40 @@ def test_flow_cut_drains_existing_files_and_prioritizes_realtime_then_ordinary(
 
                 ledger.enqueue_media([old])
                 ledger.commit_realtime(account_id, 200, "epoch", 12, [live])
-                gates[1].set()
-                async def wait_saved():
-                    while not ledger.contains(100, 1):
+                async def wait_for_pause_request():
+                    while not flows[1].pause.requested:
                         await asyncio.sleep(0.01)
-                await asyncio.wait_for(wait_saved(), 3)
+
+                await asyncio.wait_for(wait_for_pause_request(), 3)
+                scan_gate = owner._scheduled_scan_gate
+                scan_row = {"target": "@scheduled"}
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] is None
+                gates[1].set()
+                await asyncio.wait_for(flows[1].pause.wait_suspended(), 3)
+                assert ledger.has_live_claim(100, 1)  # keep bytes and ownership
                 with pytest.raises(asyncio.TimeoutError):
                     await asyncio.wait_for(starts.get(), 0.5)
                 assert ledger.has_live_claim(200, 11)  # no forced cancellation
 
                 gates[11].set()
                 assert await asyncio.wait_for(starts.get(), 3) == 12  # live first
-                with pytest.raises(asyncio.TimeoutError):
-                    await asyncio.wait_for(starts.get(), 0.5)
                 gates[12].set()
-                assert await asyncio.wait_for(starts.get(), 3) == 2  # no live work
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(starts.get(), 0.75)
+                assert flows[1].pause.safely_suspended  # idle live slot is not lent
+                assert not ledger.contains(100, 1)
+
+                clock.now += 10
+                for _ in range(1800):
+                    clock.now += 1
+                    governor.on_success(clock.now - 1, 512 * 1024)
+                assert governor.effective_workers == 2
+                # Capacity is now back, but the download dispatcher has not
+                # acknowledged the resume yet, so new scans remain gated.
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] is None
+                assert await asyncio.wait_for(starts.get(), 3) == 2
+                assert ledger.contains(100, 1)  # original coroutine resumed first
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] == scan_row
                 gates[2].set()
             finally:
                 for gate in gates.values():

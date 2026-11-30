@@ -30,9 +30,9 @@ from tgdl.downloader import (
 )
 from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia, UnreadableRetry
-from tgdl.monitor import MonitorUnreadableSummary, choose_monitor_download, load_channels, next_due_channel
+from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_monitor_download, load_channels
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
-from tgdl.realtime_burst import RealtimeBurst, realtime_candidates
+from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import RealtimeDispatch
 from tgdl.qr_auth import login_with_qr
@@ -119,6 +119,7 @@ class AccountMonitorRuntime:
         self._monitor_controls = threading.RLock()
         self._monitor_scan_stop = threading.Event()
         self._monitor_scan_stop.set()
+        self._scheduled_scan_gate = ScheduledScanGate()
         self._configured_paths: tuple[Path, Path | None] | None = None
         self._cancel_transfers_requested = threading.Event()
         self.status = "未启动"
@@ -159,6 +160,7 @@ class AccountMonitorRuntime:
             self.peer_by_target.clear()
             # A scan still unwinding from an earlier Stop keeps its set event.
             self._monitor_scan_stop = threading.Event()
+            self._scheduled_scan_gate = ScheduledScanGate()
             return True
 
     def stop_monitoring(self) -> None:
@@ -224,9 +226,11 @@ class AccountMonitorRuntime:
                 with self._monitor_controls:
                     if scan_stop.is_set():
                         continue
-                    item = next_due_channel(
+                    gate = self._scheduled_scan_gate
+                    item, scan_epoch = gate.select(
                         [x for x in channels if x["target"] not in self._blocked],
                         self._next_at, now, self._slice_cursor,
+                        ordinary_capacity=self._slots.ordinary_capacity(self.account.id, 8),
                     )
                     if item is not None:
                         self._slice_cursor += 1
@@ -245,6 +249,7 @@ class AccountMonitorRuntime:
                         monitor_direction=item.get("direction", "newest"),
                         slice_size=20, match_limit=min(20, remaining),
                         stop_event=scan_stop,
+                        should_pause=lambda: gate.interrupted(scan_epoch),
                         on_channel_resolved=lambda title, peer_id: self._channel_resolved(
                             target, title, peer_id, scan_stop
                         ),
@@ -252,6 +257,7 @@ class AccountMonitorRuntime:
                 except asyncio.CancelledError:
                     raise
                 except UnsupportedSharedMonitorPeer as exc:
+                    gate.finish(target, continuing=False)
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
@@ -260,6 +266,7 @@ class AccountMonitorRuntime:
                     self.log(f"[监控已暂停] {item.get('name') or '该目标'}：{exc}")
                     continue
                 except Exception as exc:
+                    gate.finish(target, continuing=False)
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
@@ -270,6 +277,10 @@ class AccountMonitorRuntime:
                 with self._monitor_controls:
                     if scan_stop.is_set():
                         continue
+                    if result.scan_paused:
+                        self._next_at[target] = time.time()
+                        gate.finish(target, continuing=True)
+                        continue
                     self._batch_used[target] = self._batch_used.get(target, 0) + result.matched
                     round_done = not result.more_pending or self._batch_used[target] >= quota
                     if round_done:
@@ -277,6 +288,7 @@ class AccountMonitorRuntime:
                         self._next_at[target] = time.time() + int(item["minutes"]) * 60
                     else:
                         self._next_at[target] = time.time()
+                    gate.finish(target, continuing=not round_done)
                 if round_done:
                     self.log(
                         f"[扫描] {item.get('name') or target} 完成: "
@@ -440,6 +452,8 @@ class AccountMonitorRuntime:
         active_jobs = {}
         pauses: dict[tuple[int, int], MonitorPause] = {}
         paused_since: dict[tuple[int, int], float] = {}
+        capacity_pauses: set[tuple[int, int]] = set()
+        recovery_files: set[tuple[int, int]] = set()
         staged_jobs = set()
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
@@ -464,13 +478,10 @@ class AccountMonitorRuntime:
             if self.on_progress_state is not None:
                 self.on_progress_state(*key, status)
 
-        def resume(key):
+        def resume(key, limit):
             task, target, _began, token = active[key]
             if key not in active_slots:
-                if (governor is not None and governor.effective_workers < workers
-                        and len(active_slots) >= governor.effective_workers):
-                    return False
-                slot = slots.acquire(account_id, workers, file_key=key, scheduled_monitor=True)
+                slot = slots.acquire(account_id, limit, file_key=key, scheduled_monitor=True)
                 if slot is None:
                     return False
                 active_slots[key] = slot
@@ -478,11 +489,13 @@ class AccountMonitorRuntime:
                 paused_since.pop(key, None)
                 self.running_count = len(active_slots)
                 progress_state(key, "恢复中")
+            capacity_pauses.discard(key)
+            recovery_files.discard(key)
             burst.ordinary_started(key, time.monotonic())
             pauses[key].resume()
             return True
 
-        def launch(item, job, generation, *, realtime=False, borrow=False):
+        def launch(item, job, generation, limit, *, realtime=False, borrow=False):
             nonlocal last_realtime_peer
             storage = self._configured_paths
             transfer_settings = settings if storage is None else replace(
@@ -490,7 +503,7 @@ class AccountMonitorRuntime:
             )
             key = (job.peer_id, job.message_id)
             slot = slots.acquire(
-                account_id, workers, job.peer_id if realtime else None,
+                account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
                 realtime_item=item if realtime else None,
             )
@@ -551,6 +564,8 @@ class AccountMonitorRuntime:
                     committed.discard(token)
                     burst.finished(key)
                     active_jobs.pop(key)
+                    capacity_pauses.discard(key)
+                    recovery_files.discard(key)
                     pauses.pop(key)
                     staged_jobs.discard(key)
                     if key in realtime_jobs:
@@ -613,10 +628,10 @@ class AccountMonitorRuntime:
                     channels = self._channels() if monitoring else ()
                     by_target = {item["target"]: item for item in channels}
                     reserved = slots.reserved_peers()
-                    ordinary_capacity = slots.ordinary_capacity(account_id, workers)
+                    saved_ordinary = slots.ordinary_capacity(account_id, workers)
                     # A yielded file still owns its lease and bytes. Retire it
                     # only when an edit made an ordinary resume impossible.
-                    for key in burst.preempted.copy():
+                    for key in burst.preempted | capacity_pauses:
                         if key in retiring or not pauses[key].safely_suspended:
                             continue
                         permit = active_slots.pop(key, None)
@@ -629,26 +644,53 @@ class AccountMonitorRuntime:
                             self.log(f"[调度] {target}：暂停定时下载，让出名额给实时任务")
                         task, target, _began, token = active[key]
                         item = by_target.get(target)
-                        if (not ordinary_capacity or key[0] in reserved
+                        if (not saved_ordinary or key[0] in reserved
                                 or (monitoring and (item is None or item.get("mode") == "realtime"))):
                             retiring.add(key)
                             task.cancel()
                             self.log(f"[调度] {target} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
                     self.running_count = len(active_slots)
                     if not monitoring:
-                        for key in burst.preempted.copy():
-                            if key not in retiring:
-                                resume(key)
+                        for key in burst.preempted | capacity_pauses:
+                            if (key not in retiring and (key in active_slots
+                                    or len(active_slots) < governor.effective_workers)):
+                                resume(key, workers)
                         await asyncio.sleep(0.25)
                         continue
 
                     file_cap = governor.effective_workers
+                    ordinary_capacity = slots.ordinary_capacity(account_id, file_cap)
+                    if not ordinary_capacity:
+                        already_paused = {
+                            key for key, ctl in pauses.items()
+                            if ctl.requested and key not in realtime_jobs and key not in retiring
+                        }
+                        capacity_pauses.update(already_paused)
+                        burst.preempted.difference_update(already_paused)
+                    if not ordinary_capacity or (ordinary_capacity < saved_ordinary and ordinary_capacity < file_cap):
+                        ranked = sorted(
+                            (key for key in active_slots if key not in realtime_jobs),
+                            key=lambda key: (
+                                int(by_target.get(active[key][1], {}).get("priority", 0)),
+                                active[key][2],
+                            ),
+                        )
+                        capacity_pauses.update(pause_excess_scheduled(
+                            ranked, ordinary_capacity, pauses, burst.preempted,
+                            excluded=staged_jobs | retiring | {k for k in ranked if active[k][3] in committed},
+                        ))
+                    if not ordinary_capacity:
+                        recovery_files.update(capacity_pauses)
+                    recovering = recovery_files - retiring
+                    with self._monitor_controls:
+                        if self._monitor_scan_stop is generation and not generation.is_set():
+                            self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
                     if file_cap < workers and len(active_slots) >= file_cap:
                         await asyncio.sleep(0.25)
                         continue
                     ready = getattr(self, "_realtime_ready", ())
                     after_peer = last_realtime_peer if file_cap < workers else None
-                    if any(launch(item, job, generation, realtime=True)
+                    if any(launch(item, job, generation, workers, realtime=True)
                            for item, job in realtime_candidates(
                                channels, ready, slots, history, account_id, workers, active, after_peer=after_peer,
                            )):
@@ -663,13 +705,13 @@ class AccountMonitorRuntime:
                         burst.no_ordinary_demand()
 
                     def launch_overflow():
-                        return any(launch(item, job, generation, realtime=True, borrow=True)
+                        return any(launch(item, job, generation, file_cap, realtime=True, borrow=True)
                                    for item, job in overflow)
 
                     if overflow and not burst.ordinary_turn:
                         if launch_overflow():
                             continue
-                        if not slots.available(account_id, workers):
+                        if not slots.available(account_id, file_cap):
                             victims = sorted(
                                 (key for key in active_slots if key not in realtime_jobs
                                  and key not in retiring and key not in staged_jobs
@@ -680,7 +722,13 @@ class AccountMonitorRuntime:
                                 ),
                             )
                             burst.request(pauses, victims, now)
-                    elif slots.available(account_id, workers):
+                    elif recovering:
+                        if ordinary_capacity:
+                            for key in sorted(recovering, key=lambda key: paused_since.get(key, float("inf"))):
+                                if key in paused_since and resume(key, file_cap):
+                                    self.log(f"[调度] {active[key][1]}：恢复定时下载")
+                                    break
+                    elif slots.available(account_id, file_cap):
                         ordinary_candidates = []
                         for item in channels:
                             target = item["target"]
@@ -704,7 +752,7 @@ class AccountMonitorRuntime:
                             ):
                                 key = (job.peer_id, job.message_id)
                                 if key not in active and slots.available(
-                                    account_id, workers, file_key=key,
+                                    account_id, file_cap, file_key=key,
                                 ):
                                     ordinary_candidates.append((item, job))
                                     break
@@ -729,10 +777,10 @@ class AccountMonitorRuntime:
                             ]
                             if same_rank_suspended:
                                 key = min(same_rank_suspended, key=paused_since.__getitem__)
-                                if resume(key):
+                                if resume(key, file_cap):
                                     self.log(f"[调度] {active[key][1]}：恢复定时下载")
                                     continue
-                            elif launch(item, job, generation):
+                            elif launch(item, job, generation, file_cap):
                                 continue
                         elif overflow:
                             # No eligible ordinary job needs the return turn.

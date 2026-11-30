@@ -54,14 +54,14 @@ from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
-    choose_monitor_download, configure_monitor_mode, load_channels, next_due_channel, save_channels,
+    ScheduledScanGate, choose_monitor_download, configure_monitor_mode, load_channels, save_channels,
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import RealtimeDispatch
-from tgdl.realtime_burst import RealtimeBurst, realtime_candidates
+from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
@@ -313,6 +313,7 @@ class _App:
         self._monitor_download_future = None
         self._monitor_worker_task = None
         self._monitor_scan_stop = threading.Event()
+        self._scheduled_scan_gate = ScheduledScanGate()
         self._monitor_download_stop = threading.Event()
         self._monitor_slice_cursor = 0
         self._monitor_batch_used: dict[str, int] = {}
@@ -1044,6 +1045,7 @@ class _App:
         # Existing scans get the old (possibly set) event and cannot resume
         # unobserved when a new monitor session starts.
         self._monitor_scan_stop = threading.Event()
+        self._scheduled_scan_gate = ScheduledScanGate()
         self._monitor_download_stop.clear()
         self._monitor_batch_used.clear()
         self._monitor_totals.clear()
@@ -1160,8 +1162,10 @@ class _App:
             # Rotate a 20-message slice per channel, not a complete 500-media
             # batch. Sort by numeric priority, with cyclic fairness among
             # channels eligible in this tick.
-            item = next_due_channel(
-                self._monitored, self._monitor_next, now, self._monitor_slice_cursor
+            gate = self._scheduled_scan_gate
+            item, scan_epoch = gate.select(
+                self._monitored, self._monitor_next, now, self._monitor_slice_cursor,
+                ordinary_capacity=self._slots.ordinary_capacity("default", 8),
             )
             if item is not None:
                 self._monitor_slice_cursor += 1
@@ -1186,6 +1190,7 @@ class _App:
                         monitor_direction=item.get("direction", "newest"),
                         slice_size=20, match_limit=min(20, remaining),
                         stop_event=scan_stop,
+                        should_pause=lambda: gate.interrupted(scan_epoch),
                         on_channel_resolved=resolved,
                     )
                 # Reserve a slice for this channel without blocking Tk or
@@ -1195,12 +1200,8 @@ class _App:
                 self._monitor_scan_inflight = True
                 def finish_scan(result=None, error=None):
                     self._monitor_scan_inflight = False
-                    if scan_stop.is_set():
-                        return
-                    if error is not None:
-                        self._monitor_scan_error(target, error)
-                    elif result is not None:
-                        self._monitor_slice_done(target, result)
+                    if not scan_stop.is_set():
+                        self._finish_scheduled_slice(gate, target, result, error)
 
                 def scanned(done):
                     try:
@@ -1239,6 +1240,16 @@ class _App:
         self._monitor_refresh()
         self._monitor_job = self.root.after(1000, self._monitor_tick)
 
+    def _finish_scheduled_slice(self, gate, target, result, error):
+        continuing = False
+        try:
+            if error is not None:
+                self._monitor_scan_error(target, error)
+            elif result is not None:
+                continuing = self._monitor_slice_done(target, result)
+        finally:
+            gate.finish(target, continuing=continuing)
+
     def _monitor_scan_error(self, target: str, exc: Exception) -> None:
         self._monitor_scan_inflight = False
         if not self._monitor_active:
@@ -1249,21 +1260,25 @@ class _App:
         name = (item.get("name") or target) if item else target
         self._log(f"[扫描异常] {name}：失败｜60秒后重试｜{exc}\n")
 
-    def _monitor_slice_done(self, target: str, result) -> None:
+    def _monitor_slice_done(self, target: str, result) -> bool:
         self._monitor_scan_inflight = False
         if not self._monitor_active:
-            return
+            return False
         item = next((x for x in self._monitored if x["target"] == target), None)
         if item is None:
-            return
+            return False
+        if result.scan_paused:
+            self._monitor_next[target] = time.time()
+            return True
         self._monitor_batch_used[target] = self._monitor_batch_used.get(target, 0) + result.matched
         quota_reached = self._monitor_batch_used[target] >= int(item.get("batch_size", 100))
         self._monitor_log_progress(target, result, quota_reached=quota_reached)
         if not result.more_pending or quota_reached:
             self._monitor_batch_used[target] = 0
             self._monitor_next[target] = time.time() + item["minutes"] * 60
-        else:
-            self._monitor_next[target] = time.time()
+            return False
+        self._monitor_next[target] = time.time()
+        return True
 
     async def _monitor_download_worker(self, concurrency: int, retries: int, chunks: int):
         from tgdl.realtime_runtime import supervise
@@ -1317,6 +1332,8 @@ class _App:
         paused_since: dict[tuple[int, int], float] = {}
         manual_turn_until = 0.0
         last_realtime_peer = None
+        capacity_pauses = set()
+        scan_gate = getattr(self, "_scheduled_scan_gate", None)
         limiter = SharedSpeedLimiter()
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
@@ -1332,6 +1349,16 @@ class _App:
             slot = active_slots.pop(key, None)
             if slot is not None:
                 slots.release(slot)
+
+        def resume_scheduled(key, slot, item):
+            active_slots[key] = slot
+            paused_since.pop(key, None)
+            suspended_accounted.discard(key)
+            active_started[key] = time.monotonic()
+            pauses[key].resume()
+            burst.ordinary_started(key, active_started[key])
+            self._monitor_progress_state(key[0], key[1], "恢复中")
+            dispatch_log.add("resumed", item.get("name") or item["target"])
 
         def launch(item, job, workers, *, realtime=False, borrow=False):
             nonlocal last_realtime_peer
@@ -1503,6 +1530,7 @@ class _App:
                     was_realtime = key in realtime_jobs
                     realtime_jobs.discard(key)
                     burst.finished(key)
+                    capacity_pauses.discard(key)
                     retiring.discard(key)
                     committed.discard(token)
                     active_jobs.pop(key)
@@ -1541,11 +1569,10 @@ class _App:
                             task.cancel()
                             print(f"[监控] 下载租约已失效，停止任务 {key}")
                     last_lease_refresh = now_lease
-                # Keep the saved slot reservations intact: the transient cap
-                # limits starting/resuming monitored files, not manual tasks.
-                effective_concurrency = configured_workers
                 file_cap = governor.effective_workers
-                ordinary_capacity = slots.ordinary_capacity("default", effective_concurrency)
+                saved_ordinary = slots.ordinary_capacity("default", configured_workers)
+                ordinary_capacity = slots.ordinary_capacity("default", file_cap)
+                stopping = self._monitor_download_stop.is_set()
                 reserved = slots.reserved_peers()
                 by_target = {item["target"]: item for item in self._monitored}
                 # A paused file normally keeps its durable claim while yielding
@@ -1556,12 +1583,12 @@ class _App:
                         continue
                     release_slot(key)
                     item = by_target.get(active_target[key])
-                    if (ordinary_capacity == 0 or item is None
+                    if (saved_ordinary == 0 or item is None
                             or item.get("mode") == "realtime" or key[0] in reserved):
                         retiring.add(key)
                         active[key].cancel()
                         print(f"[调度] {active_target[key]} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
-                if self._monitor_download_stop.is_set():
+                if stopping:
                     # Drain already-started files and renew their leases; do
                     # not borrow an idle reservation to resume a paused file.
                     for key, ctl in pauses.items():
@@ -1570,7 +1597,7 @@ class _App:
                         if key not in active_slots:
                             if file_cap < configured_workers and len(active_slots) >= file_cap:
                                 continue
-                            slot = slots.acquire("default", effective_concurrency, file_key=key, scheduled_monitor=True)
+                            slot = slots.acquire("default", configured_workers, file_key=key, scheduled_monitor=True)
                             if slot is None:
                                 continue
                             active_slots[key] = slot
@@ -1624,21 +1651,43 @@ class _App:
                     priority_logged = False
                 self._monitor_active_transfers = len(running_keys)
                 self._monitor_total_transfers = len(active)
+                if not ordinary_capacity:
+                    already_paused = {
+                        key for key, ctl in pauses.items()
+                        if ctl.requested and key not in realtime_jobs and key not in retiring
+                    }
+                    capacity_pauses.update(already_paused)
+                    burst.preempted.difference_update(already_paused)
+                if not ordinary_capacity or (ordinary_capacity < saved_ordinary and ordinary_capacity < file_cap):
+                    ranked = sorted(ordinary_running, key=lambda key: (
+                        int(by_target.get(active_target[key], {}).get("priority", 0)),
+                        active_started[key],
+                    ))
+                    for key in pause_excess_scheduled(
+                        ranked, ordinary_capacity, pauses, burst.preempted,
+                        excluded=staged_jobs | retiring | {k for k in ranked if claims[k] in committed},
+                    ):
+                        pause_requested_at.setdefault(key, time.monotonic())
+                        if not ordinary_capacity:
+                            capacity_pauses.add(key)
+                recovering = capacity_pauses - retiring
+                if scan_gate is not None:
+                    scan_gate.publish(not ordinary_capacity or bool(recovering))
                 if file_cap < configured_workers and len(running_keys) >= file_cap:
                     await wait_for_work(0.25)
                     continue
                 ready = getattr(self, "_realtime_ready", ())
                 after_peer = last_realtime_peer if file_cap < configured_workers else None
-                if any(launch(item, job, effective_concurrency, realtime=True)
+                if any(launch(item, job, configured_workers, realtime=True)
                        for item, job in realtime_candidates(
                            self._monitored, ready, slots, history, "default",
-                           effective_concurrency, active, after_peer=after_peer,
+                           configured_workers, active, after_peer=after_peer,
                        )):
                     self._monitor_active_transfers = len(active_slots)
                     continue
                 overflow = list(realtime_candidates(
                     self._monitored, ready, slots, history, "default",
-                    effective_concurrency, active, borrow=True, after_peer=after_peer,
+                    file_cap, active, borrow=True, after_peer=after_peer,
                 )) if ordinary_capacity else []
                 if not overflow or burst.ordinary_turn:
                     burst.withdraw(pauses, active_slots, retiring)
@@ -1648,7 +1697,7 @@ class _App:
                     manual_turn_until = 0.0
 
                 def launch_overflow():
-                    return any(launch(item, job, effective_concurrency, realtime=True, borrow=True)
+                    return any(launch(item, job, file_cap, realtime=True, borrow=True)
                                for item, job in overflow)
 
                 if overflow and not burst.ordinary_turn:
@@ -1657,7 +1706,7 @@ class _App:
                         continue
                     # SSD staging may own cache capacity needed by the next
                     # realtime file, and existing manual permits are not ours.
-                    if not slots.available("default", effective_concurrency):
+                    if not slots.available("default", file_cap):
                         victims = sorted(
                             (key for key in ordinary_running if key not in staged_jobs
                              and key not in retiring and claims[key] not in committed),
@@ -1680,7 +1729,7 @@ class _App:
                 # 100 ms. On a sustained-burst return turn give it a chance
                 # to take the freed permit, but don't wait for its next page.
                 if (overflow and burst.ordinary_turn and manual_busy
-                        and slots.available("default", effective_concurrency)):
+                        and slots.available("default", file_cap)):
                     if manual_turn_until == 0.0:
                         manual_turn_until = time.monotonic() + 0.25
                     if time.monotonic() < manual_turn_until:
@@ -1688,6 +1737,19 @@ class _App:
                         continue
                 else:
                     manual_turn_until = 0.0
+                if recovering:
+                    if ordinary_capacity and not manual_busy:
+                        for key in sorted(recovering, key=lambda key: paused_since.get(key, float("inf"))):
+                            if key in active_slots or key not in paused_since:
+                                continue
+                            slot = slots.acquire("default", file_cap, file_key=key, scheduled_monitor=True)
+                            if slot is None:
+                                continue
+                            resume_scheduled(key, slot, by_target[active_target[key]])
+                            capacity_pauses.discard(key)
+                            break
+                    await wait_for_work(0.1)
+                    continue
                 pending = []
                 if ordinary_capacity:
                     candidates = sorted(
@@ -1766,7 +1828,7 @@ class _App:
                             pause_requested_at[victim] = time.monotonic()
                             await wait_for_work(0.1)
                             continue
-                    if not slots.available("default", effective_concurrency):
+                    if not slots.available("default", file_cap):
                         await wait_for_work(0.25)
                         continue
                     active_counts: dict[str, int] = {}
@@ -1826,20 +1888,13 @@ class _App:
                         item, job = selected
                         key = (job.peer_id, job.message_id)
                         if key in active:
-                            slot = slots.acquire("default", effective_concurrency, file_key=key, scheduled_monitor=True)
+                            slot = slots.acquire("default", file_cap, file_key=key, scheduled_monitor=True)
                             if slot is None:
                                 await wait_for_work(0.25)
                                 continue
-                            active_slots[key] = slot
-                            paused_since.pop(key, None)
-                            suspended_accounted.discard(key)
-                            active_started[key] = time.monotonic()
-                            pauses[key].resume()
-                            burst.ordinary_started(key, active_started[key])
-                            self._monitor_progress_state(key[0], key[1], "恢复中")
-                            dispatch_log.add("resumed", item.get("name") or item["target"])
+                            resume_scheduled(key, slot, item)
                             continue
-                        if not launch(item, job, effective_concurrency):
+                        if not launch(item, job, file_cap):
                             await wait_for_work(0.03)
                             continue
                         self._monitor_active_transfers = len(running_keys) + 1
