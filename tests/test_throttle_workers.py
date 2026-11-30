@@ -16,6 +16,7 @@ from tgdl.accounts import Account, AccountRegistry
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.config import load_settings, read_env_values, update_env
 from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.monitor import ScheduledScanGate
 from tgdl.slots import SlotCoordinator, make_plan
 
 
@@ -66,6 +67,7 @@ def setup_workers(account_id, tmp_path, monkeypatch, *, include_live=False):
     app = object.__new__(gui._App)
     app._account_registry = registry
     app._monitor_throttle_publications = {}
+    app._scheduled_scan_gate = ScheduledScanGate()
     app._extra_runtimes = {}
     client = SimpleNamespace(get_messages=get_messages)
 
@@ -432,6 +434,9 @@ def test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery(
                         await asyncio.sleep(0.01)
 
                 await asyncio.wait_for(wait_for_pause_request(), 3)
+                scan_gate = owner._scheduled_scan_gate
+                scan_row = {"target": "@scheduled"}
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] is None
                 gates[1].set()
                 await asyncio.wait_for(flows[1].pause.wait_suspended(), 3)
                 assert ledger.has_live_claim(100, 1)  # keep bytes and ownership
@@ -452,8 +457,12 @@ def test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery(
                     clock.now += 1
                     governor.on_success(clock.now - 1, 512 * 1024)
                 assert governor.effective_workers == 2
+                # Capacity is now back, but the download dispatcher has not
+                # acknowledged the resume yet, so new scans remain gated.
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] is None
                 assert await asyncio.wait_for(starts.get(), 3) == 2
                 assert ledger.contains(100, 1)  # original coroutine resumed first
+                assert scan_gate.select([scan_row], {}, 100, 0, ordinary_capacity=1)[0] == scan_row
                 gates[2].set()
             finally:
                 for gate in gates.values():

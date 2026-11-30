@@ -541,6 +541,7 @@ class DownloadStats:
         self.last_message_id = 0
         self.scan_upper = 0
         self.scan_completed = 0
+        self.scan_paused = False
         self.queued = 0
         self.scanned_messages = 0
 
@@ -577,6 +578,7 @@ async def scan_monitor_slice(
     match_limit: int = 20,
     account_id: str = "default",
     stop_event: threading.Event | None = None,
+    should_pause: Callable[[], bool] | None = None,
     on_channel_resolved: Callable[[str, int], None] | None = None,
 ) -> DownloadStats:
     """Scan only a small Telegram message slice, without downloading files.
@@ -589,7 +591,22 @@ async def scan_monitor_slice(
         raise ValueError("Invalid monitor direction")
     if slice_size < 1 or match_limit < 1:
         raise ValueError("Monitor slice and match limits must be positive")
+    def interrupted() -> bool:
+        return ((stop_event is not None and stop_event.is_set())
+                or (should_pause is not None and should_pause()))
+
+    def paused() -> DownloadStats:
+        # Do not advance the cursor or charge the batch for uncommitted work.
+        stats = DownloadStats()
+        stats.more_pending = True
+        stats.scan_paused = True
+        return stats
+
+    if interrupted():
+        return paused()
     entity = await resolve_channel(client, target)
+    if interrupted():
+        return paused()
     if account_id != "default":
         require_shared_monitor_peer(entity)
     title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or entity.id)
@@ -609,15 +626,17 @@ async def scan_monitor_slice(
 
         starting_cycle = not upper
         if starting_cycle:
+            async for latest in client.iter_messages(entity, limit=1):
+                upper = int(latest.id)
+                break
+            if interrupted():
+                return paused()
             # Old failures from the pre-queue monitor also remain retryable.
             failures = [
                 PendingMedia(peer_id, mid, target, title, "", "")
                 for mid in history.failures(peer_id, limit=20)
             ]
             stats.queued += history.enqueue_media(failures)
-            async for latest in client.iter_messages(entity, limit=1):
-                upper = int(latest.id)
-                break
             if upper <= completed:
                 stats.scan_completed = completed
                 return stats
@@ -640,11 +659,9 @@ async def scan_monitor_slice(
         discovered: list[PendingMedia] = []
         last_seen = 0
         quota_reached = False
-        interrupted = False
         async for message in iterator:
-            if stop_event is not None and stop_event.is_set():
-                interrupted = True
-                break
+            if interrupted():
+                return paused()
             stats.scanned_messages += 1
             last_seen = int(message.id)
             if not stats.first_message_id:
@@ -665,10 +682,8 @@ async def scan_monitor_slice(
                 quota_reached = True
                 break
 
-        if interrupted:
-            # Leave the old cursor intact; all work in this slice is replayable.
-            stats.more_pending = True
-            return stats
+        if interrupted():
+            return paused()
         completed_window = not quota_reached and stats.scanned_messages < slice_size
         stats.queued += history.commit_scan_batch(
             peer_id, discovered,

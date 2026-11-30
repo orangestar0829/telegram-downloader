@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,6 +125,59 @@ def next_due_channel(
         key=lambda item: -int(item.get("priority", 0)),
     )
     return ready[turn % len(ready)] if ready else None
+
+
+class ScheduledScanGate:
+    """Hold only scheduled scans and resume interrupted batches before new ones."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._blocked = False
+        self._inflight: str | None = None
+        self._continuing: set[str] = set()
+        self._resume: set[str] = set()
+
+    def publish(self, blocked: bool) -> None:
+        with self._lock:
+            if blocked and not self._blocked:
+                self._epoch += 1
+                self._resume.update(self._continuing)
+                if self._inflight is not None:
+                    self._resume.add(self._inflight)
+            self._blocked = blocked
+
+    def interrupted(self, epoch: int) -> bool:
+        with self._lock:
+            return self._blocked or epoch != self._epoch
+
+    def select(self, items, next_at, now, turn, *, ordinary_capacity: int):
+        with self._lock:
+            if self._blocked or not ordinary_capacity or self._inflight is not None:
+                return None, self._epoch
+            eligible = {
+                item["target"] for item in items
+                if item.get("enabled", True) and item.get("mode") != REALTIME
+            }
+            self._continuing.intersection_update(eligible)
+            self._resume.intersection_update(eligible)
+            if self._resume:
+                items = [item for item in items if item["target"] in self._resume]
+            item = next_due_channel(items, next_at, now, turn)
+            if item is not None:
+                self._inflight = item["target"]
+            return item, self._epoch
+
+    def finish(self, target: str, *, continuing: bool) -> None:
+        with self._lock:
+            self._inflight = None
+            if continuing:
+                self._continuing.add(target)
+                if self._blocked:
+                    self._resume.add(target)
+            else:
+                self._continuing.discard(target)
+                self._resume.discard(target)
 
 
 def choose_monitor_download(

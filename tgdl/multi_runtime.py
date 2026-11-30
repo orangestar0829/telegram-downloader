@@ -30,7 +30,7 @@ from tgdl.downloader import (
 )
 from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia, UnreadableRetry
-from tgdl.monitor import MonitorUnreadableSummary, choose_monitor_download, load_channels, next_due_channel
+from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_monitor_download, load_channels
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
@@ -119,6 +119,7 @@ class AccountMonitorRuntime:
         self._monitor_controls = threading.RLock()
         self._monitor_scan_stop = threading.Event()
         self._monitor_scan_stop.set()
+        self._scheduled_scan_gate = ScheduledScanGate()
         self._configured_paths: tuple[Path, Path | None] | None = None
         self._cancel_transfers_requested = threading.Event()
         self.status = "未启动"
@@ -159,6 +160,7 @@ class AccountMonitorRuntime:
             self.peer_by_target.clear()
             # A scan still unwinding from an earlier Stop keeps its set event.
             self._monitor_scan_stop = threading.Event()
+            self._scheduled_scan_gate = ScheduledScanGate()
             return True
 
     def stop_monitoring(self) -> None:
@@ -224,9 +226,11 @@ class AccountMonitorRuntime:
                 with self._monitor_controls:
                     if scan_stop.is_set():
                         continue
-                    item = next_due_channel(
+                    gate = self._scheduled_scan_gate
+                    item, scan_epoch = gate.select(
                         [x for x in channels if x["target"] not in self._blocked],
                         self._next_at, now, self._slice_cursor,
+                        ordinary_capacity=self._slots.ordinary_capacity(self.account.id, 8),
                     )
                     if item is not None:
                         self._slice_cursor += 1
@@ -245,6 +249,7 @@ class AccountMonitorRuntime:
                         monitor_direction=item.get("direction", "newest"),
                         slice_size=20, match_limit=min(20, remaining),
                         stop_event=scan_stop,
+                        should_pause=lambda: gate.interrupted(scan_epoch),
                         on_channel_resolved=lambda title, peer_id: self._channel_resolved(
                             target, title, peer_id, scan_stop
                         ),
@@ -252,6 +257,7 @@ class AccountMonitorRuntime:
                 except asyncio.CancelledError:
                     raise
                 except UnsupportedSharedMonitorPeer as exc:
+                    gate.finish(target, continuing=False)
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
@@ -260,6 +266,7 @@ class AccountMonitorRuntime:
                     self.log(f"[监控已暂停] {item.get('name') or '该目标'}：{exc}")
                     continue
                 except Exception as exc:
+                    gate.finish(target, continuing=False)
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
@@ -270,6 +277,10 @@ class AccountMonitorRuntime:
                 with self._monitor_controls:
                     if scan_stop.is_set():
                         continue
+                    if result.scan_paused:
+                        self._next_at[target] = time.time()
+                        gate.finish(target, continuing=True)
+                        continue
                     self._batch_used[target] = self._batch_used.get(target, 0) + result.matched
                     round_done = not result.more_pending or self._batch_used[target] >= quota
                     if round_done:
@@ -277,6 +288,7 @@ class AccountMonitorRuntime:
                         self._next_at[target] = time.time() + int(item["minutes"]) * 60
                     else:
                         self._next_at[target] = time.time()
+                    gate.finish(target, continuing=not round_done)
                 if round_done:
                     self.log(
                         f"[扫描] {item.get('name') or target} 完成: "
@@ -435,6 +447,7 @@ class AccountMonitorRuntime:
         pauses: dict[tuple[int, int], MonitorPause] = {}
         paused_since: dict[tuple[int, int], float] = {}
         capacity_pauses: set[tuple[int, int]] = set()
+        recovery_files: set[tuple[int, int]] = set()
         staged_jobs = set()
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
@@ -471,6 +484,7 @@ class AccountMonitorRuntime:
                 self.running_count = len(active_slots)
                 progress_state(key, "恢复中")
             capacity_pauses.discard(key)
+            recovery_files.discard(key)
             burst.ordinary_started(key, time.monotonic())
             pauses[key].resume()
             return True
@@ -545,6 +559,7 @@ class AccountMonitorRuntime:
                     burst.finished(key)
                     active_jobs.pop(key)
                     capacity_pauses.discard(key)
+                    recovery_files.discard(key)
                     pauses.pop(key)
                     staged_jobs.discard(key)
                     if key in realtime_jobs:
@@ -639,7 +654,14 @@ class AccountMonitorRuntime:
 
                     file_cap = governor.effective_workers
                     ordinary_capacity = slots.ordinary_capacity(account_id, file_cap)
-                    if ordinary_capacity < saved_ordinary and ordinary_capacity < file_cap:
+                    if not ordinary_capacity:
+                        already_paused = {
+                            key for key, ctl in pauses.items()
+                            if ctl.requested and key not in realtime_jobs and key not in retiring
+                        }
+                        capacity_pauses.update(already_paused)
+                        burst.preempted.difference_update(already_paused)
+                    if not ordinary_capacity or (ordinary_capacity < saved_ordinary and ordinary_capacity < file_cap):
                         ranked = sorted(
                             (key for key in active_slots if key not in realtime_jobs),
                             key=lambda key: (
@@ -651,6 +673,12 @@ class AccountMonitorRuntime:
                             ranked, ordinary_capacity, pauses, burst.preempted,
                             excluded=staged_jobs | retiring | {k for k in ranked if active[k][3] in committed},
                         ))
+                    if not ordinary_capacity:
+                        recovery_files.update(capacity_pauses)
+                    recovering = recovery_files - retiring
+                    with self._monitor_controls:
+                        if self._monitor_scan_stop is generation and not generation.is_set():
+                            self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
                     if file_cap < workers and len(active_slots) >= file_cap:
                         await asyncio.sleep(0.25)
                         continue
@@ -688,6 +716,12 @@ class AccountMonitorRuntime:
                                 ),
                             )
                             burst.request(pauses, victims, now)
+                    elif recovering:
+                        if ordinary_capacity:
+                            for key in sorted(recovering, key=lambda key: paused_since.get(key, float("inf"))):
+                                if key in paused_since and resume(key, file_cap):
+                                    self.log(f"[调度] {active[key][1]}：恢复定时下载")
+                                    break
                     elif slots.available(account_id, file_cap):
                         ordinary_candidates = []
                         for item in channels:

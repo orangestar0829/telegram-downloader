@@ -201,3 +201,57 @@ def test_unambiguous_legacy_basic_group_pending_row_cannot_be_claimed(monitor_en
     ).fetchone()
     assert saved_legacy == ("-123", "old")
     history.close()
+
+
+def test_capacity_pause_during_slice_preserves_cursor_and_queued_work(monitor_env):
+    from contextlib import closing
+    from tgdl.monitor import ScheduledScanGate
+
+    gate = ScheduledScanGate()
+    old = {"target": "@photos"}
+    new = {"target": "@new", "priority": 10}
+
+    class InterruptedTelegram(FakeTelegram):
+        async def iter_messages(self, entity, **kwargs):
+            async for message in super().iter_messages(entity, **kwargs):
+                if message.id == 3:
+                    gate.publish(True)
+                yield message
+
+    async def scenario():
+        regular = FakeTelegram(list(range(1, 7)))
+        interrupted = InterruptedTelegram(regular.ids)
+        item, epoch = gate.select([old], {}, 100, 0, ordinary_capacity=1)
+
+        async def scan(client, epoch):
+            return await downloader.scan_monitor_slice(
+                client, target="@photos", types={"photo"}, slice_size=2,
+                should_pause=lambda: gate.interrupted(epoch),
+            )
+
+        first = await scan(regular, epoch)
+        assert first.last_message_id == 5
+        gate.finish(item["target"], continuing=first.more_pending)
+        item, epoch = gate.select([old], {}, 100, 0, ordinary_capacity=1)
+        result = await scan(interrupted, epoch)
+        assert result.scan_paused and result.more_pending and not result.matched
+        gate.finish(item["target"], continuing=result.more_pending)
+        with closing(DownloadHistory(monitor_env)) as history:
+            assert history.scan_state(123) == (0, 6, 5, "newest")
+            assert [x.message_id for x in history.pending_for_target("@photos")] == [6, 5]
+        assert gate.select([old, new], {}, 100, 0, ordinary_capacity=0)[0] is None
+        assert gate.select([old, new], {}, 100, 0, ordinary_capacity=1)[0] is None
+
+        gate.publish(False)
+        assert gate.interrupted(epoch)
+        for _ in range(3):
+            item, epoch = gate.select([old, new], {}, 100, 0, ordinary_capacity=1)
+            assert item == old   # older batch resumes even against a higher-priority new scan
+            result = await scan(regular, epoch)
+            gate.finish(item["target"], continuing=result.more_pending)
+        with closing(DownloadHistory(monitor_env)) as history:
+            assert history.scan_state(123)[0] == 6
+            assert [x.message_id for x in history.pending_for_target("@photos")] == [6, 5, 4, 3, 2, 1]
+        assert gate.select([old, new], {}, 100, 0, ordinary_capacity=1)[0] == new
+
+    asyncio.run(scenario())
