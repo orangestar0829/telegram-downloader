@@ -61,7 +61,7 @@ from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import RealtimeDispatch
-from tgdl.realtime_burst import RealtimeBurst, realtime_candidates
+from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
@@ -1533,11 +1533,9 @@ class _App:
                             task.cancel()
                             print(f"[监控] 下载租约已失效，停止任务 {key}")
                     last_lease_refresh = now_lease
-                # Keep the saved slot reservations intact: the transient cap
-                # limits starting/resuming monitored files, not manual tasks.
-                effective_concurrency = configured_workers
                 file_cap = governor.effective_workers
-                ordinary_capacity = slots.ordinary_capacity("default", effective_concurrency)
+                saved_ordinary = slots.ordinary_capacity("default", configured_workers)
+                ordinary_capacity = slots.ordinary_capacity("default", file_cap)
                 reserved = slots.reserved_peers()
                 by_target = {item["target"]: item for item in self._monitored}
                 # A paused file normally keeps its durable claim while yielding
@@ -1548,7 +1546,7 @@ class _App:
                         continue
                     release_slot(key)
                     item = by_target.get(active_target[key])
-                    if (ordinary_capacity == 0 or item is None
+                    if (saved_ordinary == 0 or item is None
                             or item.get("mode") == "realtime" or key[0] in reserved):
                         retiring.add(key)
                         active[key].cancel()
@@ -1562,7 +1560,7 @@ class _App:
                         if key not in active_slots:
                             if file_cap < configured_workers and len(active_slots) >= file_cap:
                                 continue
-                            slot = slots.acquire("default", effective_concurrency, file_key=key, scheduled_monitor=True)
+                            slot = slots.acquire("default", configured_workers, file_key=key, scheduled_monitor=True)
                             if slot is None:
                                 continue
                             active_slots[key] = slot
@@ -1616,21 +1614,31 @@ class _App:
                     priority_logged = False
                 self._monitor_active_transfers = len(running_keys)
                 self._monitor_total_transfers = len(active)
+                if ordinary_capacity < saved_ordinary and ordinary_capacity < file_cap:
+                    ranked = sorted(ordinary_running, key=lambda key: (
+                        int(by_target.get(active_target[key], {}).get("priority", 0)),
+                        active_started[key],
+                    ))
+                    for key in pause_excess_scheduled(
+                        ranked, ordinary_capacity, pauses, burst.preempted,
+                        excluded=staged_jobs | retiring | {k for k in ranked if claims[k] in committed},
+                    ):
+                        pause_requested_at.setdefault(key, time.monotonic())
                 if file_cap < configured_workers and len(running_keys) >= file_cap:
                     await wait_for_work(0.25)
                     continue
                 ready = getattr(self, "_realtime_ready", ())
                 after_peer = last_realtime_peer if file_cap < configured_workers else None
-                if any(launch(item, job, effective_concurrency, realtime=True)
+                if any(launch(item, job, configured_workers, realtime=True)
                        for item, job in realtime_candidates(
                            self._monitored, ready, slots, history, "default",
-                           effective_concurrency, active, after_peer=after_peer,
+                           configured_workers, active, after_peer=after_peer,
                        )):
                     self._monitor_active_transfers = len(active_slots)
                     continue
                 overflow = list(realtime_candidates(
                     self._monitored, ready, slots, history, "default",
-                    effective_concurrency, active, borrow=True, after_peer=after_peer,
+                    file_cap, active, borrow=True, after_peer=after_peer,
                 )) if ordinary_capacity else []
                 if not overflow or burst.ordinary_turn:
                     burst.withdraw(pauses, active_slots, retiring)
@@ -1640,7 +1648,7 @@ class _App:
                     manual_turn_until = 0.0
 
                 def launch_overflow():
-                    return any(launch(item, job, effective_concurrency, realtime=True, borrow=True)
+                    return any(launch(item, job, file_cap, realtime=True, borrow=True)
                                for item, job in overflow)
 
                 if overflow and not burst.ordinary_turn:
@@ -1649,7 +1657,7 @@ class _App:
                         continue
                     # SSD staging may own cache capacity needed by the next
                     # realtime file, and existing manual permits are not ours.
-                    if not slots.available("default", effective_concurrency):
+                    if not slots.available("default", file_cap):
                         victims = sorted(
                             (key for key in ordinary_running if key not in staged_jobs
                              and key not in retiring and claims[key] not in committed),
@@ -1672,7 +1680,7 @@ class _App:
                 # 100 ms. On a sustained-burst return turn give it a chance
                 # to take the freed permit, but don't wait for its next page.
                 if (overflow and burst.ordinary_turn and manual_busy
-                        and slots.available("default", effective_concurrency)):
+                        and slots.available("default", file_cap)):
                     if manual_turn_until == 0.0:
                         manual_turn_until = time.monotonic() + 0.25
                     if time.monotonic() < manual_turn_until:
@@ -1758,7 +1766,7 @@ class _App:
                             pause_requested_at[victim] = time.monotonic()
                             await wait_for_work(0.1)
                             continue
-                    if not slots.available("default", effective_concurrency):
+                    if not slots.available("default", file_cap):
                         await wait_for_work(0.25)
                         continue
                     active_counts: dict[str, int] = {}
@@ -1818,7 +1826,7 @@ class _App:
                         item, job = selected
                         key = (job.peer_id, job.message_id)
                         if key in active:
-                            slot = slots.acquire("default", effective_concurrency, file_key=key, scheduled_monitor=True)
+                            slot = slots.acquire("default", file_cap, file_key=key, scheduled_monitor=True)
                             if slot is None:
                                 await wait_for_work(0.25)
                                 continue
@@ -1831,7 +1839,7 @@ class _App:
                             self._monitor_progress_state(key[0], key[1], "恢复中")
                             dispatch_log.add("resumed", item.get("name") or item["target"])
                             continue
-                        if not launch(item, job, effective_concurrency):
+                        if not launch(item, job, file_cap):
                             await wait_for_work(0.03)
                             continue
                         self._monitor_active_transfers = len(running_keys) + 1

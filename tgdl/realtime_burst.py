@@ -47,6 +47,26 @@ def realtime_candidates(
                 yield item, job
 
 
+def pause_excess_scheduled(
+    running: Iterable[FileKey], capacity: int, pauses: Mapping[FileKey, MonitorPause],
+    burst_preempted: set[FileKey], *, excluded: set[FileKey],
+) -> Iterator[FileKey]:
+    """Yield low-priority transfers asked to free capacity for fixed live lanes."""
+    ordered = list(running)
+    excess = len(ordered) - capacity
+    for key in ordered:
+        if excess <= 0:
+            break
+        # Metadata/finalization cannot acknowledge a byte checkpoint. An SSD
+        # staged job may hold space needed by the live transfer; let it drain.
+        if key in excluded or not pauses[key].in_transfer:
+            continue
+        burst_preempted.discard(key)  # idle live queue must not withdraw this pause
+        pauses[key].pause()
+        excess -= 1
+        yield key
+
+
 class RealtimeBurst:
     """A short live burst wins; sustained overflow periodically yields a turn.
 
