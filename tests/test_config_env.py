@@ -145,6 +145,15 @@ def test_invalid_setting_leaves_destination_unmodified(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [env_path]
 
 
+def test_partial_save_preserves_other_bindings_without_adding_core_defaults(tmp_path):
+    path = tmp_path / ".env"
+    initial = b"# saved account\r\nTELEGRAM_API_ID=123\r\nTELEGRAM_API_HASH=file-hash\r\nCUSTOM\r\n"
+    path.write_bytes(initial)
+    config.update_env({"phone": "+15550000001", "temp_download_dir": ""}, path, partial=True)
+    assert path.read_bytes() == initial + b'TELEGRAM_PHONE=+15550000001\r\nTEMP_DOWNLOAD_DIR=""\r\n'
+    assert "DOWNLOAD_DIR" not in config._file_env(path)
+
+
 def test_monitor_auto_throttle_is_opt_in_and_never_inherited(tmp_path, monkeypatch):
     from tgdl.accounts import AccountRegistry
 

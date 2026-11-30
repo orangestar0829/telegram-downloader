@@ -105,6 +105,10 @@ def _account_env(path: Path) -> dict[str, str]:
     if path.resolve() == ENV_PATH.resolve():
         source = {key: os.environ[key] for key in _ENV_KEYS
                   if key != "MONITOR_AUTO_THROTTLE" and key in os.environ}
+        # These legacy process inputs were stripped; account file strings stay literal.
+        for key in ("DOWNLOAD_DIR", "TEMP_DOWNLOAD_DIR", "SOCKS5_USERNAME"):
+            if key in source:
+                source[key] = source[key].strip()
     source.update(_file_env(path))
     return source
 
@@ -124,8 +128,8 @@ def credentials_available() -> bool:
     return resolve_api_credentials() is not None
 
 
-def read_env_values(path: Path | None = None) -> dict[str, str]:
-    """Read the runtime's literal account inputs, with GUI defaults."""
+def read_env_values(path: Path | None = None, *, include_process: bool = True) -> dict[str, str]:
+    """Read effective GUI values, or file-only values for copying saved account defaults."""
     values = {
         "api_id": "", "api_hash": "", "phone": "",
         "download_dir": str(default_download_dir()),
@@ -137,7 +141,8 @@ def read_env_values(path: Path | None = None) -> dict[str, str]:
         "monitor_auto_throttle": "0",
     }
     source_path = Path(path) if path is not None else ENV_PATH
-    for key, value in _account_env(source_path).items():
+    source = _account_env(source_path) if include_process else _file_env(source_path)
+    for key, value in source.items():
         field = _ENV_KEYS.get(key)
         if field and value:
             values[field] = value
@@ -176,28 +181,17 @@ def _replace_env_binding(original: str, old_value: str | None, encoded: str) -> 
     return head["key"] + (equals or "=") + encoded + suffix
 
 
-def update_env(values: dict[str, str], path: Path | None = None) -> Path:
-    """Create/update .env with the given values, preserving other lines."""
-    desired = {
+def update_env(values: dict[str, str], path: Path | None = None, *, partial: bool = False) -> Path:
+    """Save account values; partial saves write only supplied fields, without defaults."""
+    desired = {} if partial else {
         "TELEGRAM_API_ID": values.get("api_id", ""),
         "TELEGRAM_API_HASH": values.get("api_hash", ""),
         "TELEGRAM_PHONE": values.get("phone", ""),
         "DOWNLOAD_DIR": values.get("download_dir", "") or "./downloads",
     }
-    # Preserve existing optional settings when a caller updates only credentials or directory.
-    for key, name in (
-        ("SOCKS5_HOST", "proxy_host"),
-        ("SOCKS5_PORT", "proxy_port"),
-        ("SOCKS5_USERNAME", "proxy_username"),
-        ("SOCKS5_PASSWORD", "proxy_password"),
-        ("MEDIA_CONCURRENCY", "media_concurrency"),
-        ("MEDIA_RETRIES", "media_retries"),
-        ("CHUNK_CONCURRENCY", "chunk_concurrency"),
-        ("MEDIA_SPEED_KIB", "media_speed_kib"),
-        ("MONITOR_AUTO_THROTTLE", "monitor_auto_throttle"),
-        ("TEMP_DOWNLOAD_DIR", "temp_download_dir"),
-    ):
-        if name in values:
+    # Full saves retain the original core defaults; GUI patches must opt in explicitly.
+    for key, name in _ENV_KEYS.items():
+        if name in values and (partial or key not in desired):
             desired[key] = values[name]
     encoded = {key: _encode_env_value(key, value) for key, value in desired.items()}
     destination = Path(path) if path is not None else ENV_PATH

@@ -1080,15 +1080,18 @@ class _App:
             path = registry.env_path(account_id) if registry is not None else None
             plan = self._slot_plan(account_id, concurrency=workers) if registry is not None else None
             values = read_env_values(path) if path is not None else read_env_values()
-            values.update(
+            proposed = dict(
                 media_concurrency=str(workers), media_retries=str(retries),
                 chunk_concurrency=str(chunks), media_speed_kib=str(speed),
                 monitor_auto_throttle="1" if auto_throttle else "0",
             )
+            edits = {key: value for key, value in proposed.items() if value != values.get(key)}
+            if auto_throttle == parse_monitor_auto_throttle(values.get("monitor_auto_throttle")):
+                edits.pop("monitor_auto_throttle", None)
             if path is None:
-                update_env(values)
+                update_env(edits, partial=True)
             else:
-                update_env(values, path)
+                update_env(edits, path, partial=True)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("下载设置", f"保存失败，设置未生效：{exc}")
             return
@@ -1360,6 +1363,7 @@ class _App:
                                    media_types=item.get("types", "photo,video"),
                                    transfer_settings=settings, claim_token=token):
                     cooldown = 0
+                    server_wait = 0
                     unreadable_reply = False
                     media_timeout = False
                     try:
@@ -1431,7 +1435,8 @@ class _App:
                     except DownloadLeaseLost:
                         print(f"[监控] 下载租约已失效，放弃保存 {job.title}/{job.message_id}")
                     except (FloodWaitError, FloodPremiumWaitError) as exc:
-                        cooldown = max(60, int(exc.seconds))
+                        server_wait = max(0, int(exc.seconds))
+                        cooldown = max(60, server_wait)
                         print(f"[账号限流] {target}/{job.message_id}；等待{cooldown}秒")
                     except Exception as exc:
                         cooldown = 60
@@ -1440,7 +1445,7 @@ class _App:
                         if media_timeout:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
-                                cooldown=cooldown,
+                                cooldown=server_wait,
                             )
                             if retry is not None:
                                 print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
@@ -2866,8 +2871,10 @@ class _App:
         account_id = self._selected_view_account()
         path = self._account_registry.env_path(account_id)
         values = read_env_values(path)
-        values["download_dir"] = self.download_dir_var.get() or str(default_download_dir())
-        update_env(values, path)
+        directory = self.download_dir_var.get() or str(default_download_dir())
+        edits = {"download_dir": directory} if directory != values["download_dir"] else {}
+        update_env(edits, path, partial=True)
+        values.update(edits)
         self._apply_storage_paths(account_id, values)
 
     def _apply_storage_paths(self, account_id: str, values: dict[str, str]) -> None:
@@ -2969,9 +2976,7 @@ class _App:
             self.messagebox.showwarning("缺少信息", "请先填写 api_id 和 api_hash。")
             return
         path = self._account_registry.env_path("default")
-        values = read_env_values(path)
-        values.update(api_id=api_id, api_hash=api_hash)
-        update_env(values, path)
+        update_env({"api_id": api_id, "api_hash": api_hash}, path, partial=True)
         self.creds_available = True
         if getattr(self, "_setup_frame", None) is not None:
             self._setup_frame.destroy()
@@ -3109,9 +3114,7 @@ class _App:
 
         def remember(phone: str) -> None:
             try:
-                current = read_env_values(path)
-                current["phone"] = phone
-                update_env(current, path)
+                update_env({"phone": phone}, path, partial=True)
             except (OSError, ValueError):
                 self._log_account(account_id, "[登录] 登录成功，但未能保存手机号。")
 
@@ -3535,7 +3538,7 @@ class _App:
                         raise ValueError("填写端口时必须填写 SOCKS5 主机。")
                     if host and not 1 <= int(port or "1080") <= 65535:
                         raise ValueError("SOCKS5 端口必须在 1-65535 之间。")
-                    update_env(values, path)
+                    update_env(edits, path, partial=True)
                 if new_remark != account.name:
                     self._save_account_remark(settings_account_id, new_remark)
             except (ValueError, OSError) as exc:

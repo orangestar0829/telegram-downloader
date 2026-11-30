@@ -87,8 +87,21 @@ def test_timeout_round_survives_recheck_and_honors_both_waits(
         asyncio.run(scenario())
 
     # Four rounds must stay stopped across worker/database restarts, not loop forever.
-    clock.now += 30 * 86400
     with closing(DownloadHistory(db)) as reopened:
         assert reopened.stopped_media_downloads() == [ORDINARY_JOB]
-        assert not reopened.pending_for_peer(100, account_id=account_id)
-        assert reopened.try_claim(account_id, 100, 1) is None
+        assert not reopened.pending_for_peer(100, account_id=account_id, now=clock.now + 30 * 86400)
+        assert reopened.try_claim(account_id, 100, 1, now=clock.now + 30 * 86400) is None
+        # Explicit Retry resets only the timeout stop, not an actual server wait.
+        assert reopened.retry_stopped_media(100, 1)
+        if server_wait:
+            assert reopened.try_claim(account_id, 100, 1) is None
+            assert not reopened.pending_for_peer(
+                100, account_id=account_id, now=clock.now + server_wait - .01,
+            )
+            assert reopened.try_claim(
+                account_id, 100, 1, now=clock.now + server_wait - .01,
+            ) is None
+        assert reopened.pending_for_peer(
+            100, account_id=account_id, now=clock.now + server_wait,
+        ) == [ORDINARY_JOB]
+        assert reopened.try_claim(account_id, 100, 1, now=clock.now + server_wait)

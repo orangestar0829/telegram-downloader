@@ -92,7 +92,7 @@ class AccountRegistry:
             account = Account(uuid.uuid4().hex[:16], name)
         from tgdl.config import read_env_values, update_env
 
-        original = read_env_values(self.env_path(DEFAULT_ACCOUNT))
+        original = read_env_values(self.env_path(DEFAULT_ACCOUNT), include_process=False)
         values = {
             "api_id": original["api_id"], "api_hash": original["api_hash"],
             "phone": "", "download_dir": original["download_dir"],

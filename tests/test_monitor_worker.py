@@ -349,7 +349,10 @@ def test_media_settings_apply_atomically_and_persist(monkeypatch):
     app._log = messages.append
     app.messagebox = SimpleNamespace(showwarning=lambda *args: warnings.append(args))
     monkeypatch.setattr(gui, "read_env_values", lambda: {"media_concurrency": "2", "phone": "saved"})
-    monkeypatch.setattr(gui, "update_env", lambda values: persisted.append(dict(values)))
+    def persist(values, *, partial=False):
+        assert partial
+        persisted.append(dict(values))
+    monkeypatch.setattr(gui, "update_env", persist)
     # Typing a multi-digit number does not affect running monitoring settings.
     for intermediate in ("", "3", "30", "309", "3096"):
         app.media_speed_kib_var.value = intermediate
@@ -362,7 +365,7 @@ def test_media_settings_apply_atomically_and_persist(monkeypatch):
     assert app._monitor_live_concurrency == 1
     assert app._monitor_live_speed_kib == 3096
     assert persisted[-1]["media_concurrency"] == "1"
-    assert persisted[-1]["phone"] == "saved"
+    assert "phone" not in persisted[-1]  # Partial save leaves the existing phone untouched.
     assert "[下载设置] 已应用" in messages[-1]
 
     for invalid in ("", "0", "9", "x"):
@@ -405,7 +408,7 @@ def test_media_settings_save_failure_keeps_previous_values(monkeypatch):
     warnings = []
     app.messagebox = SimpleNamespace(showwarning=lambda *args: warnings.append(args))
     monkeypatch.setattr(gui, "read_env_values", lambda: {})
-    def fail(_values): raise OSError("disk unavailable")
+    def fail(_values, *, partial=False): raise OSError("disk unavailable")
     monkeypatch.setattr(gui, "update_env", fail)
     app._apply_media_settings()
     assert warnings and "保存失败" in warnings[-1][1]

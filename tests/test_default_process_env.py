@@ -313,3 +313,12 @@ def test_gui_default_login_and_remember_phone_keep_effective_process_settings(
     # Saving the successful login must not mask credentials/proxy with empty GUI defaults.
     assert_process_settings(config.load_settings(), isolated_config)
     assert_process_unchanged()
+    assert config._file_env(config.ENV_PATH) == {"TELEGRAM_PHONE": PROCESS_VALUES["TELEGRAM_PHONE"]}
+    monkeypatch.setenv("TELEGRAM_API_HASH", "rotated-process-hash")
+    monkeypatch.setenv("SOCKS5_HOST", "rotated-proxy")
+    monkeypatch.setenv("SOCKS5_PASSWORD", "rotated-password")
+    monkeypatch.setenv("MEDIA_CONCURRENCY", "6")
+    restarted = config.load_settings()
+    assert restarted.api_hash == "rotated-process-hash"
+    assert (restarted.proxy_host, restarted.proxy_password) == ("rotated-proxy", "rotated-password")
+    assert restarted.media_concurrency == 6

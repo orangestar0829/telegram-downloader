@@ -310,7 +310,7 @@ class AccountWindow:
                 if "media_concurrency" in edits else None
             )
             if edits:
-                update_env(values, path)
+                update_env(edits, path, partial=True)
         except (ValueError, OSError) as exc:
             self.app.messagebox.showwarning("账号设置无效", str(exc), parent=self.win)
             return False

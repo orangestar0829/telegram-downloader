@@ -300,6 +300,7 @@ class AccountMonitorRuntime:
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
+        server_wait = 0
         unreadable_reply = False
         media_timeout = False
         alternate = False
@@ -391,7 +392,8 @@ class AccountMonitorRuntime:
                 self._blocked.add(target)
                 self.log(f"[监控已暂停] {item.get('name') or '该目标'}：{exc}")
         except (FloodWaitError, FloodPremiumWaitError) as exc:
-            cooldown = max(60, int(exc.seconds))
+            server_wait = max(0, int(exc.seconds))
+            cooldown = max(60, server_wait)
             self.log(f"[账号限流] {target} 消息 {mid}；等待{cooldown}秒")
         except Exception as exc:
             cooldown = 60
@@ -416,7 +418,7 @@ class AccountMonitorRuntime:
         finally:
             if media_timeout:
                 retry = history.finish_media_timeout(
-                    self.account.id, peer, mid, token=claim_token, cooldown=cooldown,
+                    self.account.id, peer, mid, token=claim_token, cooldown=server_wait,
                 )
                 if retry is not None:
                     self.log(f"[下载超时] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")

@@ -4,15 +4,16 @@
 
 三项修复已落地，待独立复核。查看本步提交，或比较 `e655ad504c562f81fd1070b406f1be172cafe88a..HEAD`。本步开始时无未提交修改；没有重置工作树或改动其他人的工作。
 
-当前交接是第二轮：从 `c9ebae959e0c72aed4ccb2d5e767637013332931` 补修独立复核发现的无赋值键兼容问题；第二轮开始时也无未提交修改。本轮仅改 `tgdl/config.py`、`tests/test_default_process_env.py` 和三份审计记录，未改超时、解析代码。
+当前交接是第三轮：开始版本 `25e4e70d945747bf3ffc2c12bf5965743dbf4658`（包含候选 `866f36c` 的独立复核记录），开始时无未提交修改。当前补修差异见 `25e4e70..HEAD`；本轮未改解析代码。第二轮从 `c9ebae959e0c72aed4ccb2d5e767637013332931` 补齐无赋值键边界的记录保留在下文。
 
-生产改动仅在 `tgdl/gui.py`、`tgdl/multi_runtime.py`、`tgdl/history.py`、`tgdl/config.py`。
+三轮累计生产改动在 `tgdl/gui.py`、`tgdl/multi_runtime.py`、`tgdl/history.py`、`tgdl/config.py`、`tgdl/accounts_gui.py`、`tgdl/accounts.py`。
 
 ### 超时轮次和限流等待一起保留
 
 - 两个 worker 先置媒体超时标记，再 await 元数据复查。复查抛原始 FLOOD_WAIT / FLOOD_PREMIUM_WAIT 时，finally 仍计入超时；复查确认消息不可读取时仍走原 unreadable 路径。
 - `finish_media_timeout(..., cooldown=0)` 新增可选参数，不改变既有调用。有效租约的释放、轮次和账号私有等待在一个 SQLite 事务中保存；过期租约不能写入。
 - 不用较短的超时退避替换服务端等待。队列查询和领取同时检查两份等待，第四轮保持停止；账号私有等待不禁止其他账号原有的首轮备用尝试，备用超时仍属于同一轮。
+- 第三轮将两个 worker 的实际 `server_wait` 与通用失败 `cooldown` 分开，超时记账只接收真实 FLOOD 等待。正常复查的第四轮停止后，手动重试可立即领取；有真实限流时仍须等待到期，不修改手动重试本身的等待记录。
 
 ### 解析只允许一个未完成的操作
 
@@ -25,8 +26,63 @@
 - 已用 `git show 2ab8f90:tgdl/config.py` 核对基线：有赋值的文件键覆盖进程环境，合并后凭据不足才使用打包整对凭据。无赋值的 `KEY` 不做覆盖，显式 `KEY=` 则覆盖为空。
 - `_account_env` 只在实际默认 ENV_PATH（含显式传入的相同路径）补入旧环境键；其他账号只读文件。所有合并均在私有字典进行，不修改 os.environ，也不做 dotenv 插值。
 - 无参 `load_settings()`、默认凭据发现、显式默认路径的已保存 Session 恢复、原 CLI 入口全部保留。
-- `read_env_values` 对默认账号也反映同一组有效输入，避免 GUI 登录仍拒绝环境凭据，或登录记住手机号时用空 GUI 默认值盖掉有效凭据和代理。副账号表单仍只读自己的文件。
+- `read_env_values` 对默认账号也反映同一组有效输入，避免 GUI 登录仍拒绝环境凭据。第三轮补齐读写区分：GUI 部分保存只写用户修改的字段，不把有效输入整体固化；新增账号复制默认值时使用文件输入。副账号表单仍只读自己的文件。
 - `MONITOR_AUTO_THROTTLE` 是后加的账号显式开关，不从进程环境继承。
+
+## 第三轮补修与验证
+
+### 保存只写改动，环境轮换仍生效
+
+`update_env(..., partial=True)` 是显式选择的部分写入，保留旧完整调用的凭据/手机号/下载目录默认值契约；字面编码、注释、换行、原子替换及写入前回读校验沿用原实现。空改动不创建或重写文件。
+
+- GUI 登录记住手机号仅写 `TELEGRAM_PHONE`，不落盘进程 API Hash 或代理密码。
+- 目录、并发/下载设置和两个设置窗口只写实际改动；显式保存凭据仅写用户提供的 API ID/Hash，不附带其他有效配置。
+- `AccountRegistry.add` 通过 `read_env_values(..., include_process=False)` 复制文件中保存的默认值，不把进程秘密复制到新账号文件；运行时读取默认仍包含进程输入。
+- `_account_env` 只裁剪进程来源的 `DOWNLOAD_DIR`、`TEMP_DOWNLOAD_DIR`、`SOCKS5_USERNAME`，随后叠加字面文件值。文件路径/用户名和所有来源密码不裁剪，不修改 os.environ。
+
+新测试 `tests/test_config_partial_save.py` 检查无参/显式默认路径的空白和带空白输入、默认/副账号的文件字面值、真实 GUI 保存入口的实际落盘键，以及环境轮换后的重新加载。还检查未改动字段不写入、新账号不复制进程秘密。既有登录测试增强为检查真实 remember 回调落盘键并轮换环境；配置写入测试检查部分保存保留原字段和 CRLF，不添加隐式核心字段。
+
+### 无 FLOOD 可立即手动重试，有 FLOOD 等到期
+
+`tests/test_timeout_recheck_flood.py` 保留真实重试包装、复查、两种 worker 和 SQLite，以及 1 小时 / 6 小时 / 24 小时和第四轮停止断言。新增在第四轮后立即重开数据库、手动重试：无 FLOOD 当时即可领取；两种 FLOOD 的 120 秒和 100000 秒等待在到期前仍拒绝，到期时允许。停止记录仍经未来 30 天查询保持停止；该检查仅传查询时间，不推进手动重试时钟。
+
+### 本轮运行记录
+
+解释器均为原仓库虚拟环境；以下命令从本工作树执行，每次使用新的 basetemp，禁用 pytest 缓存。修复前：
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_config_partial_save.py tests/test_default_process_env.py::test_gui_default_login_and_remember_phone_keep_effective_process_settings tests/test_timeout_recheck_flood.py -k 'not longer and not flood-short and not premium-short' --basetemp=.review-pr4/step2-round3-red-20261201a --tb=short
+```
+
+结果：**13 failed, 2 passed, 8 deselected in 4.87s**，退出码 1。失败为 4 个进程空白、6 个 GUI 部分保存、1 个手机号保存、2 个无 FLOOD 手动重试；两个文件字面值对照通过。
+
+修复后操作路径（最后新增的账号复制用例单独运行于下方）：
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_config_partial_save.py tests/test_default_process_env.py::test_gui_default_login_and_remember_phone_keep_effective_process_settings tests/test_timeout_recheck_flood.py --basetemp=.review-pr4/step2-round3-paths-20261201a --tb=short
+```
+
+结果：**23 passed in 17.46s**，退出码 0。
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_default_process_env.py tests/test_config_env.py tests/test_default_env_migration.py tests/test_multi_account.py tests/test_main_account_switch.py tests/test_accounts_gui_consistency.py tests/test_monitor_worker.py tests/test_unified_login_dialog.py tests/test_media_retry.py --basetemp=.review-pr4/step2-round3-related-20261201a --tb=short
+```
+
+结果：**116 passed in 9.36s**，退出码 0。覆盖配置读写旧调用、bare KEY/KEY=、CLI、账号隔离、保存原子失败、并发设置、账号设置与登录相邻入口。原监控设置测试的写入 mock 改为接受并检查部分保存，真实文件保留由新测试验证。
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_throttle_workers.py::test_long_media_flood_keeps_claim_in_account_cooldown --basetemp=.review-pr4/step2-round3-flood-20261201a --tb=short
+```
+
+结果：**4 passed in 2.51s**，退出码 0；两账号 × 两种限流，非超时路径原有等待不变。
+
+最后补齐新增账号只复制文件值的相邻路径后：
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_config_partial_save.py::test_new_account_copies_saved_defaults_not_process_secrets tests/test_multi_account.py tests/test_main_account_switch.py::test_dropdown_adds_and_selects_account_without_changing_active_account --basetemp=.review-pr4/step2-round3-copy-20261201a --tb=short
+```
+
+结果：**18 passed in 1.43s**，退出码 0。新增的 file-only 参数不改变既有运行时读取默认值。各次检查有重叠，不相加；没有重跑解析和未改动场景，也没有执行全仓测试。已核对的旧证据保留。本步自建临时目录不纳入提交，重跑请使用尚不存在的 basetemp。
 
 ## 第二轮补修与验证
 
@@ -86,7 +142,7 @@
 
 ## 下一步与真实环境边界
 
-独立复核步骤检查第二轮提交及前一候选的有效证据，决定是否通过并更新报告最终状态。报告 ID：`art_01M8NJN0EKBVC5XNWV0MYJSTKZ`，目前第 6 版保持“已修，待独立复核”，通过后再做最终更新。
+独立复核步骤检查第三轮提交（`25e4e70..HEAD`）及前面候选的有效证据，决定是否通过并更新报告最终状态。报告 ID：`art_01M8NJN0EKBVC5XNWV0MYJSTKZ`，目前第 6 版保持“已修，待独立复核”，通过后再做最终更新。
 
 未验证真实 Telegram 双账号同时运行、真实限流等待、代理故障、实际媒体传输及长跑；离线断言不代表上述验证通过。Tk 只检查解析按钮交互，不代表完整桌面视觉验收。
 
