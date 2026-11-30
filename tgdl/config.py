@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -33,6 +34,10 @@ _ENV_KEYS = {
     "MEDIA_SPEED_KIB": "media_speed_kib",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
 }
+
+
+# GUI settings and the login worker can save the same account concurrently.
+_ENV_WRITE_LOCK = threading.Lock()
 
 
 _LITERAL_ENV_VALUE = re.compile(r"[a-zA-Z0-9_.:/+@,-]+")
@@ -195,6 +200,13 @@ def update_env(values: dict[str, str], path: Path | None = None, *, partial: boo
             desired[key] = values[name]
     encoded = {key: _encode_env_value(key, value) for key, value in desired.items()}
     destination = Path(path) if path is not None else ENV_PATH
+    # Atomic replacement protects readers; serialize the whole update so two
+    # in-process writers cannot merge against the same stale file contents.
+    with _ENV_WRITE_LOCK:
+        return _write_env(destination, desired, encoded)
+
+
+def _write_env(destination: Path, desired: dict[str, str], encoded: dict[str, str]) -> Path:
     if destination.exists():
         with destination.open(encoding="utf-8", newline="") as stream:
             existing = stream.read()

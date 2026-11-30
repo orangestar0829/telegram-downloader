@@ -1,5 +1,7 @@
 """Partial GUI saves must not turn process-only configuration into file overrides."""
 import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -139,3 +141,66 @@ def test_new_account_copies_saved_defaults_not_process_secrets(isolated_config):
     assert copied["SOCKS5_PASSWORD"] == copied["SOCKS5_HOST"] == ""
     assert copied["DOWNLOAD_DIR"] == str(config.default_download_dir())
     assert config.load_settings().api_hash == PROCESS_VALUES["TELEGRAM_API_HASH"]
+
+
+def test_partial_saves_preserve_both_fields_when_login_and_gui_overlap(tmp_path, monkeypatch):
+    path = tmp_path / ".env"
+    path.write_text("CUSTOM=keep\n", encoding="utf-8")
+    login_has_read = Event()
+    release_login = Event()
+    gui_started = Event()
+    temp_file = config.tempfile.NamedTemporaryFile
+
+    def delayed_temp_file(*args, **kwargs):
+        if not login_has_read.is_set():
+            login_has_read.set()
+            assert release_login.wait(timeout=10)
+        return temp_file(*args, **kwargs)
+
+    def save_rate():
+        gui_started.set()
+        config.update_env({"media_speed_kib": "512"}, path, partial=True)
+
+    monkeypatch.setattr(config.tempfile, "NamedTemporaryFile", delayed_temp_file)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        login = pool.submit(config.update_env, {"phone": "+15550000001"}, path, partial=True)
+        try:
+            assert login_has_read.wait(timeout=5)
+            gui_save = pool.submit(save_rate)
+            assert gui_started.wait(timeout=5)
+            # Without serialization the GUI can replace the old file while
+            # login is still holding its stale snapshot.
+            with pytest.raises(FutureTimeoutError):
+                gui_save.result(timeout=0.5)
+        finally:
+            release_login.set()
+        login.result(timeout=5)
+        gui_save.result(timeout=5)
+
+    assert config._file_env(path) == {
+        "CUSTOM": "keep", "TELEGRAM_PHONE": "+15550000001", "MEDIA_SPEED_KIB": "512",
+    }
+
+
+@pytest.mark.parametrize("inherited", ["02", " 2 ", "+2"])
+def test_saving_rate_does_not_persist_equivalent_inherited_worker_count(
+    inherited, isolated_config, monkeypatch,
+):
+    monkeypatch.setenv("MEDIA_CONCURRENCY", inherited)
+    path = isolated_config.env_path("default")
+    app = save_app(isolated_config)
+    app.media_speed_kib_var.set("512")
+    app._apply_media_settings()
+    assert config._file_env(path) == {"MEDIA_SPEED_KIB": "512"}
+
+    monkeypatch.setenv("MEDIA_CONCURRENCY", "4")
+    assert config.load_settings(env_path=path).media_concurrency == 4
+
+
+def test_valid_download_setting_can_replace_malformed_value(isolated_config):
+    app = save_app(isolated_config)
+    path = isolated_config.env_path("default")
+    config.update_env({"media_concurrency": "bad"}, path, partial=True)
+    app.media_concurrency_var.set("4")
+    app._apply_media_settings()
+    assert config.load_settings(env_path=path).media_concurrency == 4

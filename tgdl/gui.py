@@ -1082,14 +1082,18 @@ class _App:
             path = registry.env_path(account_id) if registry is not None else None
             plan = self._slot_plan(account_id, concurrency=workers) if registry is not None else None
             values = read_env_values(path) if path is not None else read_env_values()
-            proposed = dict(
-                media_concurrency=str(workers), media_retries=str(retries),
-                chunk_concurrency=str(chunks), media_speed_kib=str(speed),
-                monitor_auto_throttle="1" if auto_throttle else "0",
-            )
-            edits = {key: value for key, value in proposed.items() if value != values.get(key)}
-            if auto_throttle == parse_monitor_auto_throttle(values.get("monitor_auto_throttle")):
-                edits.pop("monitor_auto_throttle", None)
+            proposed = dict(media_concurrency=workers, media_retries=retries,
+                            chunk_concurrency=chunks, media_speed_kib=speed)
+            edits = {}
+            for key, value in proposed.items():
+                try:
+                    previous_value = int(values.get(key, ""))
+                except ValueError:
+                    previous_value = None  # Allow a valid edit to repair a malformed setting.
+                if value != previous_value:
+                    edits[key] = str(value)
+            if auto_throttle != parse_monitor_auto_throttle(values.get("monitor_auto_throttle")):
+                edits["monitor_auto_throttle"] = "1" if auto_throttle else "0"
             if path is None:
                 update_env(edits, partial=True)
             else:
