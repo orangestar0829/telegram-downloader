@@ -364,3 +364,84 @@ def test_secondary_restarts_monitor_generation_without_reconnecting(tmp_path, mo
             assert owner._monitor_throttle is None
 
         asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("account_id", ["default", "secondary"])
+def test_flow_cut_drains_existing_files_and_prioritizes_realtime_then_ordinary(
+    tmp_path, monkeypatch, account_id,
+):
+    app, owner, db, env, launch, stop, download_module = setup_workers(
+        account_id, tmp_path, monkeypatch, include_live=True,
+    )
+    update_env({**read_env_values(env), "chunk_concurrency": "3"}, env)
+    app._monitor_live_chunks = 3
+    clock = SimpleNamespace(now=100.0)
+
+    class ClockedGovernor(MonitorAutoThrottle):
+        def __init__(self, limiter, *, log):
+            super().__init__(limiter, clock=lambda: clock.now, log=log)
+
+    monkeypatch.setattr(monitor_flow, "MonitorAutoThrottle", ClockedGovernor)
+    old = PendingMedia(100, 2, "@old", "old", "video", "2")
+    live = PendingMedia(200, 12, "@live", "live", "video", "12")
+
+    with closing(DownloadHistory(db)) as ledger:
+        ledger.enqueue_media([ORDINARY_JOB])
+        ledger.start_realtime(account_id, 200, "epoch", 10)
+        ledger.commit_realtime(account_id, 200, "epoch", 11, [LIVE_JOB])
+
+        async def scenario():
+            starts = asyncio.Queue()
+            gates = {mid: asyncio.Event() for mid in (1, 2, 11, 12)}
+            flows = {}
+
+            async def download(_client, message, _folder, base, _stats, *,
+                               peer_id, history, claim_token, on_claim_committed, monitor_flow, **_):
+                mid = message.id
+                flows[mid] = monitor_flow
+                starts.put_nowait(mid)
+                await gates[mid].wait()
+                assert history.mark_claim_saved(
+                    account_id, peer_id, mid, "video", Path(base), token=claim_token,
+                )
+                on_claim_committed()
+                return Path(base)
+
+            monkeypatch.setattr(download_module, "_download_with_retry", download)
+            worker = launch()
+            try:
+                assert {await asyncio.wait_for(starts.get(), 3) for _ in range(2)} == {1, 11}
+                assert all(flow.chunks() == 3 for flow in flows.values())
+                governor = owner._monitor_throttle
+                for _ in range(2):
+                    clock.now += 10
+                    governor.on_wait(clock.now - 1, 3)
+                assert governor.effective_workers == 1
+                assert all(flow.chunks() == 2 for flow in flows.values())
+
+                ledger.enqueue_media([old])
+                ledger.commit_realtime(account_id, 200, "epoch", 12, [live])
+                gates[1].set()
+                async def wait_saved():
+                    while not ledger.contains(100, 1):
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait_saved(), 3)
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(starts.get(), 0.5)
+                assert ledger.has_live_claim(200, 11)  # no forced cancellation
+
+                gates[11].set()
+                assert await asyncio.wait_for(starts.get(), 3) == 12  # live first
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(starts.get(), 0.5)
+                gates[12].set()
+                assert await asyncio.wait_for(starts.get(), 3) == 2  # no live work
+                gates[2].set()
+            finally:
+                for gate in gates.values():
+                    gate.set()
+                stop()
+                await asyncio.wait_for(worker, 4)
+            assert all(ledger.contains(peer, mid) for peer, mid in ((100, 1), (100, 2), (200, 11), (200, 12)))
+
+        asyncio.run(scenario())

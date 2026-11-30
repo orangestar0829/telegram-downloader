@@ -8,10 +8,10 @@ from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
-MIN_KIB = 1024
+MIN_KIB = 300
 MAX_KIB = 1048576
 PAIR_SECONDS = 5 * 60
-HEALTHY_SECONDS = 10 * 60
+HEALTHY_SECONDS = 30 * 60
 INCIDENT_GUARD_SECONDS = 2
 SPEED_WINDOW_SECONDS = 60
 # Slow/stalled RPCs do not prove healthy work for their entire wait. The
@@ -103,7 +103,7 @@ def _rate_label(value: int) -> str:
 
 
 class MonitorAutoThrottle:
-    """Monitor middleware only: never changes RPCs, concurrency, or saved settings.
+    """Per-account runtime limits, without changing RPCs or saved settings.
 
     Observations and configuration run on the account's Telegram event loop.
     Callers capture `generation` when sending RPCs/entering a limiter wait, and
@@ -125,6 +125,9 @@ class MonitorAutoThrottle:
         self._generation = 0
         self._enabled_since = -math.inf
         self._manual_kib = 0
+        self._manual_workers = self._manual_chunks = 1
+        self._auto_workers: int | None = None
+        self._auto_chunks: int | None = None
         self._auto_kib: int | None = None
         self._probe_kib: int | None = None
         self._first_wait: float | None = None
@@ -149,6 +152,29 @@ class MonitorAutoThrottle:
             return self._manual_kib
         return min(self._manual_kib, self._auto_kib) if self._manual_kib else self._auto_kib
 
+    @property
+    def effective_workers(self) -> int:
+        return min(self._manual_workers, self._auto_workers or self._manual_workers)
+
+    @property
+    def effective_chunks(self) -> int:
+        return min(self._manual_chunks, self._auto_chunks or self._manual_chunks)
+
+    def _limits(self) -> tuple[int, int, int]:
+        return self.effective_kib, self.effective_workers, self.effective_chunks
+
+    @staticmethod
+    def _label(limits: tuple[int, int, int]) -> str:
+        kib, workers, chunks = limits
+        return f"{_rate_label(kib)} / {workers} 文件 / {chunks} 分块"
+
+    def set_flow_ceiling(self, workers: int, chunks: int) -> None:
+        before = self._limits()
+        self._manual_workers, self._manual_chunks = workers, chunks
+        if self._enabled and before != self._limits():
+            self._clear_health()
+            self._transition("手动并发设置已调整", before)
+
     def _sync(self) -> None:
         self._limiter.bytes_per_second = self.effective_kib * 1024
 
@@ -157,18 +183,19 @@ class MonitorAutoThrottle:
         self._health_since = self._clock()
         self._health = _Intervals()
 
-    def _transition(self, reason: str, old: int) -> None:
+    def _transition(self, reason: str, old: tuple[int, int, int]) -> None:
         self._sync()
-        self._log(f"[监控自动限速] {reason}｜{_rate_label(old)} → {_rate_label(self.effective_kib)}")
+        self._log(f"[监控自动降速降流] {reason}｜{self._label(old)} → {self._label(self._limits())}")
 
     def configure(self, manual_kib: int, enabled: bool) -> None:
-        previous = self.effective_kib
+        previous = self._limits()
         self._manual_kib = min(MAX_KIB, max(0, int(manual_kib)))
         if bool(enabled) != self._enabled:
             self._enabled = bool(enabled)
             self._generation += 1
             self._enabled_since = self._clock()
             self._auto_kib = self._probe_kib = None
+            self._auto_workers = self._auto_chunks = None
             self._first_wait = None
             self._incident_end = self._floor_logged_at = -math.inf
             self._sample = _RecentSpeed()
@@ -178,7 +205,7 @@ class MonitorAutoThrottle:
             else:
                 self._transition("已关闭，恢复手动设置", previous)
             return
-        if self._enabled and previous != self.effective_kib:
+        if self._enabled and previous != self._limits():
             self._clear_health()
             self._transition("手动上限已调整", previous)
         else:
@@ -197,12 +224,14 @@ class MonitorAutoThrottle:
         independent = sent_at > self._incident_end
         self._incident_end = max(self._incident_end, now + max(0, seconds) + INCIDENT_GUARD_SECONDS)
 
-        old = self.effective_kib
-        if 0 < old <= MIN_KIB and now - self._floor_logged_at >= PAIR_SECONDS:
+        previous = self._limits()
+        old, workers, chunks = previous
+        at_floor = 0 < old <= MIN_KIB and workers == chunks == 1
+        if at_floor and now - self._floor_logged_at >= PAIR_SECONDS:
             self._floor_logged_at = now
             self._log(
-                f"[监控自动限速] 收到 {kind}（{seconds}s），已到自动下限"
-                f"或手动上限更低，保持 {_rate_label(old)}，继续遵守服务端要求"
+                f"[监控自动降速降流] 收到 {kind}（{seconds}s），已到自动下限"
+                f"或手动上限更低，保持 {self._label(previous)}，继续遵守服务端要求"
             )
 
         if not independent:
@@ -213,15 +242,19 @@ class MonitorAutoThrottle:
         # Two separate observed incidents per reduction; don't reuse the
         # second half of one pair to ratchet down on the very next incident.
         self._first_wait = None
-        if 0 < old <= MIN_KIB:
+        if at_floor:
             return
+        if workers > 1:
+            self._auto_workers = workers - 1
+        if chunks > 1:
+            self._auto_chunks = chunks - 1
 
         reason = f"5 分钟内第 2 次独立限流（{kind} {seconds}s）"
-        if old:
+        if old > MIN_KIB:
             self._auto_kib = max(MIN_KIB, old * 3 // 4)
             if self._probe_kib is None:
                 self._probe_kib = old
-        else:
+        elif not old:
             measured = self._sample.estimate(now)
             if measured is None:
                 reason += "，近期有效测速样本不足，使用保守限速"
@@ -232,7 +265,7 @@ class MonitorAutoThrottle:
                 self._auto_kib = max(MIN_KIB, measured * 3 // 4)
                 self._probe_kib = (measured if measured > self._auto_kib
                                    else UNKNOWN_UNLIMITED_PROBE_KIB)
-        self._transition(reason, old)
+        self._transition(reason, previous)
 
     def on_success(self, sent_at: float, amount: int) -> None:
         now = self._clock()
@@ -252,23 +285,31 @@ class MonitorAutoThrottle:
         self._advance_health(started_at, ended_at)
 
     def _advance_health(self, start: float, end: float) -> None:
-        if self._auto_kib is None:
+        if all(cap is None for cap in (self._auto_kib, self._auto_workers, self._auto_chunks)):
             return
         self._health.add(max(start, self._health_since), end)
         self._health.prune(end - MAX_HEALTHY_RPC_SECONDS, keep_elapsed=True)
         if self._health.seconds + 1e-7 < HEALTHY_SECONDS:
             return
-        previous = self.effective_kib
+        previous = self._limits()
         self._clear_health()
-        candidate = self._auto_kib * 5 // 4
-        if self._manual_kib:
-            self._auto_kib = candidate if candidate < self._manual_kib else None
-        else:
-            assert self._probe_kib is not None
-            self._auto_kib = min(candidate, self._probe_kib) if self._auto_kib < self._probe_kib else None
-        if self._auto_kib is None:
-            self._probe_kib = None
-        if previous != self.effective_kib:
-            self._transition("已累计 10 分钟健康下载，逐步恢复限速", previous)
+        if self._auto_workers is not None:
+            next_workers = self.effective_workers + 1
+            self._auto_workers = next_workers if next_workers < self._manual_workers else None
+        if self._auto_chunks is not None:
+            next_chunks = self.effective_chunks + 1
+            self._auto_chunks = next_chunks if next_chunks < self._manual_chunks else None
+        if self._auto_kib is not None:
+            candidate = self._auto_kib * 5 // 4
+            if self._manual_kib:
+                self._auto_kib = candidate if candidate < self._manual_kib else None
+            else:
+                assert self._probe_kib is not None
+                self._auto_kib = (min(candidate, self._probe_kib)
+                                  if self._auto_kib < self._probe_kib else None)
+            if self._auto_kib is None:
+                self._probe_kib = None
+        if previous != self._limits():
+            self._transition("已累计 30 分钟健康下载，逐步恢复速率和并发", previous)
         else:
             self._sync()

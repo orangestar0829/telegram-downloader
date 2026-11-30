@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from tgdl.auto_throttle import MonitorAutoThrottle
+from tgdl.auto_throttle import HEALTHY_SECONDS, MonitorAutoThrottle
 
 
 @dataclass
@@ -103,23 +103,23 @@ def test_window_boundary_and_unrelated_errors_do_not_count():
 
 
 def test_floor_and_user_setting_below_floor_are_preserved_and_logged_sparingly():
-    d = Driver(1200)
+    d = Driver(400)
     d.pair()
-    assert d.effective == 1024
+    assert d.effective == 300
     d.pair()
     d.pair()
-    assert d.effective == 1024
+    assert d.effective == 300
     assert sum("自动下限" in line for line in d.lines) == 1
     d.wait(after=301)
     assert sum("自动下限" in line for line in d.lines) == 2
-    d.policy.configure(500, True)
-    assert d.effective == 500
+    d.policy.configure(200, True)
+    assert d.effective == 200
     d.pair()
-    assert d.effective == 500
-    d.policy.configure(1200, True)
-    assert d.effective == 1024
-    d.policy.configure(500, False)
-    assert d.effective == 500
+    assert d.effective == 200
+    d.policy.configure(400, True)
+    assert d.effective == 300
+    d.policy.configure(200, False)
+    assert d.effective == 200
 
 
 def test_unlimited_initial_rate_is_recent_aggregate_not_single_lane_peak():
@@ -134,11 +134,11 @@ def test_unlimited_initial_rate_is_recent_aggregate_not_single_lane_peak():
     d.wait(after=10)
     assert d.effective == 1536
     assert "实测速率 2048 KiB/s" in d.lines[-1]
-    d.work(600)
+    d.work(HEALTHY_SECONDS)
     assert d.effective == 1920
-    d.work(600)
+    d.work(HEALTHY_SECONDS)
     assert d.effective == 2048
-    d.work(600)
+    d.work(HEALTHY_SECONDS)
     assert d.effective == 0
 
 
@@ -160,10 +160,10 @@ def test_unlimited_old_or_insufficient_samples_use_guarded_fallback():
         d.bytes(1, 1024 * 1024)
     d.wait(after=70)
     d.wait()
-    assert d.effective == 1024
+    assert d.effective == 300
     assert "有效测速样本不足" in d.lines[-1]
-    for expected in (1280, 1600, 2000, 2048, 0):
-        d.work(600)
+    for expected in (375, 468, 585, 731, 913, 1141, 1426, 1782, 2048, 0):
+        d.work(HEALTHY_SECONDS)
         assert d.effective == expected
 
 
@@ -175,15 +175,15 @@ def test_recovery_excludes_idle_stalled_and_overlapping_time():
     d.now += 4800
     d.bytes(77)  # unhealthily slow; successful bytes don't validate a long stall
     assert d.effective == 1536
-    for _ in range(299):
+    for _ in range(HEALTHY_SECONDS - 301):
         sent = d.now
         d.now += 1
         d.policy.on_success(sent, 512 * 1024)
         d.policy.on_success(sent, 512 * 1024)
-    assert d.effective == 1536  # 599 actual seconds, not 898 concurrent lane-seconds
+    assert d.effective == 1536  # 1799 actual seconds, not the sum of parallel lane time
     d.bytes(1)
     assert d.effective == 1920
-    d.work(600)
+    d.work(HEALTHY_SECONDS)
     assert d.effective == 2048
 
 
@@ -191,12 +191,12 @@ def test_limiter_pacing_counts_once_and_never_without_recent_success():
     d = Driver()
     d.pair()
     d.now += 60
-    for _ in range(600):
+    for _ in range(HEALTHY_SECONDS):
         start = d.now
         d.now += 1
         d.policy.on_paced(start, d.now)
     assert d.effective == 1536
-    d.work(596)
+    d.work(HEALTHY_SECONDS - 4)
     for _ in range(2):
         start = d.now
         d.now += 1
@@ -215,12 +215,12 @@ def test_limiter_pacing_counts_once_and_never_without_recent_success():
 def test_any_raw_flood_resets_health_and_no_cooldown_seconds_count():
     d = Driver()
     d.pair()
-    d.work(590)
+    d.work(HEALTHY_SECONDS - 10)
     d.wait(after=0.1, seconds=10)
     d.wait(after=1, seconds=12)  # same incident still resets/extends health gate
     d.bytes(8)
     assert d.effective == 1536
-    d.work(599)
+    d.work(HEALTHY_SECONDS - 1)
     assert d.effective == 1536
     d.bytes(1)
     assert d.effective == 1920
@@ -229,11 +229,11 @@ def test_any_raw_flood_resets_health_and_no_cooldown_seconds_count():
 def test_recovery_does_not_double_count_late_intervals_across_steps():
     d = Driver()
     d.pair()
-    d.work(600)
+    d.work(HEALTHY_SECONDS)
     assert d.effective == 1920
     d.now += 1
     d.policy.on_success(d.now - 10, 512 * 1024)  # starts before prior recovery
-    for _ in range(598):
+    for _ in range(HEALTHY_SECONDS - 2):
         d.bytes(1)
     assert d.effective == 1920
     d.bytes(1)
@@ -249,16 +249,61 @@ def test_account_instances_have_independent_observations_and_limiters():
     a.wait()
     assert (a.effective, b.effective) == (1536, 4096)
     b.wait()
-    a.work(600)
+    a.work(HEALTHY_SECONDS)
     assert (a.effective, b.effective) == (1920, 3072)
 
 
 def test_persistent_same_episode_at_floor_can_be_reported_without_ratchet():
-    d = Driver(1024)
+    d = Driver(300)
     d.wait(seconds=360)
     assert sum("自动下限" in line for line in d.lines) == 1
     d.wait(after=4)
     assert sum("自动下限" in line for line in d.lines) == 1
     d.wait(after=300)  # fresh raw response but still within the server wait
     assert sum("自动下限" in line for line in d.lines) == 2
-    assert d.effective == 1024
+    assert d.effective == 300
+
+
+
+def test_lower_and_recover_each_flow_limit_independently():
+    d = Driver(400)
+    d.policy.set_flow_ceiling(2, 4)
+    d.wait()
+    assert d.policy._limits() == (400, 2, 4)
+    d.wait()
+    assert d.policy._limits() == (300, 1, 3)
+    d.pair()
+    assert d.policy._limits() == (300, 1, 2)
+    d.pair()
+    assert d.policy._limits() == (300, 1, 1)
+    d.work(1799)
+    d.now += 3600  # Idle time alone cannot restore the cap.
+    assert d.policy._limits() == (300, 1, 1)
+    d.bytes(1)
+    assert d.policy._limits() == (375, 2, 2)
+    d.work(1800)
+    assert d.policy._limits() == (400, 2, 3)
+    d.work(1800)
+    assert d.policy._limits() == (400, 2, 4)
+
+
+def test_flow_still_drops_below_manual_speed_floor_without_raising_speed():
+    d = Driver(175)
+    d.policy.set_flow_ceiling(3, 2)
+    d.pair()
+    assert d.policy._limits() == (175, 2, 1)
+    d.pair()
+    assert d.policy._limits() == (175, 1, 1)
+    d.work(1800)
+    assert d.policy._limits() == (175, 2, 2)
+    d.policy.configure(175, False)
+    assert d.policy._limits() == (175, 3, 2)
+
+
+def test_continuous_overlapping_waits_are_one_incident_even_past_sixty_seconds():
+    d = Driver()
+    d.policy.set_flow_ceiling(3, 4)
+    d.wait(seconds=14)
+    for _ in range(60):
+        d.wait(after=12, seconds=14)
+    assert d.policy._limits() == (2048, 3, 4)

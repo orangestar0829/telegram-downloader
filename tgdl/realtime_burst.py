@@ -15,7 +15,15 @@ _ORDINARY_PROTECTION_SECONDS = 5.0
 def realtime_candidates(
     channels: Iterable[dict], ready, slots: SlotCoordinator, history: DownloadHistory,
     account: str, workers: int, active: Mapping, *, borrow: bool = False,
+    after_peer: int | None = None,
 ) -> Iterator[tuple[dict, PendingMedia]]:
+    if after_peer is not None:
+        rows = list(channels)
+        for index, row in enumerate(rows):
+            if row.get("peer_id") == after_peer and row.get("mode") == "realtime":
+                rows = rows[index + 1:] + rows[:index + 1]
+                break
+        channels = rows
     for item in channels:
         peer = item.get("peer_id")
         if (item.get("mode") != "realtime" or not item.get("enabled", True)

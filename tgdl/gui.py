@@ -510,19 +510,7 @@ class _App:
         progress_frame.pack(fill="x", padx=4, pady=(4, 2))
         self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
         ttk.Label(progress_frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
-        progress_cols = ("file", "progress", "speed", "status")
-        self.progress_tree = ttk.Treeview(
-            progress_frame, columns=progress_cols, show="headings", height=3,
-            selectmode="none",
-        )
-        for column, title, width in (
-            ("file", "群组 / 文件", 270),
-            ("progress", "下载进度", 240),
-            ("speed", "速度", 100),
-            ("status", "状态", 100),
-        ):
-            self.progress_tree.heading(column, text=title)
-            self.progress_tree.column(column, width=width, stretch=(column == "file"))
+        self.progress_tree = self._build_progress_table(progress_frame)
         self.progress_tree.pack(fill="x", padx=5, pady=(1, 4))
         toolbar = ttk.Frame(logframe)
         toolbar.pack(fill="x", padx=4, pady=(4, 0))
@@ -554,6 +542,20 @@ class _App:
             self.root.after_idle(self._reserve_log_space, progress_frame, toolbar)
 
         self.main_split.bind("<Configure>", keep_logs_visible, add="+")
+
+    def _build_progress_table(self, parent):
+        cols = ("file", "progress", "speed", "status")
+        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="none")
+        for column, title, width in (
+            ("file", "群组 / 文件", 270),
+            ("progress", "下载进度", 240),
+            ("speed", "速度", 100),
+            ("status", "状态", 100),
+        ):
+            tree.heading(column, text=title)
+            # Tk redistributes a dragged divider's width into stretchable columns on its right.
+            tree.column(column, width=width, stretch=True)
+        return tree
 
     def _reserve_log_space(self, progress_frame, toolbar) -> None:
         if not self.main_split.winfo_exists():
@@ -1097,7 +1099,7 @@ class _App:
         if account_id != DEFAULT_ACCOUNT:
             self._log_account(account_id, (
                 f"[下载设置] 已保存｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜限速{speed} KiB/s｜自动降速{auto_label}；监控运行中自动读取\n"
+                f"分块并发{chunks}｜限速{speed} KiB/s｜自动降速降流{auto_label}；监控运行中自动读取\n"
             ))
             return
         self._applied_media_settings = settings
@@ -1107,7 +1109,7 @@ class _App:
         if previous != settings or previous_auto_throttle != auto_throttle:
             self._log(
                 f"[下载设置] 已应用｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜监控总限速{speed} KiB/s｜自动降速{auto_label}"
+                f"分块并发{chunks}｜监控总限速{speed} KiB/s｜自动降速降流{auto_label}"
                 "（0=不限速；运行中的监控下载逐步生效）\n"
             )
 
@@ -1311,6 +1313,7 @@ class _App:
         pause_delay_reported: set[tuple[int, int]] = set()
         paused_since: dict[tuple[int, int], float] = {}
         manual_turn_until = 0.0
+        last_realtime_peer = None
         limiter = SharedSpeedLimiter()
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
@@ -1328,6 +1331,7 @@ class _App:
                 slots.release(slot)
 
         def launch(item, job, workers, *, realtime=False, borrow=False):
+            nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
             if not realtime and job.peer_id in slots.reserved_peers():
                 return False
@@ -1346,7 +1350,7 @@ class _App:
                 flow = MonitorFlow(
                     pause=pause,
                     limiter=limiter,
-                    chunks=lambda: getattr(self, "_monitor_live_chunks", None) or chunks,
+                    chunks=lambda: governor.effective_chunks,
                 )
                 settings = self.settings
                 if settings.temp_download_dir is not None:
@@ -1453,6 +1457,7 @@ class _App:
                 active_slots[key] = slot
                 if realtime:
                     realtime_jobs.add(key)
+                    last_realtime_peer = job.peer_id
                     if borrow:
                         burst.borrowed.add(key)
                 else:
@@ -1478,6 +1483,8 @@ class _App:
                     getattr(self, "_monitor_live_auto_throttle", False),
                     getattr(self, "_monitor_live_speed_kib", 0),
                 ))
+                configured_workers = getattr(self, "_monitor_live_concurrency", None) or concurrency
+                governor.set_flow_ceiling(configured_workers, getattr(self, "_monitor_live_chunks", None) or chunks)
                 governor.configure(manual_kib=baseline, enabled=enabled)
                 now_lease = time.monotonic()
                 finished = [key for key, task in active.items() if task.done()]
@@ -1526,7 +1533,10 @@ class _App:
                             task.cancel()
                             print(f"[监控] 下载租约已失效，停止任务 {key}")
                     last_lease_refresh = now_lease
-                effective_concurrency = getattr(self, "_monitor_live_concurrency", None) or concurrency
+                # Keep the saved slot reservations intact: the transient cap
+                # limits starting/resuming monitored files, not manual tasks.
+                effective_concurrency = configured_workers
+                file_cap = governor.effective_workers
                 ordinary_capacity = slots.ordinary_capacity("default", effective_concurrency)
                 reserved = slots.reserved_peers()
                 by_target = {item["target"]: item for item in self._monitored}
@@ -1550,6 +1560,8 @@ class _App:
                         if key in retiring or not ctl.requested:
                             continue
                         if key not in active_slots:
+                            if file_cap < configured_workers and len(active_slots) >= file_cap:
+                                continue
                             slot = slots.acquire("default", effective_concurrency, file_key=key, scheduled_monitor=True)
                             if slot is None:
                                 continue
@@ -1604,17 +1616,21 @@ class _App:
                     priority_logged = False
                 self._monitor_active_transfers = len(running_keys)
                 self._monitor_total_transfers = len(active)
+                if file_cap < configured_workers and len(running_keys) >= file_cap:
+                    await wait_for_work(0.25)
+                    continue
                 ready = getattr(self, "_realtime_ready", ())
+                after_peer = last_realtime_peer if file_cap < configured_workers else None
                 if any(launch(item, job, effective_concurrency, realtime=True)
                        for item, job in realtime_candidates(
                            self._monitored, ready, slots, history, "default",
-                           effective_concurrency, active,
+                           effective_concurrency, active, after_peer=after_peer,
                        )):
                     self._monitor_active_transfers = len(active_slots)
                     continue
                 overflow = list(realtime_candidates(
                     self._monitored, ready, slots, history, "default",
-                    effective_concurrency, active, borrow=True,
+                    effective_concurrency, active, borrow=True, after_peer=after_peer,
                 )) if ordinary_capacity else []
                 if not overflow or burst.ordinary_turn:
                     burst.withdraw(pauses, active_slots, retiring)
@@ -2070,7 +2086,7 @@ class _App:
                 row=row, column=col + 1, sticky="w", **pad
             )
         ttk.Checkbutton(
-            frame, text="Telegram 限流时自动降速", variable=self.monitor_auto_throttle_var,
+            frame, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
         ).grid(row=3, column=0, columnspan=2, sticky="w", **pad)
         ttk.Label(frame, text="仅用于定时 / 实时监控下载", foreground="#555").grid(
             row=3, column=2, columnspan=2, sticky="w", **pad

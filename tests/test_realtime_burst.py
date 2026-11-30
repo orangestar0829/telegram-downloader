@@ -264,3 +264,16 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
         asyncio.run(exercise())
     finally:
         history.close()
+
+
+def test_limited_accounts_rotate_ready_realtime_peers():
+    rows = [live_row(200), {**live_row(300), "target": "@second"}]
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("a", 2, rows)]))
+    jobs = {
+        row["peer_id"]: PendingMedia(row["peer_id"], 10, row["target"], row["target"], "photo", "10")
+        for row in rows
+    }
+    history = SimpleNamespace(pending_for_peer=lambda peer, **_: [jobs[peer]])
+    candidates = list(realtime_candidates(rows, {200, 300}, slots, history, "a", 2, {}, after_peer=200))
+    assert [job.peer_id for _, job in candidates] == [300, 200]

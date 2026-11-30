@@ -347,7 +347,9 @@ class AccountMonitorRuntime:
             stats = DownloadStats()
             flow = MonitorFlow(
                 pause=pause if pause is not None else MonitorPause(),
-                limiter=limiter, chunks=lambda: chunks,
+                limiter=limiter, chunks=lambda: (
+                    limiter.auto_throttle.effective_chunks if limiter.auto_throttle is not None else chunks
+                ),
             )
             path = await _download_with_retry(
                 self.client, message, folder,
@@ -435,6 +437,7 @@ class AccountMonitorRuntime:
         staged_jobs = set()
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
+        last_realtime_peer = None
         retiring: set[tuple[int, int]] = set()
         committed: set[str] = set()
         limiter = governor = None
@@ -458,6 +461,9 @@ class AccountMonitorRuntime:
         def resume(key):
             task, target, _began, token = active[key]
             if key not in active_slots:
+                if (governor is not None and governor.effective_workers < workers
+                        and len(active_slots) >= governor.effective_workers):
+                    return False
                 slot = slots.acquire(account_id, workers, file_key=key, scheduled_monitor=True)
                 if slot is None:
                     return False
@@ -471,6 +477,7 @@ class AccountMonitorRuntime:
             return True
 
         def launch(item, job, generation, *, realtime=False, borrow=False):
+            nonlocal last_realtime_peer
             storage = self._configured_paths
             transfer_settings = settings if storage is None else replace(
                 settings, download_dir=storage[0], temp_download_dir=storage[1],
@@ -504,6 +511,7 @@ class AccountMonitorRuntime:
                         staged_jobs.add(key)
                     if realtime:
                         realtime_jobs.add(key)
+                        last_realtime_peer = job.peer_id
                         if borrow:
                             burst.borrowed.add(key)
                     else:
@@ -591,6 +599,7 @@ class AccountMonitorRuntime:
                         governor = limiter.bind_auto_throttle(log=self.log)
                         governor_generation = generation
                         self._monitor_throttle = governor
+                    governor.set_flow_ceiling(workers, chunks)
                     governor.configure(manual_kib=manual_kib, enabled=auto_throttle)
                     last_refresh = now
                 try:
@@ -627,14 +636,20 @@ class AccountMonitorRuntime:
                         await asyncio.sleep(0.25)
                         continue
 
+                    file_cap = governor.effective_workers
+                    if file_cap < workers and len(active_slots) >= file_cap:
+                        await asyncio.sleep(0.25)
+                        continue
                     ready = getattr(self, "_realtime_ready", ())
+                    after_peer = last_realtime_peer if file_cap < workers else None
                     if any(launch(item, job, generation, realtime=True)
                            for item, job in realtime_candidates(
-                               channels, ready, slots, history, account_id, workers, active,
+                               channels, ready, slots, history, account_id, workers, active, after_peer=after_peer,
                            )):
                         continue
                     overflow = list(realtime_candidates(
                         channels, ready, slots, history, account_id, workers, active, borrow=True,
+                        after_peer=after_peer,
                     )) if ordinary_capacity else []
                     if not overflow or burst.ordinary_turn:
                         burst.withdraw(pauses, active_slots, retiring)
