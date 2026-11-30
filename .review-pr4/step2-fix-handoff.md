@@ -4,6 +4,8 @@
 
 三项修复已落地，待独立复核。查看本步提交，或比较 `e655ad504c562f81fd1070b406f1be172cafe88a..HEAD`。本步开始时无未提交修改；没有重置工作树或改动其他人的工作。
 
+当前交接是第二轮：从 `c9ebae959e0c72aed4ccb2d5e767637013332931` 补修独立复核发现的无赋值键兼容问题；第二轮开始时也无未提交修改。本轮仅改 `tgdl/config.py`、`tests/test_default_process_env.py` 和三份审计记录，未改超时、解析代码。
+
 生产改动仅在 `tgdl/gui.py`、`tgdl/multi_runtime.py`、`tgdl/history.py`、`tgdl/config.py`。
 
 ### 超时轮次和限流等待一起保留
@@ -20,17 +22,41 @@
 
 ### 恢复旧默认配置输入，保留隔离
 
-- 已用 `git show 2ab8f90:tgdl/config.py` 核对基线：文件键覆盖进程环境，合并后凭据不足才使用打包整对凭据。
+- 已用 `git show 2ab8f90:tgdl/config.py` 核对基线：有赋值的文件键覆盖进程环境，合并后凭据不足才使用打包整对凭据。无赋值的 `KEY` 不做覆盖，显式 `KEY=` 则覆盖为空。
 - `_account_env` 只在实际默认 ENV_PATH（含显式传入的相同路径）补入旧环境键；其他账号只读文件。所有合并均在私有字典进行，不修改 os.environ，也不做 dotenv 插值。
 - 无参 `load_settings()`、默认凭据发现、显式默认路径的已保存 Session 恢复、原 CLI 入口全部保留。
 - `read_env_values` 对默认账号也反映同一组有效输入，避免 GUI 登录仍拒绝环境凭据，或登录记住手机号时用空 GUI 默认值盖掉有效凭据和代理。副账号表单仍只读自己的文件。
 - `MONITOR_AUTO_THROTTLE` 是后加的账号显式开关，不从进程环境继承。
 
-## 正式验证
+## 第二轮补修与验证
+
+独立复核指出：`_file_env` 把 python-dotenv 对无赋值行返回的 None 转成了空串，导致默认环境凭据丢失或并发值报错。已核对本地依赖 `dotenv/main.py:97-108`：基线所用 `load_dotenv(override=True)` 只写入非 None 的值。
+
+修复仅在文件读取层过滤 None，保留所有字符串（包括空串）及 `interpolate=False`。因此默认账号的无赋值键不遮住环境值，显式空值仍覆盖；副账号不因此获取环境配置，无赋值键使用设置默认值。合并仍只在字典中发生，未写进程环境。
+
+正式测试新增 15 项：无参/显式默认路径 × API ID/API Hash/MEDIA_CONCURRENCY 的无赋值及显式空值对照，副账号无赋值凭据/设置隔离，以及 CLI 原下载入口的无赋值配置。默认凭据发现与 GUI 预填也在无赋值测试内检查。
+
+修复前：
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_default_process_env.py -k 'valueless or explicit_empty_default' --basetemp=.review-pr4/step2-round2-red-20261201a --tb=short
+```
+
+结果：**8 failed, 7 passed, 19 deselected in 1.52s**，退出码 1。失败是无赋值凭据/并发的正确行为断言；显式空值和凭据隔离对照已通过。
+
+修复后，只运行受影响的配置相关回归：
+
+```powershell
+& I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_default_process_env.py tests/test_config_env.py tests/test_default_env_migration.py tests/test_multi_account.py --basetemp=.review-pr4/step2-round2-green-20261201a --tb=short
+```
+
+结果：**65 passed in 1.79s**，退出码 0；包括既有字面值、文件优先级、显式空值、MONITOR_AUTO_THROTTLE、迁移和进程不污染检查。`git diff --check` 通过。本轮不重复运行未改动的超时/解析有效证据，也不将本轮和首轮重叠测试相加。
+
+## 首轮正式验证（c9ebae9，保留证据）
 
 全部从本工作树运行，解释器 `I:\code\telegram-downloader\.venv\Scripts\python.exe`；无真实网络或用户凭据。
 
-### 最终三组回归：42 通过
+### 首轮三组回归：42 通过
 
 ```powershell
 & I:\code\telegram-downloader\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_timeout_recheck_flood.py tests/test_parse_single_flight.py tests/test_default_process_env.py --basetemp=.review-pr4/step2-final-regressions-20261201a --tb=short
@@ -60,7 +86,7 @@
 
 ## 下一步与真实环境边界
 
-独立复核步骤检查本步提交，决定是否通过并更新报告最终状态。报告 ID：`art_01M8NJN0EKBVC5XNWV0MYJSTKZ`。本步只标记“已修，待独立复核”。
+独立复核步骤检查第二轮提交及前一候选的有效证据，决定是否通过并更新报告最终状态。报告 ID：`art_01M8NJN0EKBVC5XNWV0MYJSTKZ`，目前第 6 版保持“已修，待独立复核”，通过后再做最终更新。
 
 未验证真实 Telegram 双账号同时运行、真实限流等待、代理故障、实际媒体传输及长跑；离线断言不代表上述验证通过。Tk 只检查解析按钮交互，不代表完整桌面视觉验收。
 

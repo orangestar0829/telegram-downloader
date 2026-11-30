@@ -76,6 +76,34 @@ def test_process_only_default_settings(entry, isolated_config):
 
 
 @pytest.mark.parametrize("entry", ["implicit", "explicit-default"])
+@pytest.mark.parametrize("key", ["TELEGRAM_API_ID", "TELEGRAM_API_HASH", "MEDIA_CONCURRENCY"])
+def test_valueless_default_key_keeps_process_value(entry, key, isolated_config):
+    path = isolated_config.env_path("default")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{key}\n", encoding="utf-8")
+    assert_process_settings(load_default(entry, isolated_config), isolated_config)
+    assert config.resolve_api_credentials() == ("12345", "synthetic-process-hash")
+    gui_values = config.read_env_values(path if entry == "explicit-default" else None)
+    assert gui_values[config._ENV_KEYS[key]] == PROCESS_VALUES[key]
+    assert_process_unchanged()
+
+
+@pytest.mark.parametrize("entry", ["implicit", "explicit-default"])
+@pytest.mark.parametrize("key,error", [
+    ("TELEGRAM_API_ID", "Missing TELEGRAM_API_ID / TELEGRAM_API_HASH"),
+    ("TELEGRAM_API_HASH", "Missing TELEGRAM_API_ID / TELEGRAM_API_HASH"),
+    ("MEDIA_CONCURRENCY", "MEDIA_CONCURRENCY must be a number"),
+])
+def test_explicit_empty_default_key_still_overrides_process(entry, key, error, isolated_config):
+    path = isolated_config.env_path("default")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{key}=\n", encoding="utf-8")
+    with pytest.raises(TGDLInputError, match=error):
+        load_default(entry, isolated_config)
+    assert_process_unchanged()
+
+
+@pytest.mark.parametrize("entry", ["implicit", "explicit-default"])
 def test_file_credentials_still_allow_process_proxy_directories_and_concurrency(entry, isolated_config):
     # Do not use update_env here: it would also supply file defaults for other keys.
     path = isolated_config.env_path("default")
@@ -166,6 +194,35 @@ def test_secondary_missing_credentials_cannot_borrow_process_or_default(isolated
     assert_process_unchanged()
 
 
+def test_secondary_valueless_credentials_do_not_borrow_process(isolated_config):
+    path = isolated_config.env_path("secondary")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("TELEGRAM_API_ID\nTELEGRAM_API_HASH\n", encoding="utf-8")
+    with pytest.raises(TGDLInputError, match="Missing TELEGRAM_API_ID"):
+        config.load_settings(env_path=path)
+    assert config.read_env_values(path)["api_id"] == ""
+    assert_process_unchanged()
+
+
+def test_secondary_valueless_settings_use_defaults_not_process(isolated_config):
+    path = isolated_config.env_path("secondary")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "TELEGRAM_API_ID=67890\nTELEGRAM_API_HASH=synthetic-secondary-hash\n"
+        "TELEGRAM_PHONE\nDOWNLOAD_DIR\nTEMP_DOWNLOAD_DIR\nSOCKS5_HOST\nSOCKS5_PORT\n"
+        "MEDIA_CONCURRENCY\nMEDIA_RETRIES\nCHUNK_CONCURRENCY\nMEDIA_SPEED_KIB\n",
+        encoding="utf-8",
+    )
+    settings = config.load_settings(env_path=path)
+    assert (settings.api_id, settings.api_hash) == (67890, "synthetic-secondary-hash")
+    assert settings.phone is None and settings.temp_download_dir is None
+    assert settings.download_dir == config.default_download_dir()
+    assert settings.proxy_host is None and settings.proxy_port is None
+    assert (settings.media_concurrency, settings.media_retries,
+            settings.chunk_concurrency, settings.media_speed_kib) == (3, 2, 1, 0)
+    assert_process_unchanged()
+
+
 def test_secondary_load_is_file_only_and_does_not_poison_default(isolated_config):
     path = isolated_config.env_path("secondary")
     config.update_env({
@@ -191,7 +248,15 @@ def test_legacy_env_support_does_not_enable_account_only_auto_throttle(isolated_
     assert not config.load_settings().monitor_auto_throttle
 
 
-def test_cli_download_consumes_process_settings_through_existing_entry(isolated_config, monkeypatch):
+@pytest.mark.parametrize("file_text", ["", "TELEGRAM_API_ID\nMEDIA_CONCURRENCY\n"],
+                         ids=["no-file", "valueless-keys"])
+def test_cli_download_consumes_process_settings_through_existing_entry(
+    isolated_config, monkeypatch, file_text,
+):
+    if file_text:
+        path = isolated_config.env_path("default")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(file_text, encoding="utf-8")
     seen = []
     client = object()
 

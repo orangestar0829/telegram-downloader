@@ -95,7 +95,8 @@ def _file_env(path: Path) -> dict[str, str]:
         return {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         parsed = dotenv_values(stream=stream, interpolate=False)
-    return {key: value or "" for key, value in parsed.items()}
+    # Like load_dotenv, a bare KEY makes no assignment; KEY= is an explicit empty value.
+    return {key: value for key, value in parsed.items() if value is not None}
 
 
 def _account_env(path: Path) -> dict[str, str]:
