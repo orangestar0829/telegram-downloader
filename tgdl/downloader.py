@@ -53,6 +53,7 @@ from tqdm import tqdm
 from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
+from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
@@ -509,6 +510,23 @@ async def resolve_channel(client: TelegramClient, target: str):
 
 def _looks_like_id(value: str) -> bool:
     return value.lstrip("-").isdigit()
+
+
+MEDIA_RECHECK_SECONDS = 15.0
+
+
+async def recheck_missing_media(client, entity, message_id: int, *, log=print) -> bool:
+    """Only an empty Telegram reply is evidence that this account cannot read it."""
+    try:
+        message = await asyncio.wait_for(
+            client.get_messages(entity, ids=message_id), timeout=MEDIA_RECHECK_SECONDS,
+        )
+    except (FloodWaitError, FloodPremiumWaitError):
+        raise
+    except Exception as exc:
+        log(f"[取文件超时] {message_id}｜复查未完成（{type(exc).__name__}），不判为消息不可读取")
+        return False
+    return getattr(message, "date", None) is None
 
 
 class DownloadStats:
@@ -1011,16 +1029,21 @@ async def _download_one(
                         transfer.emit("下载中", done=current, total=total)
 
                     last_monitored_bytes = 0
+                    idle = MediaIdle(client) if monitor_flow is not None else None
+
                     async def monitored_progress(current: int, total: int) -> None:
                         nonlocal last_monitored_bytes
-                        if monitor_flow is not None:
-                            await monitor_flow.pause.checkpoint()
-                            await monitor_flow.limiter.consume(
-                                max(0, current - last_monitored_bytes),
-                                pause=monitor_flow.pause,
-                            )
-                        last_monitored_bytes = current
-                        progress(current, total)
+                        with idle.local_wait() if idle is not None else nullcontext():
+                            if current > 0 and last_monitored_bytes == 0:
+                                transfer.emit("已收到媒体数据", done=current, total=total)
+                            if monitor_flow is not None:
+                                await monitor_flow.pause.checkpoint()
+                                await monitor_flow.limiter.consume(
+                                    max(0, current - last_monitored_bytes),
+                                    pause=monitor_flow.pause,
+                                )
+                            last_monitored_bytes = current
+                            progress(current, total)
 
                     async def monitored_direct_download(file: str) -> Path | str | None:
                         if monitor_flow is not None:
@@ -1028,10 +1051,12 @@ async def _download_one(
                         try:
                             if monitor_flow is not None:
                                 await monitor_flow.pause.checkpoint()
-                            return await client.download_media(
-                                target, file=file,
-                                progress_callback=monitored_progress if monitor_flow is not None else progress,
-                            )
+                            if idle is not None:
+                                transfer.emit("等待媒体数据", done=0, force=True)
+                                return await idle.run(client.download_media(
+                                    target, file=file, progress_callback=monitored_progress,
+                                ))
+                            return await client.download_media(target, file=file, progress_callback=progress)
                         finally:
                             if monitor_flow is not None:
                                 monitor_flow.pause.unregister()
@@ -1254,7 +1279,8 @@ async def _download_with_retry(
                     on_progress(f"{peer_id or 0}:{message.id}:{base}",
                                 f"{dest_dir.parent.name} / {base}", 0, 0, "限流等待")
                 raise
-            if attempt >= retries:
+            # Do not keep a slot through multiple long local idle deadlines.
+            if attempt >= retries or isinstance(exc, MediaIdleTimeout):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
                 stats.failed += 1
                 if on_progress is not None:

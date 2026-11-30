@@ -1283,6 +1283,7 @@ class _App:
         """Consume durable media jobs independently from the channel scanner."""
         from tgdl.downloader import (
             DownloadLeaseLost, DownloadStats, _download_with_retry, peer_download_folder,
+            recheck_missing_media,
         )
         from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
         from tgdl.slots import SlotCoordinator
@@ -1412,7 +1413,9 @@ class _App:
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
                         )
-                        media_timeout = stats.media_timeout
+                        if stats.media_timeout:
+                            unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
+                            media_timeout = not unreadable_reply
                         if stats.failed:
                             cooldown = 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
@@ -2488,7 +2491,8 @@ class _App:
             if status == "下载中" and done >= old["last_bytes"]:
                 measured = (done - old["last_bytes"]) / interval
                 old["speed"] = measured if old["speed"] == 0 else old["speed"] * 0.5 + measured * 0.5
-            elif status in ("普通下载回退", "重试等待", "等待缓存", "准备文件"):
+            elif status in ("普通下载回退", "重试等待", "等待缓存", "准备文件",
+                            "等待媒体数据", "已收到媒体数据"):
                 old["speed"] = 0.0
             old.update(label=label, done=done, total=total, status=status,
                        last_bytes=done, last_time=now)

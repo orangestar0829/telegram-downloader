@@ -11,6 +11,7 @@ from telethon.tl.types import Channel, ChatPhotoEmpty, Message, MessageMediaPhot
 from tgdl import gui, multi_runtime
 from tgdl.accounts import Account, AccountRegistry
 from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.media_idle import current_media_idle
 from tgdl.monitor_flow import MonitorPause
 from tgdl.realtime_burst import RealtimeBurst, realtime_candidates
 from tgdl.slots import SlotCoordinator, make_plan
@@ -57,7 +58,7 @@ def test_return_turn_only_after_sustained_burst_and_protects_resumed_file():
 
 
 @pytest.mark.parametrize("account_id", ["default", "secondary"])
-@pytest.mark.parametrize("ordinary", ["interrupt", "staged", "free", "manual", "stop", "sustained"])
+@pytest.mark.parametrize("ordinary", ["interrupt", "staged", "free", "manual", "stop", "sustained", "idle"])
 def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, account_id, ordinary):
     rows = [{"target": "@old", "peer_id": 100, "enabled": True,
              "priority": 99, "types": "photo"}, live_row()]
@@ -85,12 +86,16 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
     async def ensure():
         pass
 
+    reads = {}
     class Client:
         async def get_entity(self, peer):
             assert isinstance(peer, PeerChannel) and peer.channel_id == 200
             return entity(200)
 
         async def get_messages(self, selected, ids):
+            reads[ids] = reads.get(ids, 0) + 1
+            if ordinary == "idle" and ids == 10 and reads[ids] == 2:
+                return None  # Deleted after the original metadata fetch.
             return Message(id=ids, peer_id=PeerChannel(selected.id), date=datetime.now(timezone.utc),
                            message="", media=MessageMediaPhoto())
 
@@ -144,6 +149,8 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
             evaluated_victims.put_nowait((victims, key))
             return key
 
+        trip_idle = asyncio.Event()
+
         async def media(message, *, file, progress_callback):
             peer, mid = message.peer_id.channel_id, message.id
             payload = Path(file) / "fixture.jpg"
@@ -158,6 +165,11 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
                     f.write(b"-last")
                 await progress_callback(10, 10)
             else:
+                if ordinary == "idle" and mid == 10:
+                    await trip_idle.wait()
+                    guard = current_media_idle(client)
+                    guard.seconds = 0.01
+                    guard._arm()
                 await live_finish[mid].wait()
                 payload.write_bytes(f"live-{mid}".encode())
             return payload
@@ -210,17 +222,37 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
                 await asyncio.wait_for(low_resumed.wait(), 5)
                 assert (100, 1, "恢复中") in state_changes
                 assert not live_finish[10].is_set()
+            if ordinary == "idle":
+                live_finish[11].set()
+                async def wait_saved():
+                    while not history.contains(200, 11):
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait_saved(), 5)
+                assert not history.contains(200, 10)
+                assert history.has_live_claim(200, 10)
+                trip_idle.set()
+                async def wait_released():
+                    while history.has_live_claim(200, 10):
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait_released(), 5)
+                assert reads[10] == 2
+                assert history.pending_for_peer(200, account_id=account_id) == []
+                assert [j.message_id for j in history.pending_for_peer(
+                    200, account_id="another-account",
+                )] == [10]  # Account-local unreadable, not a global timeout.
             assert starts.empty()  # The original ordinary coroutine was not restarted.
         finally:
             stop()
             slots.release(manual)
             low_at_checkpoint.set()
             low_finish.set()
+            trip_idle.set()
             for gate in live_finish.values():
                 gate.set()
             await asyncio.wait_for(task, 5)
         assert not history.active_claims()
-        assert history.contains(200, 10) and history.contains(200, 11)
+        assert history.contains(200, 10) is (ordinary != "idle")
+        assert history.contains(200, 11)
         if ordinary == "sustained":
             assert history.contains(200, 12) and history.contains(200, 13)
             assert not history.contains(200, 14)  # Still eligible, but ordinary got a turn.

@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 import re
+import time
 
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
@@ -11,6 +12,7 @@ from telethon import errors
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
 from telethon.utils import parse_phone
 
+from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.monitor_rpc import (MediaFetchTimeout, MediaRequest, capture_request, in_monitor_media_transfer)
 from tgdl.config import SESSION_PATH, Settings
 from tgdl.errors import TGDLInputError
@@ -72,6 +74,14 @@ class DiagnosticTelegramClient(TelegramClient):
         # Telethon 1.46 normally replaces the last RPC exception with a
         # generic ValueError. Keep its retries and all other calls unchanged.
         owner = getattr(self, "_tgdl_cdn_parent", self)
+        idle = current_media_idle(owner)
+        if idle is not None:
+            # Telethon can sleep before sending due to a cached flood wait.
+            waited = getattr(self, "_flood_waited_requests", {})
+            for req in request if isinstance(request, (tuple, list)) else (request,):
+                due = waited.get(getattr(req, "CONSTRUCTOR_ID", None), 0)
+                idle.server_wait(max(0, round(due - time.time())))
+            self._tgdl_observe_sender(sender)
         if (not isinstance(request, (GetFileRequest, GetCdnFileRequest))
                 or not in_monitor_media_transfer(owner)):
             return await super()._call(sender, request, ordered, flood_sleep_threshold)
@@ -95,7 +105,11 @@ class DiagnosticTelegramClient(TelegramClient):
             result = send_original(request, ordered=ordered)
             requests = list(request) if isinstance(request, (tuple, list)) else [request]
             futures = result if isinstance(result, list) else [result]
+            owner = getattr(self, "_tgdl_cdn_parent", self)
+            idle = current_media_idle(owner)
             for req, future in zip(requests, futures):
+                if idle is not None:
+                    future.add_done_callback(partial(defer_server_wait, idle))
                 call = _media_call.get()
                 if call is not None and call.sender is sender:
                     # receive_updates=False may wrap the original object.

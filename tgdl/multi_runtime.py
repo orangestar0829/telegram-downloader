@@ -23,8 +23,9 @@ from tgdl.account_identity import account_identity
 from tgdl.client import build_client, validate_login_phone
 from tgdl.config import load_settings, parse_monitor_auto_throttle, read_env_values
 from tgdl.downloader import (
-    DownloadLeaseLost, DownloadStats, _download_with_retry, classify_message, resolve_channel,
-    history_peer_id, peer_download_folder, require_shared_monitor_peer, scan_monitor_slice,
+    DownloadLeaseLost, DownloadStats, _download_with_retry, classify_message, history_peer_id,
+    peer_download_folder, recheck_missing_media, require_shared_monitor_peer, resolve_channel,
+    scan_monitor_slice,
     UnsupportedSharedMonitorPeer,
 )
 from tgdl.errors import ChannelAccessError
@@ -365,8 +366,10 @@ class AccountMonitorRuntime:
                 ),
                 monitor_flow=flow,
             )
-            media_timeout = stats.media_timeout
-            if stats.failed and not media_timeout:
+            if stats.media_timeout:
+                unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
+                media_timeout = not unreadable_reply
+            if stats.failed and not stats.media_timeout:
                 cooldown = 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
