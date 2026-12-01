@@ -411,3 +411,114 @@ def test_local_recovery_never_adopts_wrong_file_or_interrupts_live_claim(tmp_pat
         assert not h.recover_local_realtime_publications()
         assert not h.contains(PEER, 123)
         assert final.read_bytes() == b"incomplete replacement"
+
+
+@pytest.mark.parametrize("replace_intent", [False, True])
+def test_slow_local_recovery_does_not_block_unrelated_enqueue(tmp_path, monkeypatch, replace_intent):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with closing(DownloadHistory(tmp_path / "ledger")) as recovery, closing(
+        DownloadHistory(tmp_path / "ledger", busy_timeout_ms=25)
+    ) as other:
+        stage, final = tmp_path / "stage", tmp_path / "final.jpg"
+        stage.write_bytes(b"photo")
+        job = PendingMedia(PEER, 123, TARGET, "test", "photo", "123")
+        recovery.start_realtime("a", PEER, "epoch", 122)
+        recovery.commit_realtime("a", PEER, "epoch", 123, [job])
+        other.start_realtime("b", PEER + 1, "other", 0)
+
+        def interrupt(src, dst):
+            downloader._publish_noclobber(src, dst)
+            raise sqlite3.OperationalError("interrupted before commit")
+
+        with pytest.raises(sqlite3.OperationalError):
+            recovery.publish_realtime_media(job, "a", "epoch", "photos", 5, stage, lambda: final, interrupt)
+
+        actual = recovery._file_identity
+        probing, release = threading.Event(), threading.Event()
+
+        def slow(path):
+            probing.set()
+            assert release.wait(5)
+            return actual(path)
+
+        monkeypatch.setattr(recovery, "_file_identity", slow)
+        unrelated = PendingMedia(PEER + 1, 1, "@other", "other", "photo", "1")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(recovery.recover_local_realtime_publications)
+            try:
+                assert probing.wait(5)
+                assert other.commit_realtime("b", PEER + 1, "other", 1, [unrelated]) == (1, 1)
+                assert other.pending_for_peer(PEER + 1, account_id="b") == [unrelated]
+                if replace_intent:
+                    with closing(sqlite3.connect(tmp_path / "ledger", timeout=0.025)) as db, db:
+                        db.execute("UPDATE realtime_publication SET token='different' WHERE peer_id=?", (PEER,))
+            finally:
+                release.set()
+            assert result.result(timeout=5) == ([] if replace_intent else [(PEER, 123)])
+        assert other.contains(PEER, 123) is not replace_intent
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_first_push_media_timeout_uses_durable_recheck(tmp_path, missing):
+    from tgdl.monitor_rpc import MediaFetchTimeout
+
+    async def run():
+        path = tmp_path / "ledger"
+        slots = SlotCoordinator()
+        item = row()
+        slots.configure(make_plan([(account, 1, [item]) for account in ("a", "b")]))
+        durable = asyncio.Event()
+        both = asyncio.Event()
+        sends, checks, logs = [], [], []
+
+        class Stalled:
+            async def download_media(self, message, **kwargs):
+                sends.append(message.id)
+                if missing or len(sends) == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 5)
+                raise MediaFetchTimeout("offline")
+
+            async def get_messages(self, entity, ids):
+                checks.append(ids)
+                return None if missing else post(ids)
+
+        job = PendingMedia(PEER, 99, TARGET, "test", "photo", "99")
+        push = FreshPush(item, job, post(99), GROUP, 0, time.monotonic(), durable)
+
+        async def attempt(account):
+            await transfer_push(
+                push, ready=SimpleNamespace(valid=lambda _: True), slots=slots, client=Stalled(),
+                account=account, path=path, root=tmp_path / "media",
+                flow=MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1),
+                on_saved=lambda *_: None, on_progress=lambda *_: None, log=logs.append,
+            )
+
+        with closing(DownloadHistory(path)) as h:
+            for account in ("a", "b"):
+                h.start_realtime(account, PEER, "epoch", 98)
+                h.commit_realtime(account, PEER, "epoch", 99, [job])
+            durable.set()
+            if missing:
+                await attempt("a")
+            else:
+                await asyncio.gather(attempt("a"), attempt("b"))
+            count = 1 if missing else 2
+            assert sends == [99] * count and checks == [99]
+
+            with closing(sqlite3.connect(path)) as db:
+                rounds = db.execute("SELECT rounds, fallback_from FROM media_timeout_retry").fetchall()
+                misses = db.execute("SELECT misses FROM account_unreadable_media").fetchall()
+            if missing:
+                assert rounds == [] and misses == [(1,)]
+                blocked = "a"
+            else:
+                assert len(rounds) == 1 and rounds[0][0] == 1 and misses == []
+                blocked = rounds[0][1]
+            await attempt(blocked)
+            assert sends == [99] * count
+            assert h.try_claim(blocked, PEER, 99) is None
+            assert not h.active_claims()
+
+    asyncio.run(run())

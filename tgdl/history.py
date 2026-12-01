@@ -530,7 +530,8 @@ class DownloadHistory:
             )]
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
-                  ttl: float = 600, now: float | None = None) -> str | None:
+                  ttl: float = 600, now: float | None = None,
+                  realtime_failure: tuple[str, float] | None = None) -> str | None:
         """Return a unique token for this acquisition, not merely for this account."""
         if not 0 < ttl < float("inf"):
             raise ValueError("Lease TTL must be finite and positive")
@@ -538,6 +539,18 @@ class DownloadHistory:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
+            if realtime_failure is not None:
+                epoch, started = realtime_failure
+                if self.realtime_cursor(account_id, peer_id, epoch) is None:
+                    return None
+                # A concurrent failure from the same round is not the durable
+                # queue's separately reserved alternate attempt.
+                if self._connection.execute(
+                    """SELECT 1 FROM media_timeout_retry WHERE peer_id=? AND message_id=?
+                       AND (retry_after IS NULL OR retry_after>?)""",
+                    (peer_id, message_id, started),
+                ).fetchone():
+                    return None
             result = self._connection.execute(
                 f"""INSERT INTO download_claims(peer_id,message_id,account_id,expires_at,claim_token)
                    SELECT ?,?,?,?,? WHERE
@@ -925,23 +938,28 @@ class DownloadHistory:
 
     def recover_local_realtime_publications(self) -> list[tuple[int, int]]:
         """Reconcile completed publication intents without Telegram or a slot."""
+        query = """SELECT token, path, identity, kind, account_id
+                   FROM realtime_publication WHERE peer_id=? AND message_id=?"""
         with self._lock:
             candidates = self._connection.execute(
-                "SELECT peer_id, message_id FROM realtime_publication"
+                "SELECT peer_id, message_id, token, path, identity, kind, account_id "
+                "FROM realtime_publication"
             ).fetchall()
         recovered = []
-        for peer, mid in candidates:
-            with self._lock, self._connection:
-                self._connection.execute("BEGIN IMMEDIATE")
-                if self._has_live_claim_locked(peer, mid, time.time()):
+        for peer, mid, *intent in candidates:
+            _, path, identity, kind, account = intent
+            try:
+                if self._file_identity(Path(path)) != identity:
                     continue
-                try:
-                    path = self._recover_realtime_publication_locked(peer, mid)
-                except OSError:
-                    # An unavailable save drive is not evidence of completion.
+            except OSError:
+                # An unavailable save drive is not evidence of completion.
+                continue
+            with self._realtime_transaction():
+                current = self._connection.execute(query, (peer, mid)).fetchone()
+                if current != tuple(intent) or self._has_live_claim_locked(peer, mid, time.time()):
                     continue
-                if path is not None:
-                    recovered.append((peer, mid))
+                self._replace_realtime_completion_locked(peer, mid, kind, Path(path), account)
+                recovered.append((peer, mid))
         return recovered
 
     @staticmethod
@@ -963,6 +981,13 @@ class DownloadHistory:
                 (peer, mid, time.time()),
             ).fetchone():
                 # The durable queue owns cooldowns and the one alternate attempt.
+                return False
+            if db.execute(
+                """SELECT 1 FROM account_unreadable_media
+                   WHERE account_id=? AND peer_id=? AND message_id=?
+                     AND (retry_after IS NULL OR retry_after>?)""",
+                (account, peer, mid, time.time()),
+            ).fetchone():
                 return False
             row = db.execute(
                 "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",

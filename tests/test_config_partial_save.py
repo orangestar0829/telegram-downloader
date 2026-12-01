@@ -204,3 +204,11 @@ def test_valid_download_setting_can_replace_malformed_value(isolated_config):
     app.media_concurrency_var.set("4")
     app._apply_media_settings()
     assert config.load_settings(env_path=path).media_concurrency == 4
+
+
+def test_explicit_blank_media_concurrency_uses_gui_default(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=offline\nMEDIA_CONCURRENCY=\n",
+                    encoding="utf-8")
+    assert config.read_env_values(path)["media_concurrency"] == "3"
+    assert config.load_settings(env_path=path).media_concurrency == 3

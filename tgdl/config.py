@@ -307,7 +307,7 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         proxy_username=raw("SOCKS5_USERNAME", "") or None,
         proxy_password=raw("SOCKS5_PASSWORD", "") or None,
         media_concurrency=_bounded_int(
-            raw("MEDIA_CONCURRENCY", "3"), "MEDIA_CONCURRENCY", 1, 8
+            raw("MEDIA_CONCURRENCY") or str(Settings.media_concurrency), "MEDIA_CONCURRENCY", 1, 8
         ),
         media_retries=_bounded_int(
             raw("MEDIA_RETRIES", "2"), "MEDIA_RETRIES", 0, 5

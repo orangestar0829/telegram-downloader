@@ -92,7 +92,6 @@ def test_valueless_default_key_keeps_process_value(entry, key, isolated_config):
 @pytest.mark.parametrize("key,error", [
     ("TELEGRAM_API_ID", "Missing TELEGRAM_API_ID / TELEGRAM_API_HASH"),
     ("TELEGRAM_API_HASH", "Missing TELEGRAM_API_ID / TELEGRAM_API_HASH"),
-    ("MEDIA_CONCURRENCY", "MEDIA_CONCURRENCY must be a number"),
 ])
 def test_explicit_empty_default_key_still_overrides_process(entry, key, error, isolated_config):
     path = isolated_config.env_path("default")
@@ -100,6 +99,16 @@ def test_explicit_empty_default_key_still_overrides_process(entry, key, error, i
     path.write_text(f"{key}=\n", encoding="utf-8")
     with pytest.raises(TGDLInputError, match=error):
         load_default(entry, isolated_config)
+    assert_process_unchanged()
+
+
+@pytest.mark.parametrize("entry", ["implicit", "explicit-default"])
+def test_explicit_empty_concurrency_uses_default_not_process(entry, isolated_config):
+    path = isolated_config.env_path("default")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("MEDIA_CONCURRENCY=\n", encoding="utf-8")
+    assert load_default(entry, isolated_config).media_concurrency == 3
+    assert config.read_env_values(path)["media_concurrency"] == "3"
     assert_process_unchanged()
 
 

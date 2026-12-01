@@ -143,6 +143,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     try:
         if not ready.valid(push):
             return
+        started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
             eligible = await asyncio.to_thread(
@@ -160,7 +161,9 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
         )
-        if stats.failed and not stats.media_timeout:
+        if stats.media_timeout:
+            await finish_push_timeout(push, slots, client, account, path, started, log)
+        elif stats.failed:
             await record_push_backoff(path, account, job, 60)
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
@@ -170,6 +173,68 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {exc.seconds} 秒")
     except DownloadLeaseLost:
         return
+
+
+async def finish_push_timeout(push, slots, client, account, path, started, log):
+    """Use the durable retry rules only after a speculative transfer stalls."""
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError
+    from tgdl.downloader import recheck_missing_media
+
+    job = push.job
+    key = job.peer_id, job.message_id
+    try:
+        await asyncio.wait_for(push.durable.wait(), 20)
+    except TimeoutError:
+        return  # No confirmed queue entry to retry.
+    if not slots.matches(account, push.item):
+        return
+
+    def update(method, **kwargs):
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
+        try:
+            return method(ledger, account, *key, **kwargs)
+        finally:
+            ledger.close()
+
+    epoch = str(push.item.get("realtime_epoch") or "")
+    claim = asyncio.create_task(asyncio.to_thread(
+        update, DownloadHistory.try_claim, realtime_failure=(epoch, started),
+    ))
+    canceled = False
+    try:
+        token = await asyncio.shield(claim)
+    except asyncio.CancelledError:
+        token = await claim
+        canceled = True
+
+    missing = False
+    wait = 0
+    try:
+        if canceled:
+            raise asyncio.CancelledError
+        if token is not None:
+            missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        wait = max(60, int(exc.seconds))
+        log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {wait} 秒")
+    finally:
+        if token is not None:
+            method = (DownloadHistory.finish_unreadable_claim if missing
+                      else DownloadHistory.finish_media_timeout)
+            options = {} if missing else {"cooldown": wait}
+            commit = asyncio.create_task(asyncio.to_thread(update, method, token=token, **options))
+            try:
+                retry = await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await asyncio.gather(commit, return_exceptions=True)
+                raise
+            if retry is not None:
+                if missing:
+                    suffix = ("不再自动重试" if retry.delay_seconds is None
+                              else f"{retry.delay_seconds // 3600} 小时后可重试")
+                    log(f"[实时下载·消息不可读取] {job.title}/{job.message_id}｜第{retry.misses}次｜{suffix}")
+                else:
+                    log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
 
 
 async def record_push_backoff(path, account, job, cooldown):
