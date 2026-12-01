@@ -101,7 +101,8 @@ def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
         app._monitor_refresh = lambda: None
         for name in ("download_dir_var", "manual_var", "status_var", "log_account_filter",
                      "g_limit", "dl_limit", "media_concurrency_var", "media_retries_var",
-                     "chunk_concurrency_var", "media_speed_kib_var", "p_limit"):
+                     "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
+                     "p_limit"):
             setattr(app, name, tk.StringVar(root))
         for name in ("type_photo", "type_video", "type_anim", "p_no_previews",
                      "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
