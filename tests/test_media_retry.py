@@ -56,7 +56,7 @@ def test_first_round_allows_one_readable_alternate_and_stale_claim_cannot_count(
 
         eligible = history.try_claim("C", PEER, MID, now=105)
         assert eligible and history.is_media_alternate(PEER, MID, now=106)
-        assert history.begin_media_alternate("C", PEER, MID, token=eligible, now=106)
+        assert history.begin_media_transfer("C", PEER, MID, token=eligible, now=106)
         assert history.finish_media_timeout("A", PEER, MID, token=token, now=108) is None
         result = history.finish_media_timeout("C", PEER, MID, token=eligible, now=109)
         assert (result.rounds, result.delay_seconds, result.alternate_window) == (1, 3600, False)
@@ -94,7 +94,7 @@ def test_timeout_server_wait_is_account_private_and_survives_alternate_and_resta
         assert (result.rounds, result.delay_seconds, result.alternate_window) == (1, 3600, True)
         other = history.try_claim("B", PEER, MID, now=102)
         assert other  # A's server wait must not block B's existing alternate window.
-        assert history.begin_media_alternate("B", PEER, MID, token=other, now=102)
+        assert history.begin_media_transfer("B", PEER, MID, token=other, now=102)
         assert history.finish_media_timeout(
             "B", PEER, MID, token=other, now=103,
         ).rounds == 1

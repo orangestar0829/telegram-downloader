@@ -1486,15 +1486,14 @@ class _App:
                         history.record_readable_message(
                             "default", job.peer_id, job.message_id, token=claim_token,
                         )
-                        kind = job.kind or _downloader.classify_message(message)
+                        # A real message may have been edited since it was queued.
+                        kind = (_downloader.classify_message(message)
+                                if isinstance(message, _downloader.Message)
+                                else job.kind or _downloader.classify_message(message))
                         if kind is None or kind not in {
                             value.strip() for value in media_types.split(",") if value.strip()
                         }:
                             cooldown = 3600
-                            return
-                        if alternate and not history.begin_media_alternate(
-                            "default", job.peer_id, job.message_id, token=claim_token,
-                        ):
                             return
                         folder = peer_download_folder(
                             transfer_settings.download_dir,

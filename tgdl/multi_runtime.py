@@ -355,10 +355,6 @@ class AccountMonitorRuntime:
                 cooldown = 3600
                 self.log(f"[下载跳过] {target} 消息 {mid} 不符合本账号监控类型")
                 return
-            if alternate and not history.begin_media_alternate(
-                self.account.id, peer, mid, token=claim_token,
-            ):
-                return
             folder = peer_download_folder(
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
                 account_id=self.account.id,

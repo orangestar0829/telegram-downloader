@@ -181,7 +181,7 @@ class DownloadHistory:
                 """CREATE TABLE IF NOT EXISTS download_claims (
                     peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
                     account_id TEXT NOT NULL, expires_at REAL NOT NULL,
-                    claim_token TEXT,
+                    claim_token TEXT, transfer_started INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(peer_id, message_id))"""
             )
             claim_columns = {
@@ -191,6 +191,10 @@ class DownloadHistory:
                 # Old live leases remain reserved until their original expiry.
                 # The absence of a token makes them unusable by a new worker.
                 self._connection.execute("ALTER TABLE download_claims ADD COLUMN claim_token TEXT")
+            if "transfer_started" not in claim_columns:
+                self._connection.execute(
+                    "ALTER TABLE download_claims ADD COLUMN transfer_started INTEGER NOT NULL DEFAULT 0"
+                )
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS account_attempt_backoff (
                     account_id TEXT NOT NULL, peer_id INTEGER NOT NULL,
@@ -554,7 +558,7 @@ class DownloadHistory:
                      {_MEDIA_NOT_READY.format(peer="?", message="?")}
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
-                     claim_token=excluded.claim_token
+                     claim_token=excluded.claim_token,transfer_started=0
                    WHERE download_claims.expires_at<=?""",
                 (peer_id, message_id, account_id, now + ttl, token,
                  peer_id, message_id, peer_id, message_id,
@@ -624,21 +628,37 @@ class DownloadHistory:
                    AND retry_after>?""", (peer_id, message_id, now),
             ).fetchone() is not None
 
-    def begin_media_alternate(self, account_id: str, peer_id: int, message_id: int, *,
-                              token: str, now: float | None = None) -> bool:
-        """Spend the one alternate attempt only after reading eligible metadata."""
+    def begin_media_transfer(self, account_id: str, peer_id: int, message_id: int, *,
+                             token: str, now: float | None = None) -> bool:
+        """A lease becomes a transfer only after the worker has eligible metadata."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
                 return False
-            return self._connection.execute(
-                """UPDATE media_timeout_retry SET fallback_token=?
-                   WHERE peer_id=? AND message_id=? AND retry_after>?
-                     AND (fallback_token=? OR
-                          (fallback_until>? AND fallback_from<>? AND fallback_token IS NULL))""",
-                (token, peer_id, message_id, now, token, now, account_id),
-            ).rowcount == 1
+            # A push can time out while this worker is resolving the channel or
+            # reading the message. Recheck the live policy at the transfer boundary.
+            row = self._connection.execute(
+                """SELECT retry_after,fallback_until,fallback_from,fallback_token
+                   FROM media_timeout_retry WHERE peer_id=? AND message_id=?""",
+                (peer_id, message_id),
+            ).fetchone()
+            if row is not None:
+                retry_after, until, origin, spent = row
+                if retry_after is None:
+                    return False
+                if retry_after > now and spent != token:
+                    if spent is not None or until <= now or origin == account_id:
+                        return False
+                    self._connection.execute(
+                        "UPDATE media_timeout_retry SET fallback_token=? WHERE peer_id=? AND message_id=?",
+                        (token, peer_id, message_id),
+                    )
+            self._connection.execute(
+                "UPDATE download_claims SET transfer_started=1 WHERE peer_id=? AND message_id=?",
+                (peer_id, message_id),
+            )
+            return True
 
     def finish_media_timeout(self, account_id: str, peer_id: int, message_id: int, *,
                              token: str, cooldown: float = 0,
@@ -714,7 +734,7 @@ class DownloadHistory:
                 return None
             concurrent = self._connection.execute(
                 """SELECT claim_token FROM download_claims WHERE peer_id=? AND message_id=?
-                   AND expires_at>?""", (peer, mid, now),
+                   AND expires_at>? AND transfer_started=1""", (peer, mid, now),
             ).fetchone()
             return self._record_media_timeout_locked(
                 account, peer, mid, now, concurrent=concurrent[0] if concurrent else None,
@@ -971,11 +991,21 @@ class DownloadHistory:
             self._replace_realtime_completion_locked(peer, mid, intent[3], path, intent[4])
             return True
 
+    def publication_intent(self, peer: int, mid: int):
+        with self._lock:
+            return self._publication_intent_locked(peer, mid)
+
+    def publication_intents(self):
+        with self._lock:
+            return self._connection.execute(
+                "SELECT peer_id, message_id, token, path, identity, kind, account_id "
+                "FROM realtime_publication"
+            ).fetchall()
+
     def recover_claimed_realtime_media(self, account: str, peer: int, mid: int, *,
                                        token: str) -> Path | None:
         """Recover a completed local publication before resolving its Telegram post."""
-        with self._lock:
-            intent = self._publication_intent_locked(peer, mid)
+        intent = self.publication_intent(peer, mid)
         if intent is not None:
             path = self._verify_local_intent(intent)
             if path is not None and self._commit_verified_intent(
@@ -986,13 +1016,8 @@ class DownloadHistory:
 
     def recover_local_realtime_publications(self) -> list[tuple[int, int]]:
         """Reconcile completed publication intents without Telegram or a slot."""
-        with self._lock:
-            candidates = self._connection.execute(
-                "SELECT peer_id, message_id, token, path, identity, kind, account_id "
-                "FROM realtime_publication"
-            ).fetchall()
         recovered = []
-        for peer, mid, *fields in candidates:
+        for peer, mid, *fields in self.publication_intents():
             intent = tuple(fields)
             path = self._verify_local_intent(intent)
             if path is not None and self._commit_verified_intent(peer, mid, intent, path):
@@ -1000,8 +1025,7 @@ class DownloadHistory:
         return recovered
 
     @staticmethod
-    def may_start_realtime_push(path: Path, account: str, peer: int, mid: int,
-                                 expected_size: int | None) -> bool:
+    def realtime_push_status(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None]:
         """Read-only eligibility; a busy ledger leaves the durable queue in charge."""
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                      uri=True, timeout=0.025)) as db:
@@ -1010,7 +1034,7 @@ class DownloadHistory:
                    WHERE account_id=? AND peer_id=? AND message_id=? AND retry_after>?""",
                 (account, peer, mid, time.time()),
             ).fetchone():
-                return False
+                return False, None
             if db.execute(
                 """SELECT 1 FROM media_timeout_retry
                    WHERE peer_id=? AND message_id=?
@@ -1018,19 +1042,25 @@ class DownloadHistory:
                 (peer, mid, time.time()),
             ).fetchone():
                 # The durable queue owns cooldowns and the one alternate attempt.
-                return False
+                return False, None
             if db.execute(
                 """SELECT 1 FROM account_unreadable_media
                    WHERE account_id=? AND peer_id=? AND message_id=?
                      AND (retry_after IS NULL OR retry_after>?)""",
                 (account, peer, mid, time.time()),
             ).fetchone():
-                return False
+                return False, None
             row = db.execute(
                 "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
                 (peer, mid),
             ).fetchone()
-        return row is None or not DownloadHistory._completed_path(row[0], expected_size)
+        return True, row[0] if row else None
+
+    @staticmethod
+    def may_start_realtime_push(path: Path, account: str, peer: int, mid: int,
+                                expected_size: int | None) -> bool:
+        allowed, saved = DownloadHistory.realtime_push_status(path, account, peer, mid)
+        return allowed and (not saved or not DownloadHistory._completed_path(saved, expected_size))
 
     @staticmethod
     def _completed_path(value: str, size: int | None) -> Path | None:
@@ -1053,55 +1083,78 @@ class DownloadHistory:
             (peer, mid),
         ).fetchone()
 
+    def realtime_publication_state(self, peer: int, mid: int):
+        with self._lock:
+            return (self._publication_intent_locked(peer, mid),
+                    self._completed_realtime_row_locked(peer, mid))
+
+    def publication_source_identity(self, source: Path, size: int) -> str:
+        identity = self._file_identity(source)
+        if identity is None or source.stat().st_size != size:
+            raise OSError("Real-time publication requires a complete staged file")
+        return identity
+
+    def finish_realtime_publication_step(
+        self, job: PendingMedia, account: str, epoch: str, kind: str,
+        token: str, source: Path, identity: str, snapshot, *,
+        pending_path: Path | None, candidate: Path | None, recovered: Path | None,
+        existing: Path | None, publish: Callable[[Path, Path], None],
+    ) -> tuple[str, tuple[Path, bool] | None]:
+        """Compare only SQLite state, then persist intent or perform the final link."""
+        peer, mid = job.peer_id, job.message_id
+        intent, _ = snapshot
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if self.realtime_cursor(account, peer, epoch) is None:
+                return "finished", None
+            if self.realtime_publication_state(peer, mid) != snapshot:
+                return "changed", None
+            if recovered is not None:
+                self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4])
+                return "finished", (recovered, False)
+            if existing is not None:
+                return "finished", (existing, False)
+            if pending_path is not None:
+                if intent is None or intent[0] != token:
+                    return "finished", None
+                publish(source, pending_path)
+                self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account)
+                return "finished", (pending_path, True)
+            assert candidate is not None
+            self._connection.execute(
+                """INSERT OR REPLACE INTO realtime_publication
+                   (peer_id, message_id, token, account_id, kind, path, identity)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (peer, mid, token, account, kind, str(candidate), identity),
+            )
+            return "prepared", None
+
     def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
                                kind: str, size: int, source: Path,
                                select_path: Callable[[], Path],
                                publish: Callable[[Path, Path], None],
                                ) -> tuple[Path, bool] | None:
-        """Save intent before making the completed file visible."""
+        """Synchronous publisher for callers not running the download loop."""
         source = source.absolute()
-        identity = self._file_identity(source)
-        if identity is None or source.stat().st_size != size:
-            raise OSError("Real-time publication requires a complete staged file")
-        peer, mid = job.peer_id, job.message_id
+        identity = self.publication_source_identity(source, size)
         token = uuid.uuid4().hex
-        # Select and verify paths before the write transaction. Recheck only
-        # database state inside it, then fence the final atomic publication.
-        pending_path = None
+        pending = None
         while True:
-            with self._lock:
-                intent = self._publication_intent_locked(peer, mid)
-                completed = self._completed_realtime_row_locked(peer, mid)
-            own_intent = intent is not None and intent[0] == token
-            recovered = self._verify_local_intent(intent) if intent is not None and not own_intent else None
+            snapshot = self.realtime_publication_state(job.peer_id, job.message_id)
+            intent, completed = snapshot
+            recovered = self._verify_local_intent(intent) if intent is not None and intent[0] != token else None
             existing = self._completed_path(completed[0], size) if completed and recovered is None else None
-            if pending_path is None and recovered is None and existing is None:
-                path = select_path().absolute()
-            with self._lock, self._connection:
-                self._connection.execute("BEGIN IMMEDIATE")
-                if self.realtime_cursor(account_id, peer, epoch) is None:
-                    return None
-                if (self._publication_intent_locked(peer, mid) != intent
-                        or self._completed_realtime_row_locked(peer, mid) != completed):
-                    continue
-                if recovered is not None:
-                    self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4])
-                    return recovered, False
-                if existing is not None:
-                    return existing, False
-                if pending_path is not None:
-                    if not own_intent:
-                        return None
-                    publish(source, pending_path)
-                    self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account_id)
-                    return pending_path, True
-                self._connection.execute(
-                    """INSERT OR REPLACE INTO realtime_publication
-                       (peer_id, message_id, token, account_id, kind, path, identity)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (peer, mid, token, account_id, kind, str(path), identity),
-                )
-                pending_path = path
+            candidate = (select_path().absolute()
+                         if pending is None and recovered is None and existing is None else None)
+            phase, result = self.finish_realtime_publication_step(
+                job, account_id, epoch, kind, token, source, identity, snapshot,
+                pending_path=pending, candidate=candidate, recovered=recovered,
+                existing=existing, publish=publish,
+            )
+            if phase == "finished":
+                return result
+            if phase == "prepared":
+                pending = candidate
 
     def publish_claimed_media(
         self, peer_id: int, message_id: int, account_id: str, claim_token: str,
@@ -1117,36 +1170,48 @@ class DownloadHistory:
         recovered on retry; filesystem publication is not a SQLite operation.
         """
         while True:
-            with self._lock:
-                intent = self._publication_intent_locked(peer_id, message_id)
+            intent = self.publication_intent(peer_id, message_id)
             recovered = self._verify_local_intent(intent) if intent is not None else None
-            with self._lock, self._connection:
-                self._connection.execute("BEGIN IMMEDIATE")
-                check_time = time.time() if now is None else now
-                if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, check_time):
-                    return None
-                if self._publication_intent_locked(peer_id, message_id) != intent:
-                    continue
-                if recovered is not None:
-                    self._replace_realtime_completion_locked(
-                        peer_id, message_id, intent[3], recovered, intent[4],
-                    )
-                    return recovered, False
-                result = publish()
-                if result is None:
-                    return None
-                path, _created = result
-                self._record_saved_locked(peer_id, message_id, kind, path, account_id)
-                self._connection.execute(
-                    "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?",
-                    (peer_id, message_id),
-                )
-                self._connection.execute(
-                    """DELETE FROM download_claims WHERE peer_id=? AND message_id=?
-                       AND account_id=? AND claim_token=?""",
-                    (peer_id, message_id, account_id, claim_token),
-                )
+            matched, result = self.finish_claimed_publication(
+                peer_id, message_id, account_id, claim_token, kind, publish,
+                intent=intent, recovered=recovered, now=now,
+            )
+            if matched:
                 return result
+
+    def finish_claimed_publication(
+        self, peer_id: int, message_id: int, account_id: str, claim_token: str,
+        kind: str, publish: Callable[[], tuple[Path, bool] | None], *,
+        intent, recovered: Path | None, now: float | None = None,
+    ) -> tuple[bool, tuple[Path, bool] | None]:
+        """Apply a probed snapshot or have the caller retry if the intent changed."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            check_time = time.time() if now is None else now
+            if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, check_time):
+                return True, None
+            if self._publication_intent_locked(peer_id, message_id) != intent:
+                return False, None
+            if recovered is not None:
+                self._replace_realtime_completion_locked(
+                    peer_id, message_id, intent[3], recovered, intent[4],
+                )
+                return True, (recovered, False)
+            result = publish()
+            if result is None:
+                return True, None
+            path, _created = result
+            self._record_saved_locked(peer_id, message_id, kind, path, account_id)
+            self._connection.execute(
+                "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?",
+                (peer_id, message_id),
+            )
+            self._connection.execute(
+                """DELETE FROM download_claims WHERE peer_id=? AND message_id=?
+                   AND account_id=? AND claim_token=?""",
+                (peer_id, message_id, account_id, claim_token),
+            )
+            return True, result
 
     def mark_claim_saved(self, account_id: str, peer_id: int, message_id: int,
                          kind: str, path: Path, *, token: str, now: float | None = None) -> bool:

@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import time
+import uuid
+from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass
 
+from tgdl.disk_probe import read_disk
 from tgdl.history import DownloadHistory, PendingMedia
 
 
@@ -82,6 +86,19 @@ def _free_path(folder, base, suffix):
     raise OSError(f"Cannot find a free media filename in {folder} for {base}")
 
 
+_PUBLICATION_LOCKS = WeakValueDictionary()
+
+
+def _publication_lock(path, peer, mid):
+    # All account runtimes share one loop; other messages never share this lock.
+    key = id(asyncio.get_running_loop()), os.path.normcase(os.path.abspath(path)), peer, mid
+    lock = _PUBLICATION_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PUBLICATION_LOCKS[key] = lock
+    return lock
+
+
 async def transfer_push(push, *, ready, slots, client, account, path, root, flow,
                         on_saved, on_progress, log):
     """Use the shared transport, validation and timeouts, deferring publication."""
@@ -102,30 +119,71 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         await asyncio.wait_for(push.durable.wait(), 20)
         if not slots.matches(account, push.item):
             raise DownloadLeaseLost("Real-time subscription changed")
-        def write():
-            if not slots.matches(account, push.item):
-                return None
-            folder = peer_download_folder(root, job.title, push.entity, account_id=account) / kind_dir
-            folder.mkdir(parents=True, exist_ok=True)
-            with_history = DownloadHistory(path, busy_timeout_ms=1000)
-            try:
-                return with_history.publish_realtime_media(
-                    job, account, str(push.item.get("realtime_epoch") or ""), kind_dir, size,
-                    source, lambda: _free_path(folder, job.base, suffix), _publish_noclobber,
-                )
-            finally:
-                with_history.close()
+        def find_bound_folder():
+            return peer_download_folder(root, job.title, push.entity, account_id=account,
+                                        create=False, bound_only=True)
 
-        task = asyncio.create_task(asyncio.to_thread(write))
+        folder = await read_disk(find_bound_folder, path=root)
+        if folder is None:
+            # A new folder's index assignment is independent of publishing
+            # the staged media. If canceled, it cannot publish any bytes.
+            folder = await asyncio.to_thread(
+                peer_download_folder, root, job.title, push.entity, account_id=account,
+            )
+        folder /= kind_dir
+        if not await read_disk(folder.is_dir, path=folder):
+            # This setup may leave an empty folder on cancellation but does
+            # not own the staged media or write download history.
+            await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # The cache cannot be deleted while the atomic publisher owns it.
-            await task
-            raise
-        if result is None:
-            raise DownloadLeaseLost("Real-time subscription changed")
-        return result
+            source = source.absolute()
+            identity = await read_disk(ledger.publication_source_identity, source, size)
+            # Serialize only same-message finalization, not Telegram transfers.
+            # Otherwise a losing attempt could replace a valid in-flight intent
+            # and then be canceled before either staged file becomes visible.
+            async with _publication_lock(path, job.peer_id, job.message_id):
+                token = uuid.uuid4().hex
+                pending = None
+                while True:
+                    snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
+                    intent, completed = snapshot
+                    recovered = (await read_disk(ledger._verify_local_intent, intent, path=intent[1],
+                                                 dedupe=("intent", intent))
+                                 if intent is not None and intent[0] != token else None)
+                    existing = (await read_disk(ledger._completed_path, completed[0], size)
+                                if completed is not None and recovered is None else None)
+                    candidate = None
+                    if pending is None and recovered is None and existing is None:
+                        candidate = await read_disk(_free_path, folder, job.base, suffix)
+                    if not slots.matches(account, push.item):
+                        raise DownloadLeaseLost("Real-time subscription changed")
+
+                    def write():
+                        if not slots.matches(account, push.item):
+                            return "finished", None
+                        return ledger.finish_realtime_publication_step(
+                            job, account, str(push.item.get("realtime_epoch") or ""), kind_dir,
+                            token, source, identity, snapshot, pending_path=pending,
+                            candidate=candidate, recovered=recovered, existing=existing,
+                            publish=_publish_noclobber,
+                        )
+
+                    task = asyncio.create_task(asyncio.to_thread(write))
+                    try:
+                        phase, result = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        # Once a fenced write starts, don't remove its source cache.
+                        await asyncio.gather(task, return_exceptions=True)
+                        raise
+                    if phase == "finished":
+                        if result is None:
+                            raise DownloadLeaseLost("Real-time subscription changed")
+                        return result
+                    if phase == "prepared":
+                        pending = candidate
+        finally:
+            ledger.close()
 
     first_byte = None
 
@@ -146,10 +204,11 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
-            eligible = await asyncio.to_thread(
-                DownloadHistory.may_start_realtime_push, path, account,
-                job.peer_id, job.message_id, expected_size,
+            eligible, saved_path = await read_disk(
+                DownloadHistory.realtime_push_status, path, account, job.peer_id, job.message_id,
             )
+            if eligible and saved_path:
+                eligible = not await read_disk(DownloadHistory._completed_path, saved_path, expected_size)
         except (OSError, sqlite3.Error):
             # Don't start network work if the persisted cooldown cannot be read.
             return
@@ -262,24 +321,22 @@ class LocalPublicationRecovery:
         if now < self._next_check or (self._task is not None and not self._task.done()):
             return
         self._next_check = now + 15
-        self._task = asyncio.create_task(self._check(history.path, log))
+        self._task = asyncio.create_task(self._check(history, log))
 
     @staticmethod
-    async def _check(path, log):
-        def work():
-            # Own the connection so shutdown does not wait on a stalled disk.
-            ledger = DownloadHistory(path, busy_timeout_ms=1000)
-            try:
-                return ledger.recover_local_realtime_publications()
-            finally:
-                ledger.close()
+    async def _check(history, log):
+        recovered = 0
         try:
-            recovered = await asyncio.to_thread(work)
+            for peer, mid, *fields in history.publication_intents():
+                intent = tuple(fields)
+                verified = await read_disk(history._verify_local_intent, intent, path=intent[1],
+                                           dedupe=("intent", intent))
+                if verified is not None and history._commit_verified_intent(peer, mid, intent, verified):
+                    recovered += 1
         except (OSError, sqlite3.Error) as exc:
             log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
-            return
         if recovered:
-            log(f"[实时下载] 已补记 {len(recovered)} 个已落盘成品，无需重新下载。")
+            log(f"[实时下载] 已补记 {recovered} 个已落盘成品，无需重新下载。")
 
     def stop(self):
         if self._task is not None:
@@ -287,15 +344,16 @@ class LocalPublicationRecovery:
 
 
 async def recover_claimed(history, account, peer, mid, *, token):
-    task = asyncio.create_task(asyncio.to_thread(
-        history.recover_claimed_realtime_media, account, peer, mid, token=token,
-    ))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # The dispatcher owns this connection and closes it after active tasks.
-        await asyncio.gather(task, return_exceptions=True)
-        raise
+    intent = history.publication_intent(peer, mid)
+    if intent is None:
+        return None
+    verified = await read_disk(history._verify_local_intent, intent, path=intent[1],
+                                           dedupe=("intent", intent))
+    if verified is not None and history._commit_verified_intent(
+        peer, mid, intent, verified, claim=(account, token),
+    ):
+        return verified
+    return None
 
 
 async def supervise(*, account_id, slots, ready, get_client, active, finished,

@@ -555,14 +555,20 @@ def test_slow_recovery_does_not_block_unrelated_download(tmp_path, monkeypatch, 
                 )
 
     if sweep:
-        def hold_sweep(self):
+        # Simulate an intent whose disk remains unavailable, but no lookup of
+        # that intent is required for the ordinary queued download.
+        monkeypatch.setattr(DownloadHistory, "publication_intents",
+                            lambda self: [(200, 50, "intent", str(tmp_path / "offline"), "id", "videos", account)])
+
+        def hold_sweep(self, intent):
             entered.set()
             assert release.wait(5)
-            return []
-        monkeypatch.setattr(DownloadHistory, "recover_local_realtime_publications", hold_sweep)
+            return None
+
+        monkeypatch.setattr(DownloadHistory, "_verify_local_intent", hold_sweep)
     else:
         # Isolate the claimed path; the independent batch path is tested separately.
-        monkeypatch.setattr(DownloadHistory, "recover_local_realtime_publications", lambda self: [])
+        monkeypatch.setattr(DownloadHistory, "publication_intents", lambda self: [])
         original = DownloadHistory._file_identity
 
         def hold_stat(path):
@@ -624,7 +630,7 @@ def test_push_timeout_survives_another_accounts_durable_lease(tmp_path, outcome,
             h.start_realtime("a", PEER, "epoch", 98)
             h.commit_realtime("a", PEER, "epoch", 99, [job])
             token = h.try_claim("b", PEER, 99)
-            assert token
+            assert token and h.begin_media_transfer("b", PEER, 99, token=token)
             task = asyncio.create_task(
                 finish_push_timeout(push, slots, Client(), "a", path, time.time(), logs.append)
             )
@@ -645,7 +651,7 @@ def test_push_timeout_survives_another_accounts_durable_lease(tmp_path, outcome,
                 await asyncio.wait_for(task, 3)
                 if not b_finishes_first:
                     assert h.has_live_claim(PEER, 99)
-                    assert h.begin_media_alternate("b", PEER, 99, token=token)
+                    assert h.begin_media_transfer("b", PEER, 99, token=token)
                     finish_b()
             finally:
                 recheck.set()

@@ -61,6 +61,7 @@ from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
+from tgdl.disk_probe import read_disk
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
@@ -259,8 +260,6 @@ def _publish_media(source: Path, dest_dir: Path, base: str, suffix: str, *,
         candidate = dest_dir / f"{stem}{suffix}"
         if verified_size is not None and _regular_media_size(candidate) == verified_size:
             return candidate, False
-        if os.path.lexists(candidate):
-            continue
         try:
             _publish_noclobber(source, candidate)
         except FileExistsError:
@@ -404,7 +403,8 @@ def _check_download_folder(root: Path, folder: Path) -> None:
 
 
 def peer_download_folder(download_dir: Path, title: str, entity: object, *,
-                         account_id: str = "default", create: bool = True) -> Path:
+                         account_id: str = "default", create: bool = True,
+                         bound_only: bool = False) -> Path | None:
     """Persist one folder per peer under a shared download root."""
     root = Path(download_dir)
     key = download_peer_key(entity, account_id=account_id)
@@ -415,6 +415,8 @@ def peer_download_folder(download_dir: Path, title: str, entity: object, *,
     if is_link_or_reparse_point(root) or is_link_or_reparse_point(index):
         raise OSError(f"Refusing to use linked download directory or index: {root}")
     if not create and not index.is_file():
+        if bound_only:
+            return None
         folder = _select_peer_folder(root, key, label, set(), ledger_peer)
         _check_download_folder(root, folder)
         return folder
@@ -435,6 +437,8 @@ def peer_download_folder(download_dir: Path, title: str, entity: object, *,
         bindings = dict(db.execute("SELECT peer_key, relative_path FROM folders")) if has_table else {}
         relative = bindings.get(key)
         if relative is None:
+            if not create and bound_only:
+                return None
             owned = {Path(path).parts[0].casefold() for path in bindings.values() if Path(path).parts}
             folder = _select_peer_folder(root, key, label, owned, ledger_peer)
         else:
@@ -955,18 +959,40 @@ async def _download_one(
             if not history.owns_claim(account_id, peer_id, message.id, token=claim_token):
                 raise DownloadLeaseLost(f"Monitor lease no longer owns message {message.id}")
 
-    def record_claimed(
-        publish: Callable[[], tuple[Path, bool] | None],
+    async def record_claimed(
+        publish: Callable[[], tuple[Path, bool] | None], *,
+        existing: tuple[Path, int] | None = None,
     ) -> tuple[Path, bool] | None:
         assert history is not None and peer_id is not None and account_id and claim_token
-        result = history.publish_claimed_media(
-            peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
-        )
+        while True:
+            intent = history.publication_intent(peer_id, message.id)
+            recovered = (await read_disk(history._verify_local_intent, intent, path=intent[1],
+                                           dedupe=("intent", intent))
+                         if intent is not None else None)
+            if (existing is not None and recovered is None
+                    and await read_disk(_regular_media_size, existing[0]) != existing[1]):
+                return None
+            matched, result = history.finish_claimed_publication(
+                peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
+                intent=intent, recovered=recovered,
+            )
+            if matched:
+                break
         if result is not None and on_claim_committed is not None:
             # The renewer must know this worker consumed its own claim before
             # async cache-reservation cleanup gives another task a turn.
             on_claim_committed()
         return result
+
+    transfer_started = False
+
+    def begin_transport() -> None:
+        nonlocal transfer_started
+        if has_claim and not transfer_started:
+            assert history is not None and peer_id is not None and account_id and claim_token
+            if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
+                raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
+            transfer_started = True
 
     require_claim()
     if skip_existing and history is not None and peer_id is not None:
@@ -975,29 +1001,21 @@ async def _download_one(
             return None
     target = download_target(message)
     expected_size, expected_suffix = _media_variant(target)
+    async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
+        result = await record_claimed(lambda: (path, False), existing=(path, size))
+        if result is None:
+            require_claim()
+        return result
+
     if skip_existing and expected_size is not None and expected_suffix is not None:
-        existing = _existing_media(dest_dir, base, expected_suffix, expected_size)
+        existing = await read_disk(_existing_media, dest_dir, base, expected_suffix, expected_size)
         if existing is not None:
             if has_claim:
-                checked_existing = False
-
-                def recheck_existing() -> tuple[Path, bool] | None:
-                    nonlocal checked_existing
-                    checked_existing = True
-                    # The candidate may change between discovery and acquiring
-                    # the DB write lock. Never record it if no longer valid.
-                    if _regular_media_size(existing) != expected_size:
-                        return None
-                    return existing, False
-
-                reused = record_claimed(recheck_existing)
-                if reused is not None:
+                # Recheck before the short SQLite commit, never under its lock.
+                if await adopt_existing(existing, expected_size) is not None:
                     stats.skipped += 1
                     return None
-                if not checked_existing:
-                    raise DownloadLeaseLost(f"Monitor lease could not record message {message.id}")
-                # Candidate changed; download the media instead without
-                # changing or releasing the lease.
+                # Candidate changed; keep the claim and download instead.
             else:
                 if history is not None and peer_id is not None:
                     history.mark_saved(peer_id, message.id, dest_dir.name, existing)
@@ -1079,6 +1097,7 @@ async def _download_one(
                         try:
                             if monitor_flow is not None:
                                 await monitor_flow.pause.checkpoint()
+                            begin_transport()
                             if idle is not None:
                                 transfer.emit("等待媒体数据", done=0, force=True)
                                 return await idle.run(client.download_media(
@@ -1095,6 +1114,7 @@ async def _download_one(
                             saved = await monitor_download_document(
                                 client, document, chunk_output, monitor_flow,
                                 on_bytes=lambda n: (bar.update(n), transfer.advance(n)),
+                                before_request=begin_transport,
                             )
                             mode = "监控动态分块"
                         except ChunkDownloadStalled as exc:
@@ -1142,7 +1162,7 @@ async def _download_one(
                     transfer.emit("失败", force=True)
                     return None
                 saved_path = Path(saved)
-                size = _regular_media_size(saved_path)
+                size = await read_disk(_regular_media_size, saved_path)
                 # When the variant has no exact size metadata, use the actual
                 # direct transfer's authoritative callback total if available.
                 transfer_size = expected_size if expected_size is not None else transfer.total or None
@@ -1153,17 +1173,24 @@ async def _download_one(
                 suffix = saved_path.suffix or ".bin"
                 verified_size = (expected_size if skip_existing and expected_suffix
                                  and suffix.lower() == expected_suffix.lower() else None)
-                def publish_ready(source: Path) -> tuple[Path, bool]:
+                async def publish_ready(source: Path) -> tuple[Path, bool]:
+                    if has_claim and verified_size is not None:
+                        existing = await read_disk(_existing_media, dest_dir, base, suffix, verified_size)
+                        if existing is not None:
+                            adopted = await adopt_existing(existing, verified_size)
+                            if adopted is not None:
+                                return adopted
+
                     def publish() -> tuple[Path, bool]:
                         return _publish_media(
-                            source, dest_dir, base, suffix, verified_size=verified_size,
+                            source, dest_dir, base, suffix, verified_size=None if has_claim else verified_size,
                         )
                     if not has_claim:
                         return publish()
                     # The final link/rename and ledger write run without awaits
                     # under the same SQLite lease fence. A stale attempt cannot
                     # publish even if ownership changed while copying.
-                    result = record_claimed(publish)
+                    result = await record_claimed(publish)
                     if result is None:
                         raise DownloadLeaseLost(f"Monitor lease could not publish message {message.id}")
                     return result
@@ -1175,17 +1202,18 @@ async def _download_one(
                     final_path, published = await realtime_publish(
                         saved_path, size, suffix,
                     )
-                elif not same_volume(saved_path, dest_dir):
+                elif not await read_disk(same_volume, saved_path, dest_dir, path=dest_dir):
                     # On cross-volume moves, first copy sequentially to a hidden
                     # incomplete destination, and publish only after full verification.
                     # Never interleave large file copies on a mechanical disk:
                     # one sequential publishing pass at a time.
-                    async with _STAGED_PUBLISH_LOCK:
-                        require_claim()
-                        publish_root = temporary_root(dest_dir, create=True)
-                        with tempfile.TemporaryDirectory(prefix="tgdl-publish-", dir=publish_root) as publishing:
-                            with own_temporary(Path(publishing)):
-                                partial = Path(publishing) / f"data{suffix}"
+                    require_claim()
+                    publish_root = temporary_root(dest_dir, create=True)
+                    with tempfile.TemporaryDirectory(prefix="tgdl-publish-", dir=publish_root) as publishing:
+                        with own_temporary(Path(publishing)):
+                            partial = Path(publishing) / f"data{suffix}"
+                            async with _STAGED_PUBLISH_LOCK:
+                                require_claim()
                                 with saved_path.open("rb") as source, partial.open("xb") as sink:
                                     while True:
                                         data = source.read(4 * 1024 * 1024)
@@ -1193,11 +1221,11 @@ async def _download_one(
                                             break
                                         sink.write(data)
                                         await asyncio.sleep(0)
-                                if _regular_media_size(partial) != size:
-                                    raise IOError("Staged media copy size mismatch")
-                                final_path, published = publish_ready(partial)
+                            if await read_disk(_regular_media_size, partial) != size:
+                                raise IOError("Staged media copy size mismatch")
+                            final_path, published = await publish_ready(partial)
                 else:
-                    final_path, published = publish_ready(saved_path)
+                    final_path, published = await publish_ready(saved_path)
                 publish_seconds = time.monotonic() - publish_started
                 if not has_claim and history is not None and peer_id is not None:
                     history.mark_saved(peer_id, message.id, dest_dir.name, final_path)
@@ -1208,7 +1236,7 @@ async def _download_one(
     stats.saved += 1
     transfer.emit("完成", force=True)
     elapsed = max(time.monotonic() - started, 0.001)
-    size_bytes = final_path.stat().st_size
+    size_bytes = size  # The published payload already passed exact-size validation.
     size_mib = size_bytes / 1048576
     detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
               f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"

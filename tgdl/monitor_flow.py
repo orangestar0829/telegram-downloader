@@ -164,6 +164,7 @@ async def monitor_download_document(
     flow: MonitorFlow,
     *,
     on_bytes: Callable[[int], None] | None = None,
+    before_request: Callable[[], None] | None = None,
 ) -> Path:
     """Download a document with independently placed 4MiB windows.
 
@@ -234,6 +235,8 @@ async def monitor_download_document(
                                     returned_ranges.appendleft((position, end))
                                     handed_off = True
                                     break
+                                if before_request is not None:
+                                    before_request()
                                 try:
                                     block = await asyncio.wait_for(
                                         anext(iterator), timeout=CHUNK_IDLE_TIMEOUT,
