@@ -52,6 +52,7 @@ class OfflineTelegram:
         self.history_windows = []
         self.tail_reads = 0
         self.downloads = []
+        self.lookups = []
 
     def add_event_handler(self, handler, builder):
         assert isinstance(builder, events.NewMessage)
@@ -89,6 +90,7 @@ class OfflineTelegram:
 
     async def get_messages(self, entity, *, ids):
         assert entity is GROUP
+        self.lookups.append(ids)
         return self.server.get(ids)
 
     async def download_media(self, message, *, file, progress_callback):
@@ -187,16 +189,13 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             await first.push(51)
             await first.push(53)
             await first.push(53)
-            await eventually(lambda: any(
-                row.message_id == 53 for row in history.pending_for_peer(
-                    PEER, account_id=ACCOUNT, realtime=True,
-                )
-            ))
-            assert history.realtime_cursor(ACCOUNT, PEER, epoch) == 51
-            assert not first.downloads, "cutover catch-up must finish before dispatch"
-            first.release_catchup.set()
             await eventually(lambda: history.contains(PEER, 53))
-            assert first.downloads == [49, 51, 52, 53]
+            assert first.downloads == [51, 53]
+            assert not first.lookups, "fresh push must not reread the message by ID"
+            assert history.realtime_cursor(ACCOUNT, PEER, epoch) == 51
+            first.release_catchup.set()
+            await eventually(lambda: history.contains(PEER, 49) and history.contains(PEER, 52))
+            assert sorted(first.downloads) == [49, 51, 52, 53]
             # The durable checkpoint may remain at 52 because 53 arrived
             # outside this authoritative history window. Its media ledger
             # still suppresses a duplicate if restart rereads the post.
@@ -223,6 +222,7 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             await second.push(56)
             await eventually(lambda: history.contains(PEER, 56))
             assert second.downloads == [54, 55, 56]
+            assert second.lookups == [54, 55]
             assert second.tail_reads == 1
             assert second.history_windows == [(checkpoint, 56)]
 
@@ -249,5 +249,231 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
     history = DownloadHistory(db_path)
     try:
         asyncio.run(scenario(history))
+    finally:
+        history.close()
+
+
+def test_live_bytes_reach_cache_while_sqlite_enqueue_is_blocked(tmp_path, monkeypatch):
+    from tgdl.temp_cleanup import CACHE_DIR
+
+    path = tmp_path / "tgdl_download_history.sqlite3"
+    monkeypatch.setenv("TGDL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(path))
+    entered, resume = threading.Event(), threading.Event()
+    commit = DownloadHistory.commit_realtime
+
+    def delayed(self, account, peer, epoch, completed, items, *, observed=None):
+        if observed is not None:
+            entered.set()
+            assert resume.wait(5)
+        return commit(self, account, peer, epoch, completed, items, observed=observed)
+
+    monkeypatch.setattr(DownloadHistory, "commit_realtime", delayed)
+
+    async def run():
+        client = OfflineTelegram({1: post(1)})
+        row = {"target": TARGET, "peer_id": PEER, "mode": "realtime",
+               "types": "photo", "realtime_epoch": "cache"}
+        app = make_app(tmp_path, client, [row])
+        worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+        ledger = DownloadHistory(path)
+        ledger.start_realtime(ACCOUNT, PEER, "cache", 1)
+        try:
+            await eventually(lambda: PEER in app._realtime_ready)
+            client.server[2] = post(2)
+            await client.push(2)
+            await eventually(lambda: entered.is_set() and client.downloads == [2])
+            root = app.settings.download_dir
+            assert any(p.read_bytes() == payload(2) for p in (root / CACHE_DIR).rglob("*.jpg"))
+            assert not ledger.contains(PEER, 2)
+            assert not client.lookups
+            resume.set()
+            await eventually(lambda: ledger.contains(PEER, 2))
+            await eventually(lambda: not list((root / CACHE_DIR).rglob("*.jpg")))
+        finally:
+            resume.set()
+            await stop_monitor(app, worker)
+            ledger.close()
+    asyncio.run(run())
+
+
+def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_path):
+    from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
+    from tgdl.realtime_runtime import FreshPush, transfer_push
+    from tgdl.temp_cleanup import CACHE_DIR
+
+    async def run():
+        path = tmp_path / "history.sqlite3"
+        root = tmp_path / "files"
+        ledger = DownloadHistory(path)
+        job = PendingMedia(PEER, 99, TARGET, "Joined test", "photo", "20261201_99")
+        row = {"target": TARGET, "peer_id": PEER, "mode": "realtime",
+               "types": "photo", "realtime_epoch": "race"}
+        slots = SlotCoordinator()
+        slots.configure(make_plan([("a", 1, [row]), ("b", 1, [row])]))
+        both_staged = asyncio.Event()
+        release_a, release_b = asyncio.Event(), asyncio.Event()
+        staged = []
+
+        class Held(OfflineTelegram):
+            def __init__(self, gate):
+                super().__init__({})
+                self.gate = gate
+
+            async def download_media(self, message, **kwargs):
+                path = await super().download_media(message, **kwargs)
+                staged.append(Path(path))
+                if len(staged) == 2:
+                    both_staged.set()
+                await self.gate.wait()
+                return path
+
+        tasks = []
+        try:
+            for account, release in (("a", release_a), ("b", release_b)):
+                ledger.start_realtime(account, PEER, "race", 98)
+                ledger.commit_realtime(account, PEER, "race", 99, [job])
+                durable = asyncio.Event()
+                durable.set()
+                push = FreshPush(row, job, post(99), GROUP, 0, asyncio.get_running_loop().time(), durable)
+                tasks.append(asyncio.create_task(transfer_push(
+                    push, ready=SimpleNamespace(valid=lambda _: True), slots=slots,
+                    client=Held(release), account=account, path=path, root=root,
+                    flow=MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1),
+                    on_saved=lambda *_: None, on_progress=lambda *_: None, log=lambda *_: None,
+                )))
+            await asyncio.wait_for(both_staged.wait(), 3)
+            assert len({p.parent for p in staged}) == 2
+            assert all(CACHE_DIR in p.parts for p in staged)
+            assert not ledger.contains(PEER, 99)
+            release_b.set()
+            await asyncio.wait_for(tasks[1], 3)
+            assert ledger.contains(PEER, 99)
+            release_a.set()
+            await asyncio.wait_for(tasks[0], 3)
+            files = list(root.rglob("*.jpg"))
+            assert len(files) == 1 and files[0].read_bytes() == payload(99)
+            assert not list((root / CACHE_DIR).rglob("*.jpg"))
+        finally:
+            release_a.set()
+            release_b.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            ledger.close()
+    asyncio.run(run())
+
+
+def test_fresh_expired_reference_falls_back_to_durable_lookup(tmp_path, monkeypatch):
+    from telethon.errors import FileReferenceExpiredError
+
+    path = tmp_path / "tgdl_download_history.sqlite3"
+    monkeypatch.setenv("TGDL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(path))
+
+    class Expired(OfflineTelegram):
+        failures = 0
+
+        async def download_media(self, message, **kwargs):
+            if message.id == 2 and not self.lookups:
+                self.failures += 1
+                raise FileReferenceExpiredError(request=None)
+            return await super().download_media(message, **kwargs)
+
+    async def run():
+        client = Expired({1: post(1)})
+        row = {"target": TARGET, "peer_id": PEER, "mode": "realtime",
+               "types": "photo", "realtime_epoch": "ref"}
+        app = make_app(tmp_path, client, [row])
+        ledger = DownloadHistory(path)
+        ledger.start_realtime(ACCOUNT, PEER, "ref", 1)
+        worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+        try:
+            await eventually(lambda: PEER in app._realtime_ready)
+            client.server[2] = post(2)
+            await client.push(2)
+            await eventually(lambda: ledger.contains(PEER, 2))
+            assert client.failures == 1
+            assert client.lookups == [2]
+            assert client.downloads == [2]
+        finally:
+            await stop_monitor(app, worker)
+            ledger.close()
+
+    asyncio.run(run())
+
+
+def test_publication_survives_failed_db_commit_across_account_roots(tmp_path, monkeypatch):
+    from tgdl.downloader import _publish_noclobber
+    import sqlite3
+    import pytest
+
+    db = tmp_path / "history.sqlite3"
+    job = PendingMedia(PEER, 99, TARGET, "test", "photo", "img")
+    staged_a, staged_b = tmp_path / "cache-a", tmp_path / "cache-b"
+    staged_a.write_bytes(b"media")
+    staged_b.write_bytes(b"media")
+    first, second = tmp_path / "a" / "img.jpg", tmp_path / "b" / "img.jpg"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    history = DownloadHistory(db)
+    for account in ("a", "b"):
+        history.start_realtime(account, PEER, "epoch", 98)
+        history.commit_realtime(account, PEER, "epoch", 99, [job])
+    real_record = history._record_saved_locked
+
+    def cannot_commit(*args):
+        real_record(*args)
+        raise sqlite3.OperationalError("simulated failure before commit")
+
+    monkeypatch.setattr(history, "_record_saved_locked", cannot_commit)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            history.publish_realtime_media(
+                job, "a", "epoch", "photos", 5, staged_a, lambda: first, _publish_noclobber,
+            )
+        assert first.read_bytes() == b"media"
+        assert not history.contains(PEER, 99)
+    finally:
+        history.close()
+    staged_a.unlink(missing_ok=True)
+
+    history = DownloadHistory(db)
+    try:
+        assert history.publish_realtime_media(
+            job, "b", "epoch", "photos", 5, staged_b, lambda: second, _publish_noclobber,
+        ) == (first, False)
+        assert history.contains(PEER, 99)
+        assert not second.exists()
+        first.unlink()  # User moved the completed file out for archiving.
+        assert history.publish_realtime_media(
+            job, "b", "epoch", "photos", 5, staged_b, lambda: second, _publish_noclobber,
+        ) == (first, False)
+        assert not second.exists()
+    finally:
+        history.close()
+
+
+def test_publication_does_not_adopt_unrelated_same_size_file(tmp_path):
+    from tgdl.downloader import _publish_noclobber
+    import pytest
+
+    history = DownloadHistory(tmp_path / "history.sqlite3")
+    job = PendingMedia(PEER, 99, TARGET, "test", "photo", "img")
+    first, second, source = [tmp_path / name for name in ("a.jpg", "b.jpg", "cache")]
+    source.write_bytes(b"media")
+    try:
+        for account in ("a", "b"):
+            history.start_realtime(account, PEER, "epoch", 98)
+        def occupy_destination(_, dest):
+            dest.write_bytes(b"other")
+            raise FileExistsError(dest)
+        with pytest.raises(FileExistsError):
+            history.publish_realtime_media(
+                job, "a", "epoch", "photos", 5, source, lambda: first, occupy_destination,
+            )
+        assert history.publish_realtime_media(
+            job, "b", "epoch", "photos", 5, source, lambda: second, _publish_noclobber,
+        ) == (second, True)
+        assert first.read_bytes() == b"other"
+        assert second.read_bytes() == b"media"
     finally:
         history.close()

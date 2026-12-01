@@ -51,7 +51,7 @@ def test_batch_and_download_settings_are_separate_tabs():
     app.root = object()
     for name in ("type_photo", "type_video", "type_anim", "dl_limit", "media_concurrency_var",
                  "media_retries_var", "chunk_concurrency_var", "media_speed_kib_var",
-                 "monitor_auto_throttle_var"):
+                 "monitor_auto_throttle_var", "realtime_extra_slots_var"):
         setattr(app, name, object())
     app.ttk, batch = widgets()
     app._build_download_tab()
@@ -69,7 +69,7 @@ def test_batch_and_download_settings_are_separate_tabs():
                and "自动降速" in w.get("text", "") for w in settings)
     assert {w.get("textvariable") for w in settings} - {None} == {
         app.media_concurrency_var, app.media_retries_var,
-        app.chunk_concurrency_var, app.media_speed_kib_var,
+        app.chunk_concurrency_var, app.media_speed_kib_var, app.realtime_extra_slots_var,
     }
 
 

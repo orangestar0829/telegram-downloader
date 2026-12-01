@@ -165,6 +165,8 @@ def _temporary_parents(download_dir: Path | None) -> set[Path]:
 def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_layout: bool):
     parents = _temporary_parents(download_dir)
     roots = {temporary_root(parent) for parent in parents}
+    if download_dir is not None and _plain_directory(Path(download_dir)):
+        roots.add(temporary_root(Path(download_dir).resolve()))
     if ssd_dir is not None and _plain_directory(Path(ssd_dir)):
         staging = Path(ssd_dir).resolve()
         roots.add(temporary_root(staging))

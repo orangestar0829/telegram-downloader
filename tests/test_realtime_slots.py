@@ -13,20 +13,34 @@ def row(peer):
     return {"mode": "realtime", "enabled": True, "peer_id": peer, "target": str(peer)}
 
 
-def test_shared_channel_has_one_owner_even_across_handover_and_inflight_drain():
+def test_same_channel_has_independent_live_slots_for_each_account():
     slots = SlotCoordinator()
     slots.configure(make_plan([("a", 2, [row(10)]), ("b", 1, [row(10)])]))
     assert slots.ordinary_capacity("a", 2) == 1
-    assert slots.ordinary_capacity("b", 1) == 1
-    assert not slots.owns("b", 10)
+    assert slots.ordinary_capacity("b", 1) == 0
+    assert slots.owns("a", 10) and slots.owns("b", 10)
     a_live = slots.acquire("a", 2, 10, file_key=(10, 8))
-    assert a_live is not None
-    assert slots.acquire("b", 1, file_key=(10, 8)) is None  # manual/monitor file fencing
+    b_live = slots.acquire("b", 1, 10, file_key=(10, 8))
+    assert a_live is not None and b_live is not None
+    assert slots.acquire("b", 1, 10, file_key=(10, 8), extra=True) is None
+    assert slots.acquire("a", 2, file_key=(10, 8)) is None  # manual stays fenced
     slots.configure(make_plan([("a", 2, []), ("b", 1, [row(10)])]))
-    assert slots.owns("b", 10)
-    assert slots.acquire("b", 1, 10, file_key=(10, 9)) is None
-    slots.release(a_live)
+    assert slots.owns("b", 10) and not slots.owns("a", 10)
+    slots.release(b_live)
     assert slots.acquire("b", 1, 10, file_key=(10, 9)) is not None
+
+
+def test_realtime_expands_when_effective_concurrency_is_one():
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("a", 4, [row(10), row(20)])]))
+    assert slots.acquire("a", 1, 10, file_key=(10, 1)) is not None
+    assert slots.acquire("a", 1, 20, file_key=(20, 1)) is None
+    for mid in (1, 2, 3):
+        assert slots.acquire("a", 1, 20, file_key=(20, mid), extra=True) is not None
+    assert slots.acquire("a", 1, 20, file_key=(20, 4), extra=True) is None
+    assert slots.acquire("a", 1, file_key=(30, 1), scheduled_monitor=True) is None
+    slots.configure(make_plan([("a", 4, [row(10), row(20)])], extras={"a": 0}))
+    assert slots.acquire("a", 1, 10, file_key=(10, 2), extra=True) is None
 
 
 def test_cutover_waits_for_same_peer_scheduled_transfer_on_another_account():
@@ -56,7 +70,7 @@ def test_reconfigure_does_not_overbook_during_existing_transfers():
     assert not slots.available("a", 2)  # never borrow idle peer 1
 
 
-def test_overflow_uses_only_owned_ordinary_capacity_and_blocks_old_owner_handover():
+def test_overflow_uses_only_this_accounts_ordinary_capacity():
     slots = SlotCoordinator()
     slots.configure(make_plan([("a", 3, [row(10), row(20)]), ("b", 2, [row(10)])]))
     assert slots.acquire("a", 3, 10, file_key=(10, 2), borrow=True) is None
@@ -76,9 +90,8 @@ def test_overflow_uses_only_owned_ordinary_capacity_and_blocks_old_owner_handove
     assert replacement is not None  # Its own overflow never occupies its dedicated lane.
     slots.configure(make_plan([("a", 3, [row(20)]), ("b", 2, [row(10)])]))
     slots.release(replacement)
-    assert slots.acquire("b", 2, 10, file_key=(10, 4)) is None
-    slots.release(overflow)
     assert slots.acquire("b", 2, 10, file_key=(10, 4)) is not None
+    slots.release(overflow)
 
 
 def test_new_activation_timestamp_survives_exit_before_first_monitor_start(tmp_path, monkeypatch):
@@ -161,3 +174,27 @@ def test_manual_gallery_or_bulk_skips_a_paused_monitors_leased_file(tmp_path, mo
             assert history.owns_claim("default", 20, 1, token=token)
     finally:
         history.close()
+
+
+def test_fresh_photo_uses_extra_slot_before_waiting_video():
+    from tgdl.realtime_runtime import RealtimeDispatch, start_fresh
+
+    slots = SlotCoordinator()
+    item = row(10)
+    slots.configure(make_plan([("a", 3, [item])], extras={"a": 1}))
+    assert slots.acquire("a", 1, 10, file_key=(10, 1)) is not None
+
+    async def run():
+        live = RealtimeDispatch()
+        live.service = SimpleNamespace(valid_push=lambda *_: True)
+        for mid, kind in ((2, "video"), (3, "photo")):
+            job = PendingMedia(10, mid, "10", "test", kind, str(mid))
+            live.push(item, job, object(), object(), 0, asyncio.Event())
+        key, token, _push = start_fresh(live, slots, "a", 1, {})
+        assert key == (10, 3)
+        assert start_fresh(live, slots, "a", 1, {}) is None
+        slots.release(token)
+        key, _token, _push = start_fresh(live, slots, "a", 1, {})
+        assert key == (10, 2)
+
+    asyncio.run(run())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 import time
 import threading
 import uuid
@@ -94,6 +95,14 @@ class DownloadHistory:
                     kind TEXT NOT NULL,
                     original_path TEXT NOT NULL,
                     saved_at TEXT NOT NULL,
+                    PRIMARY KEY (peer_id, message_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS realtime_publication (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    token TEXT NOT NULL, account_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    path TEXT NOT NULL, identity TEXT NOT NULL,
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
@@ -594,6 +603,13 @@ class DownloadHistory:
                 (account_id, peer_id, message_id, now + cooldown),
             )
 
+    def defer_realtime_push(self, account_id: str, peer_id: int, message_id: int,
+                            cooldown: float) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.contains(peer_id, message_id):
+                self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, time.time())
+
     def is_media_alternate(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         with self._lock:
@@ -849,6 +865,110 @@ class DownloadHistory:
             )
             return True
 
+    @staticmethod
+    def _file_identity(path: Path) -> str | None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or not st.st_ino or st.st_size <= 0:
+            return None
+        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+    def _recover_realtime_publication_locked(self, peer: int, mid: int) -> Path | None:
+        row = self._connection.execute(
+            """SELECT path, identity, kind, account_id FROM realtime_publication
+               WHERE peer_id=? AND message_id=?""", (peer, mid),
+        ).fetchone()
+        if row is None:
+            return None
+        path, identity, kind, account = row
+        path = Path(path)
+        if self._file_identity(path) != identity:
+            return None
+        self._replace_realtime_completion_locked(peer, mid, kind, path, account)
+        return path
+
+    def _replace_realtime_completion_locked(
+        self, peer: int, mid: int, kind: str, path: Path, account: str,
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM downloaded_media WHERE peer_id=? AND message_id=?", (peer, mid),
+        )
+        self._record_saved_locked(peer, mid, kind, path, account)
+        self._connection.execute(
+            "DELETE FROM download_claims WHERE peer_id=? AND message_id=?", (peer, mid),
+        )
+        self._connection.execute(
+            "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?", (peer, mid),
+        )
+
+    def _completed_realtime_path_locked(self, peer: int, mid: int, size: int) -> Path | None:
+        row = self._connection.execute(
+            "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
+            (peer, mid),
+        ).fetchone()
+        if row is None or not row[0]:
+            return None
+        path = Path(row[0])
+        try:
+            stored = path.lstat()
+        except FileNotFoundError:
+            # A successful download still counts after archival or cleanup.
+            return path
+        if stat.S_ISREG(stored.st_mode) and stored.st_size == size > 0:
+            return path
+        return None
+
+    def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
+                               kind: str, size: int, source: Path,
+                               select_path: Callable[[], Path],
+                               publish: Callable[[Path, Path], None],
+                               ) -> tuple[Path, bool] | None:
+        """Save intent before making the completed file visible."""
+        source = source.absolute()
+        identity = self._file_identity(source)
+        if identity is None or source.stat().st_size != size:
+            raise OSError("Real-time publication requires a complete staged file")
+        peer, mid = job.peer_id, job.message_id
+        token = uuid.uuid4().hex
+        with self._lock:
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                if self.realtime_cursor(account_id, peer, epoch) is None:
+                    return None
+                existing = (self._recover_realtime_publication_locked(peer, mid)
+                            or self._completed_realtime_path_locked(peer, mid, size))
+                if existing is not None:
+                    return existing, False
+                path = select_path().absolute()
+                self._connection.execute(
+                    """INSERT OR REPLACE INTO realtime_publication
+                       (peer_id, message_id, token, account_id, kind, path, identity)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (peer, mid, token, account_id, kind, str(path), identity),
+                )
+
+            # Recheck after committing the intent: a second account may already
+            # have published, or may have replaced our still-unpublished intent.
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                if self.realtime_cursor(account_id, peer, epoch) is None:
+                    return None
+                existing = (self._recover_realtime_publication_locked(peer, mid)
+                            or self._completed_realtime_path_locked(peer, mid, size))
+                if existing is not None:
+                    return existing, False
+                row = self._connection.execute(
+                    "SELECT token FROM realtime_publication WHERE peer_id=? AND message_id=?",
+                    (peer, mid),
+                ).fetchone()
+                if row != (token,):
+                    return None
+                publish(source, path)
+                self._replace_realtime_completion_locked(peer, mid, kind, path, account_id)
+                return path, True
+
     def publish_claimed_media(
         self, peer_id: int, message_id: int, account_id: str, claim_token: str,
         kind: str, publish: Callable[[], tuple[Path, bool] | None], *,
@@ -867,11 +987,18 @@ class DownloadHistory:
             now = time.time() if now is None else now
             if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, now):
                 return None
+            recovered = self._recover_realtime_publication_locked(peer_id, message_id)
+            if recovered is not None:
+                return recovered, False
             result = publish()
             if result is None:
                 return None
             path, _created = result
             self._record_saved_locked(peer_id, message_id, kind, path, account_id)
+            self._connection.execute(
+                "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?",
+                (peer_id, message_id),
+            )
             self._connection.execute(
                 """DELETE FROM download_claims WHERE peer_id=? AND message_id=?
                    AND account_id=? AND claim_token=?""",

@@ -107,6 +107,7 @@ class _Subscription:
     # Store only the ID, eligible media kind and generated filename base.
     # Non-media/disabled types use None but still count as handled IDs.
     pushes: dict[int, tuple[str, str] | None] = field(default_factory=dict)
+    push_committed: dict[int, asyncio.Event] = field(default_factory=dict)
     flush_task: asyncio.Task | None = None
     change: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
@@ -124,13 +125,15 @@ class RealtimeMonitor:
                  log: Callable[[str], None],
                  is_active: Callable[[], bool] | None = None,
                  is_current: Callable[[dict], bool] | None = None,
-                 on_queued: Callable[[], None] | None = None) -> None:
+                 on_queued: Callable[[], None] | None = None,
+                 on_push: Callable | None = None) -> None:
         self.client = client
         self.history = history
         self.account_id = account_id
         self.log = log
         self.is_active = is_active or (lambda: True)
         self.on_queued = on_queued
+        self.on_push = on_push
         self.is_current = is_current or (lambda item: True)
         self._peers: dict[int, _Subscription] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -267,16 +270,35 @@ class RealtimeMonitor:
         kind, base = media
         return PendingMedia(sub.config.peer, message_id, sub.config.target, sub.title, kind, base)
 
-    def _commit(self, sub: _Subscription, completed: int, items: list[PendingMedia], *,
-                observed: set[int] | None = None) -> None:
+    def valid_push(self, peer: int, generation: int, entity) -> bool:
+        sub = self._peers.get(peer)
+        return bool(sub is not None and self._current(sub) and sub.generation == generation
+                    and sub.entity is entity)
+
+    async def _commit(self, sub: _Subscription, completed: int, items: list[PendingMedia], *,
+                      observed: set[int] | None = None) -> bool:
         if not self._current(sub):
-            return
-        cfg = sub.config
-        count, sub.cursor = self.history.commit_realtime(
-            self.account_id, cfg.peer, cfg.epoch, completed, items, observed=observed,
-        )
+            return False
+        cfg, generation = sub.config, sub.generation
+        args = self.account_id, cfg.peer, cfg.epoch, completed, items
+        if self.on_push is None:
+            count, cursor = self.history.commit_realtime(*args, observed=observed)
+        else:
+            writer = asyncio.create_task(asyncio.to_thread(
+                self.history.commit_realtime, *args, observed=observed,
+            ))
+            try:
+                count, cursor = await asyncio.shield(writer)
+            except asyncio.CancelledError:
+                # The supervisor waits for us before closing this connection.
+                await asyncio.gather(writer, return_exceptions=True)
+                raise
+        if not self._current(sub) or sub.generation != generation or cursor is None:
+            return False
+        sub.cursor = max(cursor, sub.cursor or 0)
         if count and self.on_queued is not None:
             self.on_queued()
+        return True
 
     @staticmethod
     def _sqlite_busy(exc: Exception) -> bool:
@@ -306,7 +328,8 @@ class RealtimeMonitor:
                             self._pending(sub, mid, media) for mid in sorted(observed)
                             if (media := sub.pushes[mid]) is not None
                         ]
-                        self._commit(sub, max(observed), items, observed=observed)
+                        if not await self._commit(sub, max(observed), items, observed=observed):
+                            return
                     except Exception as exc:
                         if self._sqlite_busy(exc):
                             await asyncio.sleep(retry)
@@ -322,6 +345,9 @@ class RealtimeMonitor:
                         return
                 for mid in mids:
                     del sub.pushes[mid]
+                    event = sub.push_committed.pop(mid, None)
+                    if event is not None:
+                        event.set()
                 retry = 0.05
                 if sub.pushes:
                     await asyncio.sleep(0)  # Yield between transactional batches.
@@ -347,7 +373,13 @@ class RealtimeMonitor:
         # recover the portion beyond the durable cursor via bounded catch-up.
         if len(sub.pushes) < _MAX_PUSH_BUFFER:
             try:
-                sub.pushes[message_id] = self._message_media(sub, message)
+                media = self._message_media(sub, message)
+                sub.pushes[message_id] = media
+                if (media is not None and sub.entity is not None and self.on_push is not None
+                        and message_id not in sub.push_committed):
+                    event = sub.push_committed[message_id] = asyncio.Event()
+                    self.on_push(sub.item, self._pending(sub, message_id, media), message,
+                                 sub.entity, sub.generation, event)
             except Exception as exc:
                 # Do not mark a post as handled if classification failed.
                 # It is still recoverable from the last durable cursor.
@@ -388,7 +420,8 @@ class RealtimeMonitor:
                 batch.append(self._pending(sub, last, media))
             scanned += 1
             if scanned == _CATCH_UP_BATCH:
-                self._commit(sub, last, batch)
+                if not await self._commit(sub, last, batch):
+                    return
                 batch = []
                 scanned = 0
                 await asyncio.sleep(0)
@@ -396,7 +429,7 @@ class RealtimeMonitor:
             # The authoritative, exhausted range proves gaps (deleted or
             # otherwise unavailable posts) without treating event arrival
             # order as a guarantee.
-            self._commit(sub, upper, batch)
+            await self._commit(sub, upper, batch)
 
     async def _refresh(self, sub: _Subscription, generation: int) -> None:
         cfg = sub.config

@@ -3,8 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
+from pathlib import Path
+from dataclasses import dataclass
 
-from tgdl.history import DownloadHistory
+from tgdl.history import DownloadHistory, PendingMedia
+
+
+@dataclass(frozen=True)
+class FreshPush:
+    item: dict
+    job: PendingMedia
+    message: object
+    entity: object
+    generation: int
+    received: float
+    durable: asyncio.Event
+    service: object | None = None
 
 
 class RealtimeDispatch:
@@ -16,6 +31,33 @@ class RealtimeDispatch:
     def __init__(self):
         self.service = None
         self.queued = asyncio.Event()
+        self.fresh: dict[tuple[int, int], FreshPush] = {}
+        self.recent: dict[tuple[int, int], float] = {}
+
+    def push(self, item, job, message, entity, generation, durable):
+        key = job.peer_id, job.message_id
+        now = time.monotonic()
+        if now - self.recent.get(key, -float("inf")) <= 30:
+            return
+        self.recent.pop(key, None)
+        self.recent[key] = now
+        while len(self.recent) > 256:
+            self.recent.pop(next(iter(self.recent)))
+        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, now, durable, self.service)
+        while len(self.fresh) > 64:
+            self.fresh.pop(next(iter(self.fresh)))
+        self.queued.set()
+
+    def valid(self, push):
+        return (self.service is not None and self.service is push.service
+                and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
+
+    def candidates(self):
+        now = time.monotonic()
+        for key, push in tuple(self.fresh.items()):
+            if now - push.received > 30 or not self.valid(push):
+                self.fresh.pop(key, None)
+        return sorted(self.fresh.values(), key=lambda p: (p.job.kind != "photo", p.received))
 
     def __contains__(self, peer):
         return self.service is not None and peer in self.service.ready_peers
@@ -29,6 +71,123 @@ class RealtimeDispatch:
             self.queued.clear()
 
 
+def _free_path(folder, base, suffix):
+    from os.path import lexists
+
+    for number in range(10_000):
+        stem = f"{base}_{number}" if number else base
+        path = folder / f"{stem}{suffix}"
+        if not lexists(path):
+            return path
+    raise OSError(f"Cannot find a free media filename in {folder} for {base}")
+
+
+async def transfer_push(push, *, ready, slots, client, account, path, root, flow,
+                        on_saved, on_progress, log):
+    """Use the shared transport, validation and timeouts, deferring publication."""
+    from telethon.errors import (
+        FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+        FloodWaitError, FloodPremiumWaitError,
+    )
+
+    from tgdl.downloader import (
+        DownloadLeaseLost, DownloadStats, _download_with_retry, _publish_noclobber, peer_download_folder,
+    )
+
+    job = push.job
+    kind_dir = "photos" if job.kind == "photo" else "videos"
+
+    async def publish(source, size, suffix):
+        await asyncio.wait_for(push.durable.wait(), 20)
+        if not slots.matches(account, push.item):
+            raise DownloadLeaseLost("Real-time subscription changed")
+        def write():
+            if not slots.matches(account, push.item):
+                return None
+            folder = peer_download_folder(root, job.title, push.entity, account_id=account) / kind_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            with_history = DownloadHistory(path, busy_timeout_ms=1000)
+            try:
+                return with_history.publish_realtime_media(
+                    job, account, str(push.item.get("realtime_epoch") or ""), kind_dir, size,
+                    source, lambda: _free_path(folder, job.base, suffix), _publish_noclobber,
+                )
+            finally:
+                with_history.close()
+
+        task = asyncio.create_task(asyncio.to_thread(write))
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The cache cannot be deleted while the atomic publisher owns it.
+            await task
+            raise
+        if result is None:
+            raise DownloadLeaseLost("Real-time subscription changed")
+        return result
+
+    first_byte = None
+
+    def saved(detail):
+        elapsed = time.monotonic() - push.received
+        first = f"｜推送至首字节 {first_byte:.2f}秒" if first_byte is not None else ""
+        on_saved(f"[实时下载] [{job.title}] {detail}{first}｜推送至成品 {elapsed:.2f}秒")
+
+    def progress(key, label, done, total, state):
+        nonlocal first_byte
+        if done and first_byte is None:
+            first_byte = time.monotonic() - push.received
+        on_progress(key, label, done, total, state)
+
+    try:
+        if not ready.valid(push):
+            return
+        stats = DownloadStats()
+        await _download_with_retry(
+            client, push.message, Path(root) / kind_dir, job.base, stats,
+            skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
+            on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
+        )
+        if stats.failed and not stats.media_timeout:
+            await record_push_backoff(path, account, job, 60)
+    except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
+        # Durable queue owns the retry; it refreshes the message/file reference.
+        ready.queued.set()
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        await record_push_backoff(path, account, job, max(60, int(exc.seconds)))
+        log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {exc.seconds} 秒")
+    except DownloadLeaseLost:
+        return
+
+
+async def record_push_backoff(path, account, job, cooldown):
+    def write():
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
+        try:
+            ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
+        finally:
+            ledger.close()
+    await asyncio.to_thread(write)
+
+
+def start_fresh(ready, slots, account, workers, active):
+    """Reserve an existing base lane first, then a configured realtime-only lane."""
+    if not isinstance(ready, RealtimeDispatch):
+        return None
+    waiting = ready.candidates()
+    for extra in (False, True):
+        for push in waiting:
+            key = push.job.peer_id, push.job.message_id
+            if key in active:
+                continue
+            slot = slots.acquire(account, workers, key[0], file_key=key,
+                                 realtime_item=push.item, extra=extra)
+            if slot is not None:
+                ready.fresh.pop(key, None)
+                return key, slot, push
+    return None
+
+
 async def supervise(*, account_id, slots, ready, get_client, active, finished,
                     path, log, generation=lambda: None):
     # This interval checks only local lifecycle/config; no Telegram polling.
@@ -39,6 +198,8 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
     async def close():
         nonlocal service, history
         ready.service = None
+        ready.fresh.clear()
+        ready.recent.clear()
         try:
             if service is not None:
                 await service.close()
@@ -67,7 +228,8 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                                     get_client() is owner_client and slots.matches(account_id, item))
 
                         service = RealtimeMonitor(client, history, account_id, log=log,
-                                                  is_current=current, on_queued=ready.queued.set)
+                                                  is_current=current, on_queued=ready.queued.set,
+                                                  on_push=ready.push)
                         ready.service = service
                     service.update(rows)  # idempotent; also detects manual reconnect of this client
                 await asyncio.sleep(0.2)

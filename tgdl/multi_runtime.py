@@ -34,7 +34,7 @@ from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_mon
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
-from tgdl.realtime_runtime import RealtimeDispatch
+from tgdl.realtime_runtime import RealtimeDispatch, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
 
 
@@ -577,7 +577,8 @@ class AccountMonitorRuntime:
                     try:
                         await task
                     except asyncio.CancelledError:
-                        history.release_claim(self.account.id, *key, token=token)
+                        if token is not None:
+                            history.release_claim(self.account.id, *key, token=token)
                     except Exception as exc:
                         self.log(f"[下载协程异常] {type(exc).__name__}: {exc}")
                 self.active_count = len(active)
@@ -596,7 +597,7 @@ class AccountMonitorRuntime:
                         continue
                 if now - last_renew >= 30:
                     for key, (task, _target, _began, token) in active.items():
-                        if key in retiring or token in committed:
+                        if key in retiring or token is None or token in committed:
                             continue
                         if not history.renew_claim(self.account.id, *key, token=token):
                             retiring.add(key)
@@ -685,8 +686,38 @@ class AccountMonitorRuntime:
                     with self._monitor_controls:
                         if self._monitor_scan_stop is generation and not generation.is_set():
                             self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
+                    live = getattr(self, "_realtime_ready", None)
+                    fresh = (start_fresh(live, slots, account_id, file_cap, active)
+                             if not generation.is_set() and not self.stop_event.is_set() else None)
+                    if fresh is not None:
+                        key, permit, push = fresh
+                        pause = MonitorPause()
+                        storage = self._configured_paths
+                        flow = MonitorFlow(pause=pause, limiter=limiter,
+                                           chunks=lambda: governor.effective_chunks)
+                        task = asyncio.create_task(transfer_push(
+                            push, ready=live, slots=slots, client=self.client, account=account_id,
+                            root=settings.download_dir if storage is None else storage[0],
+                            path=history.path, flow=flow, log=self.log,
+                            on_saved=lambda detail: self.on_saved(account_id, detail),
+                            on_progress=lambda key, label, done, total, state: self.on_progress(
+                                f"{account_id}:{key}", f"[{account_identity.label(account_id)}] {label}",
+                                done, total, state),
+                        ))
+                        active[key] = (task, push.item["target"], time.monotonic(), None)
+                        active_slots[key] = permit
+                        active_jobs[key] = push.job
+                        pauses[key] = pause
+                        realtime_jobs.add(key)
+                        last_realtime_peer = key[0]
+                        self.active_count = len(active)
+                        self.running_count = len(active_slots)
+                        continue
                     if file_cap < workers and len(active_slots) >= file_cap:
-                        await asyncio.sleep(0.25)
+                        if isinstance(live, RealtimeDispatch):
+                            await live.wait(0.25)
+                        else:
+                            await asyncio.sleep(0.25)
                         continue
                     ready = getattr(self, "_realtime_ready", ())
                     after_peer = last_realtime_peer if file_cap < workers else None
@@ -814,7 +845,8 @@ class AccountMonitorRuntime:
                 progress_state(key, "结束")
             try:
                 for key, (_task, _target, _began, token) in active.items():
-                    history.release_claim(self.account.id, *key, token=token)
+                    if token is not None:
+                        history.release_claim(self.account.id, *key, token=token)
             finally:
                 self.active_count = self.running_count = 0
                 if self._monitor_throttle is governor:

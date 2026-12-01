@@ -76,10 +76,6 @@ def joined_channel_peer(dialogs: Iterable, target: str) -> int:
 def monitor_enabled_label(row: dict, account_id: str, slots) -> str:
     if not row.get("enabled", True):
         return "暂停"
-    if slots is not None and row.get("mode") == "realtime" and row.get("peer_id"):
-        owner = slots.owner(row["peer_id"])
-        if owner is not None and owner != account_id:
-            return "共用名额"
     return "启用"
 
 

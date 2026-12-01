@@ -60,7 +60,7 @@ from tgdl.monitor import (
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
-from tgdl.realtime_runtime import RealtimeDispatch
+from tgdl.realtime_runtime import RealtimeDispatch, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
@@ -265,6 +265,7 @@ class _App:
         self.proxy_port_var = tk.StringVar(value=env["proxy_port"])
         self.proxy_username_var = tk.StringVar(value=env["proxy_username"])
         self.proxy_password_var = tk.StringVar(value=env["proxy_password"])
+        self.realtime_extra_slots_var = tk.StringVar(value=env["realtime_extra_slots"])
         self.media_concurrency_var = tk.StringVar(value=env["media_concurrency"])
         self.media_retries_var = tk.StringVar(value=env["media_retries"])
         self.chunk_concurrency_var = tk.StringVar(value=env["chunk_concurrency"])
@@ -369,20 +370,24 @@ class _App:
         self.root.bind("<Map>", self._on_startup_cache_map, add="+")
 
     # ---------- UI ----------
-    def _slot_plan(self, account_id=None, *, rows=None, concurrency=None):
+    def _slot_plan(self, account_id=None, *, rows=None, concurrency=None, extra_slots=None):
         # All config writes happen on Tk. Validate the complete proposed plan
         # before publishing it to the file workers; do not validate only the tab
         # which is currently selected (disabling may transfer ownership).
         registry = self._account_registry
         accounts = []
+        extras = {}
         for account in registry.accounts():
             selected = account.id == account_id
             monitors = (rows if selected and rows is not None else
                         load_channels(registry.monitor_path(account.id)))
+            env = read_env_values(registry.env_path(account.id))
             workers = (concurrency if selected and concurrency is not None else
-                       int(read_env_values(registry.env_path(account.id))["media_concurrency"]))
+                       int(env["media_concurrency"]))
+            extras[account.id] = (extra_slots if selected and extra_slots is not None else
+                                  int(env.get("realtime_extra_slots", "3")))
             accounts.append((account.id, workers, monitors))
-        return make_plan(accounts)
+        return make_plan(accounts, extras=extras, validate_all=False, validate_account=account_id)
 
     def _refresh_slot_plan(self, plan=None) -> None:
         if not hasattr(self, "_slots"):
@@ -1063,6 +1068,10 @@ class _App:
                 self.media_speed_kib_var.get(),
             )
             settings = tuple(int(value.strip()) for value in raw)
+            extra_var = getattr(self, "realtime_extra_slots_var", None)
+            extra_slots = int(extra_var.get()) if extra_var is not None else None
+            if extra_slots is not None and not 0 <= extra_slots <= 8:
+                raise ValueError("实时额外槽位必须为 0–8")
         except (ValueError, TypeError, AttributeError):
             self.messagebox.showwarning("下载设置", "请填写完整的整数参数，未应用任何更改")
             return
@@ -1080,10 +1089,15 @@ class _App:
         try:
             registry = getattr(self, "_account_registry", None)
             path = registry.env_path(account_id) if registry is not None else None
-            plan = self._slot_plan(account_id, concurrency=workers) if registry is not None else None
+            plan_args = {"concurrency": workers}
+            if extra_slots is not None:
+                plan_args["extra_slots"] = extra_slots
+            plan = self._slot_plan(account_id, **plan_args) if registry is not None else None
             values = read_env_values(path) if path is not None else read_env_values()
             proposed = dict(media_concurrency=workers, media_retries=retries,
                             chunk_concurrency=chunks, media_speed_kib=speed)
+            if extra_slots is not None:
+                proposed["realtime_extra_slots"] = extra_slots
             edits = {}
             for key, value in proposed.items():
                 try:
@@ -1319,7 +1333,7 @@ class _App:
         active_slots = {}
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
-        claims: dict[tuple[int, int], str] = {}
+        claims: dict[tuple[int, int], str | None] = {}
         retiring: set[tuple[int, int]] = set()
         committed: set[str] = set()
         staged_jobs = set()
@@ -1510,7 +1524,8 @@ class _App:
                 if key not in active:
                     slots.release(slot)
                     if token is not None:
-                        history.release_claim("default", *key, token=token)
+                        if token is not None:
+                            history.release_claim("default", *key, token=token)
 
         try:
             await self._ensure_client()
@@ -1558,7 +1573,8 @@ class _App:
                         # Independent transfer cancellation must not stop the
                         # scheduler. A coroutine cancelled before its first
                         # step won't have executed its own finally clause.
-                        history.release_claim("default", *key, token=token)
+                        if token is not None:
+                            history.release_claim("default", *key, token=token)
                     except Exception as exc:
                         print(f"[监控] 下载任务 {key} 异常：{exc}")
                 if now_lease - last_lease_refresh >= 30:
@@ -1566,7 +1582,7 @@ class _App:
                         token = claims[key]
                         # A completed SQLite commit consumes its token before
                         # the coroutine finishes releasing any SSD reservation.
-                        if key in retiring or token in committed:
+                        if key in retiring or token is None or token in committed:
                             continue
                         if not history.renew_claim("default", *key, token=token):
                             retiring.add(key)
@@ -1677,6 +1693,27 @@ class _App:
                 recovering = capacity_pauses - retiring
                 if scan_gate is not None:
                     scan_gate.publish(not ordinary_capacity or bool(recovering))
+                live = getattr(self, "_realtime_ready", None)
+                fresh = start_fresh(live, slots, "default", file_cap, active) if not stopping else None
+                if fresh is not None:
+                    key, permit, push = fresh
+                    pause = MonitorPause()
+                    flow = MonitorFlow(pause=pause, limiter=limiter, chunks=lambda: governor.effective_chunks)
+                    active[key] = asyncio.create_task(transfer_push(
+                        push, ready=live, slots=slots, client=self.client, account="default", path=history.path,
+                        root=self.settings.download_dir, flow=flow, log=print,
+                        on_saved=self._log_download, on_progress=self._update_download_progress,
+                    ))
+                    active_jobs[key] = push.job
+                    active_slots[key] = permit
+                    claims[key] = None
+                    pauses[key] = pause
+                    active_target[key] = push.item["target"]
+                    active_started[key] = time.monotonic()
+                    realtime_jobs.add(key)
+                    last_realtime_peer = key[0]
+                    self._monitor_active_transfers = len(active_slots)
+                    continue
                 if file_cap < configured_workers and len(running_keys) >= file_cap:
                     await wait_for_work(0.25)
                     continue
@@ -1933,7 +1970,8 @@ class _App:
             self._monitor_total_transfers = 0
             try:
                 for key, token in claims.items():
-                    history.release_claim("default", *key, token=token)
+                    if token is not None:
+                        history.release_claim("default", *key, token=token)
             finally:
                 history.close()
                 if self._monitor_throttle is governor:
@@ -2147,6 +2185,7 @@ class _App:
             (1, 2, "失败重试 (0–5)", self.media_retries_var),
             (2, 0, "单文件分块并发 (1–8)", self.chunk_concurrency_var),
             (2, 2, "监控总限速 (KiB/s，0=不限)", self.media_speed_kib_var),
+            (3, 0, "实时额外槽位 (0–8)", self.realtime_extra_slots_var),
         ):
             ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", **pad)
             ttk.Entry(frame, textvariable=var, width=10).grid(
@@ -2154,17 +2193,17 @@ class _App:
             )
         ttk.Checkbutton(
             frame, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+        ).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
         ttk.Label(frame, text="仅用于定时 / 实时监控下载", foreground="#555").grid(
-            row=3, column=2, columnspan=2, sticky="w", **pad
+            row=4, column=2, columnspan=2, sticky="w", **pad
         )
         ttk.Button(
             frame, text="应用并保存", command=self._apply_media_settings,
-        ).grid(row=4, column=3, sticky="e", **pad)
+        ).grid(row=5, column=3, sticky="e", **pad)
         ttk.Label(
             frame, text="保存后监控下载逐步使用新设置；已开始的手动任务不受影响。",
             foreground="#555",
-        ).grid(row=4, column=0, columnspan=3, sticky="w", **pad)
+        ).grid(row=5, column=0, columnspan=3, sticky="w", **pad)
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
@@ -2341,6 +2380,9 @@ class _App:
             ("media_speed_kib", self.media_speed_kib_var),
         ):
             var.set(env.get(name, ""))
+        extra_var = getattr(self, "realtime_extra_slots_var", None)
+        if extra_var is not None:
+            extra_var.set(env.get("realtime_extra_slots", "3"))
         self.monitor_auto_throttle_var.set(parse_monitor_auto_throttle(env.get("monitor_auto_throttle")))
         self.manual_var.set("")
         self.dialog_search_var.set("")

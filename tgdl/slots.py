@@ -12,10 +12,15 @@ class SlotPlan:
     owners: dict[int, str]
     limits: dict[str, int]
     streams: dict[str, tuple[dict, ...]]
+    extras: dict[str, int]
 
 
-def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]]) -> SlotPlan:
-    """First configured account in registry order owns the one slot for a Channel."""
+def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
+              extras: Mapping[str, int] | None = None,
+              validate_all: bool = True, validate_account: str | None = None) -> SlotPlan:
+    """Each configured account reserves its own live lanes."""
+    if any(not 0 <= value <= 8 for value in (extras or {}).values()):
+        raise ValueError("实时额外槽位必须在 0–8 范围内。")
     owners: dict[int, str] = {}
     limits: dict[str, int] = {}
     streams: dict[str, tuple[dict, ...]] = {}
@@ -33,11 +38,14 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]]) -> SlotPla
             seen.add(peer)
             owners.setdefault(peer, account)
     for account, limit in limits.items():
-        reserved = sum(owner == account for owner in owners.values())
-        if reserved > limit:
+        reserved = len(streams[account])
+        # Old installations may have admitted extra standby channels on a
+        # different account. Load those listeners without breaking startup;
+        # new edits to that account still validate its reserved budget.
+        if reserved > limit and (validate_all or account == validate_account):
             raise ValueError(f"实时频道需要 {reserved} 个固定名额，但账号 {account} 的文件并发是 {limit}。"
                              "请先减少实时频道或手动调高该账号并发；未保存更改。")
-    return SlotPlan(owners, limits, streams)
+    return SlotPlan(owners, limits, streams, dict(extras or {}))
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,7 @@ class _Permit:
     key: tuple[int, int] | None
     scheduled: bool
     borrowed_peer: int | None
+    extra: bool = False
 
 
 class SlotCoordinator:
@@ -58,7 +67,7 @@ class SlotCoordinator:
     """
     def __init__(self):
         self._lock = threading.RLock()
-        self._plan = SlotPlan({}, {}, {})
+        self._plan = SlotPlan({}, {}, {}, {})
         self._active: dict[object, _Permit] = {}
 
     def configure(self, plan: SlotPlan):
@@ -66,10 +75,9 @@ class SlotCoordinator:
             self._plan = plan
 
     def streams(self, account_id: str) -> tuple[dict, ...]:
-        """Read-only snapshot; duplicate rows on other accounts are standby."""
+        """Read-only snapshot of this account’s independent listeners."""
         with self._lock:
-            return tuple(row for row in self._plan.streams.get(account_id, ())
-                         if self._plan.owners.get(row["peer_id"]) == account_id)
+            return self._plan.streams.get(account_id, ())
 
     def matches(self, account_id: str, item) -> bool:
         # Display name, scheduling interval, etc. do not invalidate the live
@@ -83,7 +91,7 @@ class SlotCoordinator:
             return self._plan.owners.get(peer_id)
 
     def owns(self, account_id: str, peer_id: int) -> bool:
-        return self.owner(peer_id) == account_id
+        return any(row["peer_id"] == peer_id for row in self.streams(account_id))
 
     def reserved_peers(self) -> frozenset[int]:
         with self._lock:
@@ -96,13 +104,12 @@ class SlotCoordinator:
     def ordinary_capacity(self, account_id: str, workers: int) -> int:
         with self._lock:
             limit = min(workers, self._plan.limits.get(account_id, workers))
-            return max(0, limit - sum(o == account_id for o in self._plan.owners.values()))
+            return max(0, limit - len(self._plan.streams.get(account_id, ())))
 
     def _realtime_clear(self, account_id: str, peer_id: int) -> bool:
         # Existing auto downloads from the previous mode/owner must drain.
         return self.owns(account_id, peer_id) and not any(
             (slot.scheduled and slot.key and slot.key[0] == peer_id)
-            or (slot.account != account_id and peer_id in (slot.lane, slot.borrowed_peer))
             for slot in self._active.values()
         )
 
@@ -121,13 +128,28 @@ class SlotCoordinator:
             return not any(slot.key == file_key for slot in self._active.values())
 
     def available(self, account_id: str, workers: int, peer_id: int | None = None, *,
-                  file_key: tuple[int, int] | None = None, borrow: bool = False) -> bool:
+                  file_key: tuple[int, int] | None = None, borrow: bool = False,
+                  extra: bool = False) -> bool:
         with self._lock:
             active = self._active.values()
-            if file_key is not None and not self.file_available(file_key):
+            if file_key is not None and any(
+                slot.key == file_key and (
+                    peer_id is None or slot.account == account_id
+                    or (slot.lane is None and slot.borrowed_peer is None)
+                ) for slot in active
+            ):
                 return False
             limit = min(workers, self._plan.limits.get(account_id, workers))
-            if sum(slot.account == account_id for slot in active) >= limit:
+            if extra:
+                count = sum(slot.account == account_id and slot.extra for slot in active)
+                return (not borrow and limit > 0 and peer_id is not None
+                        and file_key is not None and file_key[0] == peer_id
+                        and self._realtime_clear(account_id, peer_id)
+                        and (sum(slot.account == account_id and not slot.extra for slot in active) >= limit
+                             or any(slot.account == account_id and not slot.extra
+                                    and slot.lane == peer_id for slot in active))
+                        and count < self._plan.extras.get(account_id, 3))
+            if sum(slot.account == account_id and not slot.extra for slot in active) >= limit:
                 return False
             if borrow:
                 if (peer_id is None or file_key is None or file_key[0] != peer_id
@@ -137,12 +159,13 @@ class SlotCoordinator:
                 return (sum(slot.account == account_id and slot.lane is None for slot in active)
                         < self.ordinary_capacity(account_id, workers))
             return self._realtime_clear(account_id, peer_id) and not any(
-                slot.lane == peer_id for slot in active
+                slot.account == account_id and not slot.extra and slot.lane == peer_id for slot in active
             )
 
     def acquire(self, account_id: str, workers: int, peer_id: int | None = None, *,
                 file_key: tuple[int, int] | None = None, scheduled_monitor: bool = False,
-                borrow: bool = False, realtime_item: Mapping | None = None) -> object | None:
+                borrow: bool = False, realtime_item: Mapping | None = None,
+                extra: bool = False) -> object | None:
         with self._lock:
             if scheduled_monitor and file_key is not None and file_key[0] in self._plan.owners:
                 return None
@@ -150,12 +173,12 @@ class SlotCoordinator:
                 realtime_item.get("peer_id") != peer_id or not self.matches(account_id, realtime_item)
             ):
                 return None
-            if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow):
+            if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow, extra=extra):
                 return None
             token = object()
             self._active[token] = _Permit(
                 account_id, None if borrow else peer_id, file_key, scheduled_monitor,
-                peer_id if borrow else None,
+                peer_id if borrow else None, extra,
             )
             return token
 

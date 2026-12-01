@@ -32,6 +32,7 @@ _ENV_KEYS = {
     "MEDIA_RETRIES": "media_retries",
     "CHUNK_CONCURRENCY": "chunk_concurrency",
     "MEDIA_SPEED_KIB": "media_speed_kib",
+    "REALTIME_EXTRA_SLOTS": "realtime_extra_slots",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
 }
 
@@ -143,7 +144,7 @@ def read_env_values(path: Path | None = None, *, include_process: bool = True) -
         "proxy_username": "", "proxy_password": "",
         "media_concurrency": "3", "media_retries": "2",
         "chunk_concurrency": "1", "media_speed_kib": "0",
-        "monitor_auto_throttle": "0",
+        "monitor_auto_throttle": "0", "realtime_extra_slots": "3",
     }
     source_path = Path(path) if path is not None else ENV_PATH
     source = _account_env(source_path) if include_process else _file_env(source_path)

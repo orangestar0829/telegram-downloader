@@ -187,19 +187,19 @@ def test_secondary_mode_add_and_settings_preserve_file_on_invalid_budget(tmp_pat
     assert read_env_values(env_path)["media_concurrency"] == "2"
 
 
-def test_duplicate_account_rows_show_shared_reservation_not_a_second_lane():
+def test_same_channel_is_enabled_on_both_accounts():
     row = _row(123, mode=REALTIME, realtime_epoch="same", peer_id=123)
     slots = SlotCoordinator()
     slots.configure(make_plan([("default", 2, [row]), ("second", 2, [row])]))
     assert monitor_enabled_label(row, "default", slots) == "启用"
-    assert monitor_enabled_label(row, "second", slots) == "共用名额"
+    assert monitor_enabled_label(row, "second", slots) == "启用"
     assert monitor_enabled_label({**row, "enabled": False}, "second", slots) == "暂停"
 
 
-def test_removing_owner_revalidates_backup_capacity_before_save(tmp_path, monkeypatch):
+def test_removing_live_channel_does_not_stop_other_account(tmp_path, monkeypatch):
     registry = AccountRegistry(tmp_path)
     backup = registry.add("backup")
-    update_env({"media_concurrency": "1"}, registry.env_path(backup.id))
+    update_env({"media_concurrency": "2"}, registry.env_path(backup.id))
     owner_row = _row(123, mode=REALTIME, realtime_epoch="owner", peer_id=123)
     backup_rows = [
         _row(123, mode=REALTIME, realtime_epoch="backup", peer_id=123),
@@ -216,14 +216,9 @@ def test_removing_owner_revalidates_backup_capacity_before_save(tmp_path, monkey
     app.monitor_tree.selection_remove = lambda *_: None
     _bind_plan(app, registry, lambda: app._monitored)
 
+    assert app._slots.owns("default", 123) and app._slots.owns(backup.id, 123)
     app._monitor_remove()
-    assert "固定名额" in warnings[-1][1]
-    assert app._monitored == [owner_row]
-    assert monitor.load_channels(path)[0]["peer_id"] == 123
-    assert app._slots.owner(123) == "default"
-
-    update_env({"media_concurrency": "2"}, registry.env_path(backup.id))
-    app._monitor_remove()
+    assert not warnings
     assert monitor.load_channels(path) == []
     assert app._slots.owner(123) == backup.id
 

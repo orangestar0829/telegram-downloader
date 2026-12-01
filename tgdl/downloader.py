@@ -20,6 +20,9 @@ from pathlib import Path
 from telethon import TelegramClient, utils
 from telethon.errors import (
     ChannelPrivateError,
+    FileReferenceEmptyError,
+    FileReferenceExpiredError,
+    FileReferenceInvalidError,
     FloodPremiumWaitError,
     FloodWaitError,
     UserAlreadyParticipantError,
@@ -939,6 +942,8 @@ async def _download_one(
     account_id: str | None = None,
     claim_token: str | None = None,
     on_claim_committed: Callable[[], None] | None = None,
+    realtime_publish: Callable | None = None,
+    realtime_account: str | None = None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -998,7 +1003,10 @@ async def _download_one(
                     history.mark_saved(peer_id, message.id, dest_dir.name, existing)
                 stats.skipped += 1
                 return None
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if realtime_publish is None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    elif is_link_or_reparse_point(dest_dir.parent):
+        raise OSError(f"Refusing to stage in a linked download directory: {dest_dir.parent}")
     started = time.monotonic()
     flood_snapshot = getattr(client, "flood_snapshot", None)
     flood_before = flood_snapshot() if callable(flood_snapshot) else None
@@ -1020,14 +1028,19 @@ async def _download_one(
                   total=expected_size, force=True)
     ssd_parent = (Path(temp_download_dir).expanduser()
                   if use_chunks and temp_download_dir is not None else None)
-    temp_parent = temporary_root(ssd_parent if ssd_parent is not None else dest_dir, create=True)
+    temp_parent = temporary_root(ssd_parent if ssd_parent is not None else
+                                 dest_dir.parent if realtime_publish is not None else dest_dir, create=True)
+    prefix = "tgdl-"
+    if realtime_account is not None:
+        from hashlib import sha256
+        prefix += "live-" + sha256(realtime_account.encode()).hexdigest()[:12] + "-"
     # Per-task directories keep failed/cancelled partial files isolated.
     async with optional_staging_reservation(
         ssd_parent,
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        with tempfile.TemporaryDirectory(prefix="tgdl-", dir=temp_parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=temp_parent) as temporary:
             with own_temporary(Path(temporary)):
                 if cache_lease is not None:
                     cache_lease.track(Path(temporary))
@@ -1158,7 +1171,11 @@ async def _download_one(
                 publish_started = time.monotonic()
                 transfer.emit("正在保存", force=True)
                 # Publishing within a volume does not copy media bytes.
-                if not same_volume(saved_path, dest_dir):
+                if realtime_publish is not None:
+                    final_path, published = await realtime_publish(
+                        saved_path, size, suffix,
+                    )
+                elif not same_volume(saved_path, dest_dir):
                     # On cross-volume moves, first copy sequentially to a hidden
                     # incomplete destination, and publish only after full verification.
                     # Never interleave large file copies on a mechanical disk:
@@ -1254,6 +1271,8 @@ async def _download_with_retry(
     account_id: str | None = None,
     claim_token: str | None = None,
     on_claim_committed: Callable[[], None] | None = None,
+    realtime_publish: Callable | None = None,
+    realtime_account: str | None = None,
 ) -> Path | None:
     for attempt in range(retries + 1):
         try:
@@ -1277,7 +1296,8 @@ async def _download_with_retry(
                 monitor_flow=monitor_flow,
                 account_id=account_id,
                 claim_token=claim_token,
-                on_claim_committed=on_claim_committed,
+                on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
+                realtime_account=realtime_account,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             if on_progress is not None:
@@ -1285,6 +1305,10 @@ async def _download_with_retry(
                             f"{dest_dir.parent.name} / {base}", 0, 0, "已取消")
             raise
         except Exception as exc:
+            if realtime_publish is not None and isinstance(
+                exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError),
+            ):
+                raise
             if isinstance(exc, FloodWaitError) or (
                 monitor_flow is not None and isinstance(exc, FloodPremiumWaitError)
             ):
