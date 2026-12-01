@@ -34,7 +34,7 @@ from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_mon
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, start_fresh, transfer_push
+from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
 
 
@@ -320,7 +320,7 @@ class AccountMonitorRuntime:
         realtime = item.get("mode") == "realtime"
         label = "实时下载" if realtime else "监控下载"
         try:
-            recovered = history.recover_claimed_realtime_media(self.account.id, peer, mid, token=claim_token)
+            recovered = await recover_claimed(history, self.account.id, peer, mid, token=claim_token)
             if recovered is not None:
                 if on_claim_committed is not None:
                     on_claim_committed()
@@ -554,7 +554,7 @@ class AccountMonitorRuntime:
         try:
             while not self.stop_event.is_set() or active:
                 if not self.stop_event.is_set():
-                    await recovery.check(history, self.log)
+                    recovery.kick(history, self.log)
                 now = time.monotonic()
                 for line in unreadable_log.drain(now=now):
                     self.log(line)
@@ -860,6 +860,7 @@ class AccountMonitorRuntime:
                 self.active_count = self.running_count = 0
                 if self._monitor_throttle is governor:
                     self._monitor_throttle = None
+                recovery.stop()
                 history.close()
 
     async def _restore_saved_session(self, settings):

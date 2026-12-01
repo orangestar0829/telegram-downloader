@@ -206,9 +206,15 @@ def test_valid_download_setting_can_replace_malformed_value(isolated_config):
     assert config.load_settings(env_path=path).media_concurrency == 4
 
 
-def test_explicit_blank_media_concurrency_uses_gui_default(tmp_path):
+@pytest.mark.parametrize("key,field,default", [
+    ("MEDIA_CONCURRENCY", "media_concurrency", 3),
+    ("MEDIA_RETRIES", "media_retries", 2),
+    ("CHUNK_CONCURRENCY", "chunk_concurrency", 1),
+    ("MEDIA_SPEED_KIB", "media_speed_kib", 0),
+])
+def test_explicit_blank_download_setting_uses_gui_default(tmp_path, key, field, default):
     path = tmp_path / ".env"
-    path.write_text("TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=offline\nMEDIA_CONCURRENCY=\n",
+    path.write_text(f"TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=offline\n{key}=\n",
                     encoding="utf-8")
-    assert config.read_env_values(path)["media_concurrency"] == "3"
-    assert config.load_settings(env_path=path).media_concurrency == 3
+    assert config.read_env_values(path)[field] == str(default)
+    assert getattr(config.load_settings(env_path=path), field) == default

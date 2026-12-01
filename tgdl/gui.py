@@ -60,7 +60,7 @@ from tgdl.monitor import (
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, start_fresh, transfer_push
+from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
@@ -1453,8 +1453,8 @@ class _App:
                     unreadable_reply = False
                     media_timeout = False
                     try:
-                        recovered = history.recover_claimed_realtime_media(
-                            "default", job.peer_id, job.message_id, token=claim_token,
+                        recovered = await recover_claimed(
+                            history, "default", job.peer_id, job.message_id, token=claim_token,
                         )
                         if recovered is not None:
                             committed.add(claim_token)
@@ -1577,12 +1577,12 @@ class _App:
 
         recovery = LocalPublicationRecovery()
         try:
-            await recovery.check(history, print)
+            recovery.kick(history, print)
             await self._ensure_client()
             last_lease_refresh = time.monotonic()
             while not self._monitor_download_stop.is_set() or active:
                 if not self._monitor_download_stop.is_set():
-                    await recovery.check(history, print)
+                    recovery.kick(history, print)
                 for line in dispatch_log.drain() + unreadable_log.drain():
                     print(line)
                 enabled, baseline = getattr(self, "_monitor_live_throttle_settings", (
@@ -2025,6 +2025,7 @@ class _App:
                     if token is not None:
                         history.release_claim("default", *key, token=token)
             finally:
+                recovery.stop()
                 history.close()
                 if self._monitor_throttle is governor:
                     self._monitor_throttle = None

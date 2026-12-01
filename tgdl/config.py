@@ -310,13 +310,13 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
             raw("MEDIA_CONCURRENCY") or str(Settings.media_concurrency), "MEDIA_CONCURRENCY", 1, 8
         ),
         media_retries=_bounded_int(
-            raw("MEDIA_RETRIES", "2"), "MEDIA_RETRIES", 0, 5
+            raw("MEDIA_RETRIES") or str(Settings.media_retries), "MEDIA_RETRIES", 0, 5
         ),
         chunk_concurrency=_bounded_int(
-            raw("CHUNK_CONCURRENCY", "1"), "CHUNK_CONCURRENCY", 1, 8
+            raw("CHUNK_CONCURRENCY") or str(Settings.chunk_concurrency), "CHUNK_CONCURRENCY", 1, 8
         ),
         media_speed_kib=_bounded_int(
-            raw("MEDIA_SPEED_KIB", "0"), "MEDIA_SPEED_KIB", 0, 1048576
+            raw("MEDIA_SPEED_KIB") or str(Settings.media_speed_kib), "MEDIA_SPEED_KIB", 0, 1048576
         ),
         temp_download_dir=staging_dir,
         session_path=session_path if session_path is not None else SESSION_PATH,

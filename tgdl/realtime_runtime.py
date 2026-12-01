@@ -189,40 +189,26 @@ async def finish_push_timeout(push, slots, client, account, path, started, log):
     if not slots.matches(account, push.item):
         return
 
-    def update(method, **kwargs):
+    def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
-            return method(ledger, account, *key, **kwargs)
+            return ledger.record_realtime_failure(
+                account, *key, epoch=str(push.item.get("realtime_epoch") or ""),
+                started=started, missing=missing, cooldown=wait,
+            )
         finally:
             ledger.close()
-
-    epoch = str(push.item.get("realtime_epoch") or "")
-    claim = asyncio.create_task(asyncio.to_thread(
-        update, DownloadHistory.try_claim, realtime_failure=(epoch, started),
-    ))
-    canceled = False
-    try:
-        token = await asyncio.shield(claim)
-    except asyncio.CancelledError:
-        token = await claim
-        canceled = True
 
     missing = False
     wait = 0
     try:
-        if canceled:
-            raise asyncio.CancelledError
-        if token is not None:
-            missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
+        missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
     except (FloodWaitError, FloodPremiumWaitError) as exc:
         wait = max(60, int(exc.seconds))
         log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {wait} 秒")
     finally:
-        if token is not None:
-            method = (DownloadHistory.finish_unreadable_claim if missing
-                      else DownloadHistory.finish_media_timeout)
-            options = {} if missing else {"cooldown": wait}
-            commit = asyncio.create_task(asyncio.to_thread(update, method, token=token, **options))
+        if slots.matches(account, push.item):
+            commit = asyncio.create_task(asyncio.to_thread(write))
             try:
                 retry = await asyncio.shield(commit)
             except asyncio.CancelledError:
@@ -266,27 +252,50 @@ def start_fresh(ready, slots, account, workers, active):
 
 
 class LocalPublicationRecovery:
-    """Recheck outstanding intents at startup and after expiring claims."""
+    """A single background sweep per dispatch loop, never on its critical path."""
     def __init__(self):
         self._next_check = 0.0
+        self._task = None
 
-    async def check(self, history, log):
+    def kick(self, history, log):
         now = time.monotonic()
-        if now < self._next_check:
+        if now < self._next_check or (self._task is not None and not self._task.done()):
             return
         self._next_check = now + 15
-        try:
-            task = asyncio.create_task(asyncio.to_thread(history.recover_local_realtime_publications))
+        self._task = asyncio.create_task(self._check(history.path, log))
+
+    @staticmethod
+    async def _check(path, log):
+        def work():
+            # Own the connection so shutdown does not wait on a stalled disk.
+            ledger = DownloadHistory(path, busy_timeout_ms=1000)
             try:
-                recovered = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await asyncio.gather(task, return_exceptions=True)
-                raise
-        except sqlite3.Error as exc:
+                return ledger.recover_local_realtime_publications()
+            finally:
+                ledger.close()
+        try:
+            recovered = await asyncio.to_thread(work)
+        except (OSError, sqlite3.Error) as exc:
             log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
             return
         if recovered:
             log(f"[实时下载] 已补记 {len(recovered)} 个已落盘成品，无需重新下载。")
+
+    def stop(self):
+        if self._task is not None:
+            self._task.cancel()
+
+
+async def recover_claimed(history, account, peer, mid, *, token):
+    task = asyncio.create_task(asyncio.to_thread(
+        history.recover_claimed_realtime_media, account, peer, mid, token=token,
+    ))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The dispatcher owns this connection and closes it after active tasks.
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def supervise(*, account_id, slots, ready, get_client, active, finished,

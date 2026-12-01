@@ -505,7 +505,7 @@ def test_first_push_media_timeout_uses_durable_recheck(tmp_path, missing):
             else:
                 await asyncio.gather(attempt("a"), attempt("b"))
             count = 1 if missing else 2
-            assert sends == [99] * count and checks == [99]
+            assert sends == [99] * count and checks == [99] * count
 
             with closing(sqlite3.connect(path)) as db:
                 rounds = db.execute("SELECT rounds, fallback_from FROM media_timeout_retry").fetchall()
@@ -520,5 +520,143 @@ def test_first_push_media_timeout_uses_durable_recheck(tmp_path, missing):
             assert sends == [99] * count
             assert h.try_claim(blocked, PEER, 99) is None
             assert not h.active_claims()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("account", ["default", "secondary"])
+@pytest.mark.parametrize("sweep", [True, False])
+def test_slow_recovery_does_not_block_unrelated_download(tmp_path, monkeypatch, account, sweep):
+    from tests.test_throttle_workers import ORDINARY_JOB
+
+    app, owner, path, env, launch, stop, mod = setup_workers(
+        account, tmp_path, monkeypatch, include_live=True,
+    )
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    with closing(DownloadHistory(path)) as h:
+        h.enqueue_media([ORDINARY_JOB])
+        if not sweep:
+            item = (app._monitored if account == "default" else owner._channels())[-1]
+            item["realtime_epoch"] = "epoch"
+            owner._slots.configure(make_plan([(account, 2, [item])]))
+            h.start_realtime(account, LIVE_JOB.peer_id, "epoch", LIVE_JOB.message_id - 1)
+            h.commit_realtime(account, LIVE_JOB.peer_id, "epoch", LIVE_JOB.message_id, [LIVE_JOB])
+            stage, final = tmp_path / "stage", tmp_path / "final.mp4"
+            stage.write_bytes(b"video")
+
+            def interrupt(src, dst):
+                downloader._publish_noclobber(src, dst)
+                raise sqlite3.OperationalError("interrupted before commit")
+
+            with pytest.raises(sqlite3.OperationalError):
+                h.publish_realtime_media(
+                    LIVE_JOB, account, "epoch", "videos", 5, stage, lambda: final, interrupt,
+                )
+
+    if sweep:
+        def hold_sweep(self):
+            entered.set()
+            assert release.wait(5)
+            return []
+        monkeypatch.setattr(DownloadHistory, "recover_local_realtime_publications", hold_sweep)
+    else:
+        # Isolate the claimed path; the independent batch path is tested separately.
+        monkeypatch.setattr(DownloadHistory, "recover_local_realtime_publications", lambda self: [])
+        original = DownloadHistory._file_identity
+
+        def hold_stat(path):
+            if path == final:
+                entered.set()
+                assert release.wait(5)
+            return original(path)
+        monkeypatch.setattr(DownloadHistory, "_file_identity", staticmethod(hold_stat))
+
+    async def run():
+        downloaded = asyncio.Event()
+
+        async def download(client, message, *args, **kwargs):
+            calls.append(message.id)
+            downloaded.set()
+
+        monkeypatch.setattr(mod, "_download_with_retry", download)
+        task = launch()
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            with closing(DownloadHistory(path, busy_timeout_ms=100)) as queue:
+                queue.start_realtime("other", PEER + 1, "other", 0)
+                assert queue.commit_realtime("other", PEER + 1, "other", 1, []) == (0, 1)
+            await asyncio.wait_for(downloaded.wait(), 3)
+            assert calls == [ORDINARY_JOB.message_id]
+        finally:
+            release.set()
+            stop()
+            await asyncio.wait_for(task, 5)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["saved", "ordinary_error", "timeout"])
+@pytest.mark.parametrize("b_finishes_first", [False, True])
+def test_push_timeout_survives_another_accounts_durable_lease(tmp_path, outcome, b_finishes_first):
+    from tgdl.realtime_runtime import finish_push_timeout
+
+    async def run():
+        path = tmp_path / "ledger"
+        slots = SlotCoordinator()
+        item = row()
+        slots.configure(make_plan([("a", 1, [item])]))
+        durable = asyncio.Event()
+        durable.set()
+        began, recheck = asyncio.Event(), asyncio.Event()
+        logs = []
+
+        class Client:
+            async def get_messages(self, entity, ids):
+                began.set()
+                await recheck.wait()
+                return post(ids)
+
+        job = PendingMedia(PEER, 99, TARGET, "test", "photo", "99")
+        push = FreshPush(item, job, post(99), GROUP, 0, time.monotonic(), durable)
+
+        with closing(DownloadHistory(path)) as h:
+            h.start_realtime("a", PEER, "epoch", 98)
+            h.commit_realtime("a", PEER, "epoch", 99, [job])
+            token = h.try_claim("b", PEER, 99)
+            assert token
+            task = asyncio.create_task(
+                finish_push_timeout(push, slots, Client(), "a", path, time.time(), logs.append)
+            )
+
+            def finish_b():
+                if outcome == "saved":
+                    assert h.mark_claim_saved("b", PEER, 99, "photos", tmp_path / "done.jpg", token=token)
+                elif outcome == "ordinary_error":
+                    assert h.release_claim("b", PEER, 99, token=token, cooldown=60)
+                else:
+                    assert h.finish_media_timeout("b", PEER, 99, token=token).rounds == 1
+
+            try:
+                await asyncio.wait_for(began.wait(), 3)
+                if b_finishes_first:
+                    finish_b()
+                recheck.set()
+                await asyncio.wait_for(task, 3)
+                if not b_finishes_first:
+                    assert h.has_live_claim(PEER, 99)
+                    assert h.begin_media_alternate("b", PEER, 99, token=token)
+                    finish_b()
+            finally:
+                recheck.set()
+                await asyncio.gather(task, return_exceptions=True)
+            with closing(sqlite3.connect(path)) as db:
+                retry = db.execute("SELECT rounds FROM media_timeout_retry").fetchall()
+            if outcome == "saved":
+                assert retry == [] and h.contains(PEER, 99)
+            else:
+                assert retry == [(1,)] and not h.contains(PEER, 99)
+                assert not DownloadHistory.may_start_realtime_push(path, "a", PEER, 99, 5)
+                assert h.try_claim("a", PEER, 99) is None
 
     asyncio.run(run())
