@@ -194,14 +194,13 @@ def test_collision_during_cross_volume_copy_preserves_newly_occupied_path(tmp_pa
     folder = tmp_path / "media"
     occupied = folder / f"{BASE}.mp4"
     monkeypatch.setattr(downloader, "same_volume", lambda source, destination: False)
-    real_sleep = asyncio.sleep
+    real_copy = downloader._copy_staged_media
 
-    async def occupy_while_copying(seconds):
-        if seconds == 0 and not occupied.exists():
-            occupied.write_bytes(b"another process wrote this")
-        await real_sleep(seconds)
+    def occupy_while_copying(source, partial, stop):
+        occupied.write_bytes(b"another process wrote this")
+        real_copy(source, partial, stop)
 
-    monkeypatch.setattr(downloader.asyncio, "sleep", occupy_while_copying)
+    monkeypatch.setattr(downloader, "_copy_staged_media", occupy_while_copying)
     saved, stats, recorded = download_history(folder, Client())
     assert recorded and stats.saved == 1
     assert occupied.read_bytes() == b"another process wrote this"

@@ -7,11 +7,13 @@ on cache pressure.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from tgdl.disk_probe import ensure_directory, read_disk
 from tgdl.temp_cleanup import is_link_or_reparse_point, staging_orphan_bytes, temporary_root
 
 GIB = 1024 ** 3
@@ -33,12 +35,14 @@ class _CacheBudget:
         self._waiters: deque[object] = deque()
         self._roots: set[Path] = set()
         self._owned_directories: set[Path] = set()
+        self._revision = 0
 
-    def _orphan_bytes(self) -> int:
-        """Count leftover temporary files, without double counting this run."""
+    @staticmethod
+    def _orphan_bytes(roots, owned) -> int:
+        """Count leftovers against an immutable snapshot of active staging paths."""
         total = 0
-        scan_roots = set(self._roots)
-        scan_roots.update(temporary_root(parent) for parent in self._roots)
+        scan_roots = set(roots)
+        scan_roots.update(temporary_root(parent) for parent in roots)
         for root in scan_roots:
             try:
                 if is_link_or_reparse_point(root):
@@ -48,14 +52,19 @@ class _CacheBudget:
                 continue
             for folder in candidates:
                 try:
-                    if folder.resolve() not in self._owned_directories:
+                    if folder not in owned:
                         total += staging_orphan_bytes(folder)
                 except OSError:
                     # External cleanup might race with scanning these entries.
                     continue
         return total
 
+    @staticmethod
+    def _measure(directory, roots, owned):
+        return shutil.disk_usage(directory).free, _CacheBudget._orphan_bytes(roots, owned)
+
     async def acquire(self, directory: Path, size: int) -> None:
+        """Reserve against the already canonical staging root, in FIFO order."""
         if size > self.capacity:
             raise CacheFileTooLarge(
                 f"文件大小 {size / GIB:.2f} GiB 超过 SSD 缓存上限 {self.capacity / GIB:.0f} GiB"
@@ -63,16 +72,31 @@ class _CacheBudget:
         ticket = object()
         announced = False
         async with self._condition:
-            self._roots.add(Path(directory).resolve())
+            if directory not in self._roots:
+                self._roots.add(directory)
+                self._revision += 1
             self._waiters.append(ticket)
-            try:
-                while True:
-                    free = shutil.disk_usage(directory).free
-                    # Reservations include in-flight staging files. Counting
-                    # their already allocated bytes twice is conservative.
+        try:
+            while True:
+                async with self._condition:
+                    await self._condition.wait_for(lambda: self._waiters[0] is ticket)
+                    roots = frozenset(self._roots)
+                    owned = frozenset(self._owned_directories)
+                    revision = self._revision
+                # No locks or live sets go to the disk worker. A stuck share
+                # cannot block cancellation, releases, or a different volume.
+                free, orphan = await read_disk(
+                    self._measure, directory, roots, owned,
+                    dedupe=("cache-space", self, directory, revision),
+                )
+                async with self._condition:
+                    # New staging roots or released leases can change the orphan
+                    # total mid-scan; never grant capacity from a stale exclusion.
+                    if revision != self._revision:
+                        continue
                     if (
                         self._waiters[0] is ticket
-                        and self.active_bytes + self._orphan_bytes() + size <= self.capacity
+                        and self.active_bytes + orphan + size <= self.capacity
                         and free >= self.reserve + self.active_bytes + size
                     ):
                         self.active_bytes += size
@@ -91,9 +115,9 @@ class _CacheBudget:
                     try:
                         await asyncio.wait_for(self._condition.wait(), SPACE_POLL_SECONDS)
                     except asyncio.TimeoutError:
-                        # The SSD may have been filled/freed outside this process.
-                        pass
-            finally:
+                        pass  # Disk space may be freed outside the application.
+        finally:
+            async with self._condition:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
                     self._condition.notify_all()
@@ -110,34 +134,47 @@ _budgets: dict[str, _CacheBudget] = {}
 class _Reservation:
     """Track only this file's staging directory, not other active files."""
 
-    def __init__(self, budget: _CacheBudget):
+    def __init__(self, budget: _CacheBudget, root: Path, canonical: Path):
         self.budget = budget
+        self.root = root
+        self.canonical = canonical
         self.owned: set[Path] = set()
 
     def track(self, path: Path) -> None:
-        resolved = Path(path).resolve()
+        # The cache root was checked and the per-file directory just created.
+        # Keep the canonical key without an extra filesystem call on the loop.
+        resolved = self.canonical / Path(os.path.abspath(path)).relative_to(self.root)
         self.owned.add(resolved)
         self.budget._owned_directories.add(resolved)
+        self.budget._revision += 1
 
     def untrack(self) -> None:
-        self.budget._owned_directories.difference_update(self.owned)
+        if self.owned:
+            self.budget._owned_directories.difference_update(self.owned)
+            self.budget._revision += 1
 
 
 def _volume_key(directory: Path) -> str:
-    # On Windows the root identifies the underlying disk; aliases/symlinks
-    # are normalized before taking the root.
-    resolved = directory.resolve()
-    return resolved.anchor.casefold() if resolved.anchor else str(resolved)
+    # Canonical paths keep aliases on the same budget. POSIX mount points
+    # share a lexical root but not necessarily a physical volume.
+    if os.name == "nt":
+        return directory.anchor.casefold() or str(directory)
+    return f"device:{directory.stat().st_dev}"
+
+
+def _staging_identity(directory: Path) -> tuple[Path, str]:
+    canonical = directory.resolve()
+    return canonical, _volume_key(canonical)
 
 
 @asynccontextmanager
 async def staging_reservation(directory: Path, size: int):
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    key = _volume_key(directory)
+    directory = Path(os.path.abspath(directory))
+    await ensure_directory(directory)
+    canonical, key = await read_disk(_staging_identity, directory)
     budget = _budgets.setdefault(key, _CacheBudget())
-    await budget.acquire(directory, size)
-    lease = _Reservation(budget)
+    await budget.acquire(canonical, size)
+    lease = _Reservation(budget, directory, canonical)
     try:
         yield lease
     finally:

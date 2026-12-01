@@ -1361,7 +1361,7 @@ class _App:
     async def _monitor_download_dispatch(self, concurrency: int, retries: int, chunks: int):
         """Consume durable media jobs independently from the channel scanner."""
         from tgdl.downloader import (
-            DownloadLeaseLost, DownloadStats, _download_with_retry, peer_download_folder,
+            DownloadLeaseLost, DownloadStats, _download_with_retry, monitor_download_folder,
             recheck_missing_media,
         )
         from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
@@ -1495,10 +1495,11 @@ class _App:
                         }:
                             cooldown = 3600
                             return
-                        folder = peer_download_folder(
+                        channel_folder = await monitor_download_folder(
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
-                        ) / ("photos" if kind == "photo" else "videos")
+                        )
+                        folder = channel_folder / ("photos" if kind == "photo" else "videos")
                         stats = DownloadStats()
                         path = await _download_with_retry(
                             self.client, message, folder,

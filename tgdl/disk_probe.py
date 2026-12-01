@@ -1,9 +1,10 @@
-"""Isolate cancelable, read-only filesystem checks from the download loop."""
+"""Bound filesystem probes and independent directory setup off the download loop."""
 
 from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
+from functools import partial
 from pathlib import PurePath
 from threading import Lock, Thread
 
@@ -46,8 +47,7 @@ def _observe_result(future):
         future.exception()
 
 
-async def read_disk(read, *args, path=None, dedupe=None):
-    """Share duplicate probes, bound stuck reads per volume, and discard canceled results."""
+async def _run_disk(read, *args, path=None, dedupe=None):
     volume = _volume(args[0] if path is None else path)
     key = (volume, read, args) if dedupe is None else (volume, dedupe)
     while True:
@@ -79,3 +79,42 @@ async def read_disk(read, *args, path=None, dedupe=None):
     except asyncio.CancelledError:
         wrapped.add_done_callback(_observe_result)
         raise
+
+
+async def read_disk(read, *args, path=None, dedupe=None):
+    """Share duplicate read-only probes and discard canceled results."""
+    return await _run_disk(read, *args, path=path, dedupe=dedupe)
+
+
+async def setup_disk_folder(setup, *, root, key):
+    """A canceled waiter may leave an empty folder/binding, never media or download history."""
+    return await _run_disk(setup, path=root, dedupe=("folder-setup", root, key))
+
+
+async def ensure_directory(path):
+    await setup_disk_folder(lambda: path.mkdir(parents=True, exist_ok=True), root=path, key="mkdir")
+
+
+async def finish_file_write(write, *args, on_cancel=None, on_result=None, **kwargs):
+    """Drain an issued working-file mutation before its ownership context can unwind.
+
+    An executor Future (unlike a helper Task) isn't canceled by loop shutdown.
+    Repeated cancellation may notify the worker once, but never releases its
+    staging directory early. Final bookkeeping runs on the event loop.
+    """
+    pending = asyncio.get_running_loop().run_in_executor(None, partial(write, *args, **kwargs))
+    interrupted = None
+    try:
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as exc:
+                if interrupted is None:
+                    interrupted = exc
+                    if on_cancel:
+                        on_cancel()
+        result = pending.result()
+        return on_result(result) if on_result else result
+    finally:
+        if interrupted is not None:
+            raise interrupted

@@ -110,15 +110,14 @@ def test_expired_completed_transfer_cannot_replace_new_attempt(work, account):
 def test_cross_volume_copy_is_fenced_after_awaiting(work, monkeypatch):
     first, later, folder, clock, token, db = work
     monkeypatch.setattr(downloader, "same_volume", lambda source, destination: False)
-    sleep = asyncio.sleep
+    real_copy = downloader._copy_staged_media
     newer = []
 
-    async def takeover_while_copying(delay):
-        if delay == 0 and not newer:
-            newer.append(_handoff(later, clock))
-        await sleep(delay)
+    def takeover_while_copying(source, partial, stop):
+        real_copy(source, partial, stop)
+        newer.append(_handoff(later, clock))
 
-    monkeypatch.setattr(downloader.asyncio, "sleep", takeover_while_copying)
+    monkeypatch.setattr(downloader, "_copy_staged_media", takeover_while_copying)
     with pytest.raises(downloader.DownloadLeaseLost):
         _download(FakeClient(), first, folder, token)
     assert later.owns_claim("B", PEER, MESSAGE, token=newer[0])

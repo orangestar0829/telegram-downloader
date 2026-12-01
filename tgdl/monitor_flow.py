@@ -219,16 +219,10 @@ async def monitor_download_document(
                 for attempt in range(CHUNK_RETRIES + 1):
                     if position >= end:
                         break
-                    stream = client.iter_download(
-                        document, offset=position,
-                        limit=math.ceil((end - position) / REQUEST_BYTES),
-                        chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
-                        file_size=size,
-                    )
+                    stream = None
                     try:
                         with output.open("r+b") as handle:
                             handle.seek(position)
-                            iterator = aiter(stream)
                             while position < end:
                                 await flow.pause.checkpoint()
                                 if lane >= flow.chunks():
@@ -237,6 +231,16 @@ async def monitor_download_document(
                                     break
                                 if before_request is not None:
                                     before_request()
+                                if stream is None:
+                                    # Admission, lane changes and local setup can
+                                    # all stop this attempt before its first fetch.
+                                    stream = client.iter_download(
+                                        document, offset=position,
+                                        limit=math.ceil((end - position) / REQUEST_BYTES),
+                                        chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
+                                        file_size=size,
+                                    )
+                                    iterator = aiter(stream)
                                 try:
                                     block = await asyncio.wait_for(
                                         anext(iterator), timeout=CHUNK_IDLE_TIMEOUT,
@@ -262,9 +266,15 @@ async def monitor_download_document(
                     finally:
                         close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
                         if close is not None:
-                            closing = close()
-                            if inspect.isawaitable(closing):
-                                await closing
+                            try:
+                                closing = close()
+                                if inspect.isawaitable(closing):
+                                    await closing
+                            except AttributeError as exc:
+                                # Telethon 1.46 may be canceled during initial
+                                # sender acquisition, before _sender exists.
+                                if exc.name != "_sender" or exc.obj is not stream:
+                                    raise
                     if handed_off:
                         break
                 if position != end and not handed_off:

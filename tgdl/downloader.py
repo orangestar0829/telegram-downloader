@@ -61,7 +61,7 @@ from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
-from tgdl.disk_probe import read_disk
+from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
@@ -251,6 +251,16 @@ def _publish_noclobber(source: Path, destination: Path) -> None:
                           "without overwriting existing files") from exc
         # Windows rename refuses to replace an existing destination.
         source.rename(destination)
+
+
+def _copy_staged_media(source: Path, destination: Path, stop: threading.Event) -> None:
+    """Copy one staged file; cancellation takes effect between I/O calls."""
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        while not stop.is_set():
+            data = reader.read(4 * 1024 * 1024)
+            if not data or stop.is_set():
+                break
+            writer.write(data)
 
 
 def _publish_media(source: Path, dest_dir: Path, base: str, suffix: str, *,
@@ -458,6 +468,29 @@ def peer_download_folder(download_dir: Path, title: str, entity: object, *,
             if relative is None:
                 db.execute("INSERT INTO folders VALUES (?, ?)", (key, str(folder.relative_to(root))))
         return folder
+
+
+async def monitor_download_folder(root: Path, title: str, entity: object, *,
+                                  account_id: str = "default") -> Path:
+    """Reuse a binding without a writer, or register it independently of any job/lease."""
+    root = Path(root)
+    peer_key = download_peer_key(entity, account_id=account_id)
+
+    def bound_folder():
+        folder = peer_download_folder(root, title, entity, account_id=account_id,
+                                      create=False, bound_only=True)
+        return folder if folder is not None and folder.is_dir() else None
+
+    bound = await read_disk(bound_folder, path=root, dedupe=("bound-folder", root, peer_key))
+    if bound is not None:
+        return bound
+
+    # This touches only the folder namespace. A cancelled job must not send
+    # another request or publish media when the filesystem eventually returns.
+    return await setup_disk_folder(
+        lambda: peer_download_folder(root, title, entity, account_id=account_id),
+        root=root, key=("bind", peer_key),
+    )
 
 
 def unique_path(path: Path) -> Path:
@@ -1022,8 +1055,8 @@ async def _download_one(
                 stats.skipped += 1
                 return None
     if realtime_publish is None:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-    elif is_link_or_reparse_point(dest_dir.parent):
+        await ensure_directory(dest_dir)
+    elif await read_disk(is_link_or_reparse_point, dest_dir.parent):
         raise OSError(f"Refusing to stage in a linked download directory: {dest_dir.parent}")
     started = time.monotonic()
     flood_snapshot = getattr(client, "flood_snapshot", None)
@@ -1046,8 +1079,11 @@ async def _download_one(
                   total=expected_size, force=True)
     ssd_parent = (Path(temp_download_dir).expanduser()
                   if use_chunks and temp_download_dir is not None else None)
-    temp_parent = temporary_root(ssd_parent if ssd_parent is not None else
-                                 dest_dir.parent if realtime_publish is not None else dest_dir, create=True)
+    cache_parent = (ssd_parent if ssd_parent is not None else
+                    dest_dir.parent if realtime_publish is not None else dest_dir)
+    temp_parent = await setup_disk_folder(
+        lambda: temporary_root(cache_parent, create=True), root=cache_parent, key="cache-root",
+    )
     prefix = "tgdl-"
     if realtime_account is not None:
         from hashlib import sha256
@@ -1181,19 +1217,20 @@ async def _download_one(
                             if adopted is not None:
                                 return adopted
 
-                    def publish() -> tuple[Path, bool]:
-                        return _publish_media(
-                            source, dest_dir, base, suffix, verified_size=None if has_claim else verified_size,
-                        )
                     if not has_claim:
-                        return publish()
-                    # The final link/rename and ledger write run without awaits
-                    # under the same SQLite lease fence. A stale attempt cannot
-                    # publish even if ownership changed while copying.
-                    result = await record_claimed(publish)
-                    if result is None:
-                        raise DownloadLeaseLost(f"Monitor lease could not publish message {message.id}")
-                    return result
+                        # The caller owns the temporary payload until an issued write completes.
+                        return await finish_file_write(
+                            _publish_media, source, dest_dir, base, suffix, verified_size=verified_size,
+                        )
+                    from tgdl.history import PendingMedia
+                    from tgdl.realtime_runtime import publish_staged
+
+                    job = PendingMedia(peer_id, message.id, "", "", dest_dir.name, base)
+                    return await publish_staged(
+                        history, job, account_id, dest_dir.name, source, size, dest_dir, suffix,
+                        current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
+                        claim_token=claim_token, on_commit=on_claim_committed,
+                    )
 
                 publish_started = time.monotonic()
                 transfer.emit("正在保存", force=True)
@@ -1213,14 +1250,13 @@ async def _download_one(
                         with own_temporary(Path(publishing)):
                             partial = Path(publishing) / f"data{suffix}"
                             async with _STAGED_PUBLISH_LOCK:
+
                                 require_claim()
-                                with saved_path.open("rb") as source, partial.open("xb") as sink:
-                                    while True:
-                                        data = source.read(4 * 1024 * 1024)
-                                        if not data:
-                                            break
-                                        sink.write(data)
-                                        await asyncio.sleep(0)
+                                stop_copy = threading.Event()
+                                await finish_file_write(
+                                    _copy_staged_media, saved_path, partial, stop_copy,
+                                    on_cancel=stop_copy.set,
+                                )
                             if await read_disk(_regular_media_size, partial) != size:
                                 raise IOError("Staged media copy size mismatch")
                             final_path, published = await publish_ready(partial)

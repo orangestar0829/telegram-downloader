@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import stat
 import time
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tgdl.paths import prepare_data_dir
+from tgdl.temp_cleanup import _lock as lock_file, _unlock as unlock_file
 
 _DEFAULT_BUSY_TIMEOUT_MS = 30_000
 _REALTIME_BUSY_TIMEOUT_MS = 25
@@ -942,14 +944,28 @@ class DownloadHistory:
             return True
 
     @staticmethod
-    def _file_identity(path: Path) -> str | None:
+    def _file_identity(path: Path, *, use_digest: bool = False) -> str | None:
         try:
             st = path.lstat()
         except FileNotFoundError:
             return None
-        if not stat.S_ISREG(st.st_mode) or not st.st_ino or st.st_size <= 0:
+        if (not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or
+                getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             return None
-        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+        if st.st_ino and not use_digest:
+            return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+        # Some Windows/network volumes supply no stable file ID. Do not
+        # downgrade recovery to "same filename/size", or reject all downloads.
+        # This exceptional streaming read is always outside the SQLite writer.
+        digest = hashlib.sha256()
+        read = 0
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                read += len(chunk)
+        if read != st.st_size or path.lstat().st_mtime_ns != st.st_mtime_ns:
+            return None
+        return f"sha256:{read}:{digest.hexdigest()}"
 
     def _replace_realtime_completion_locked(
         self, peer: int, mid: int, kind: str, path: Path, account: str,
@@ -974,11 +990,15 @@ class DownloadHistory:
     def _verify_local_intent(self, intent) -> Path | None:
         path = Path(intent[1])
         try:
-            return path if self._file_identity(path) == intent[2] else None
+            identity = (self._file_identity(path, use_digest=True) if intent[2].startswith("sha256:")
+                        else self._file_identity(path))
+            return path if identity == intent[2] else None
         except OSError:
             return None  # An unavailable save drive is not evidence of completion.
 
     def _commit_verified_intent(self, peer, mid, intent, path, *, claim=None) -> bool:
+        if self.publication_active(intent):
+            return False
         with self._realtime_transaction():
             if self._publication_intent_locked(peer, mid) != intent:
                 return False
@@ -1094,18 +1114,81 @@ class DownloadHistory:
             raise OSError("Real-time publication requires a complete staged file")
         return identity
 
+    def _publisher_marker(self, token: str) -> Path:
+        # Tokens persisted before this guard existed have no live owner.
+        if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+            raise ValueError("Invalid publication token")
+        return self.path.parent / ("." + self.path.name + ".publishing") / token
+
+    @contextmanager
+    def publication_owner(self, token: str):
+        """One crash-released OS lock per *active* publication (not per file ever saved).
+
+        The unique token is locked BEFORE it can appear in SQLite. A reader
+        finding it inactive cannot race a later resurrection of that token.
+        Only our small local ledger directory is touched, not the save drive.
+        """
+        marker = self._publisher_marker(token)
+        marker.parent.mkdir(exist_ok=True)
+        handle = marker.open("xb+")
+        try:
+            with handle:
+                handle.write(b"0")
+                handle.flush()
+                if not lock_file(handle):
+                    raise OSError("Unable to lock new publication token")
+                try:
+                    yield
+                finally:
+                    unlock_file(handle)
+        finally:
+            try:
+                marker.unlink()
+            except (FileNotFoundError, PermissionError):
+                pass
+
+    def publication_active(self, intent) -> bool:
+        if intent is None:
+            return False
+        try:
+            marker = self._publisher_marker(intent[0])
+        except ValueError:
+            return False
+        try:
+            with marker.open("r+b") as probe:
+                if not lock_file(probe):
+                    return True
+                unlock_file(probe)
+        except FileNotFoundError:
+            return False
+        # Reap a marker left by a crashed process. Tokens are never reused.
+        try:
+            marker.unlink()
+        except (FileNotFoundError, PermissionError):
+            pass
+        return False
+
     def finish_realtime_publication_step(
-        self, job: PendingMedia, account: str, epoch: str, kind: str,
+        self, job: PendingMedia, account: str, epoch: str | None, kind: str,
         token: str, source: Path, identity: str, snapshot, *,
         pending_path: Path | None, candidate: Path | None, recovered: Path | None,
         existing: Path | None, publish: Callable[[Path, Path], None],
+        claim_token: str | None = None, defer_commit: bool = False,
     ) -> tuple[str, tuple[Path, bool] | None]:
-        """Compare only SQLite state, then persist intent or perform the final link."""
+        """Fence intent, publish without a SQLite lock, then commit that exact intent."""
         peer, mid = job.peer_id, job.message_id
         intent, _ = snapshot
+
+        def eligible():
+            if claim_token is not None:
+                return self._owns_claim_locked(account, peer, mid, claim_token, time.time())
+            return self.realtime_cursor(account, peer, epoch) is not None
+
+        if intent and intent[0] != token and self.publication_active(intent):
+            return "busy", None
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            if self.realtime_cursor(account, peer, epoch) is None:
+            if not eligible():
                 return "finished", None
             if self.realtime_publication_state(peer, mid) != snapshot:
                 return "changed", None
@@ -1114,20 +1197,37 @@ class DownloadHistory:
                 return "finished", (recovered, False)
             if existing is not None:
                 return "finished", (existing, False)
-            if pending_path is not None:
-                if intent is None or intent[0] != token:
-                    return "finished", None
-                publish(source, pending_path)
-                self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account)
-                return "finished", (pending_path, True)
-            assert candidate is not None
-            self._connection.execute(
-                """INSERT OR REPLACE INTO realtime_publication
-                   (peer_id, message_id, token, account_id, kind, path, identity)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (peer, mid, token, account, kind, str(candidate), identity),
-            )
-            return "prepared", None
+            if pending_path is None:
+                assert candidate is not None
+                self._connection.execute(
+                    """INSERT OR REPLACE INTO realtime_publication
+                       (peer_id, message_id, token, account_id, kind, path, identity)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (peer, mid, token, account, kind, str(candidate), identity),
+                )
+                return "prepared", None
+            if intent is None or intent != (token, str(pending_path), identity, kind, account):
+                return "finished", None
+
+        # The source stays owned by the caller; only this token can publish.
+        # A crash after the no-clobber link/rename leaves enough proof for recovery.
+        publish(source, pending_path)
+
+        if defer_commit:
+            return "linked", None
+        return self.commit_published(job, account, epoch, kind, snapshot, pending_path, claim_token)
+
+    def commit_published(self, job, account, epoch, kind, snapshot, pending_path, claim_token):
+        peer, mid = job.peer_id, job.message_id
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            eligible = (self._owns_claim_locked(account, peer, mid, claim_token, time.time())
+                        if claim_token is not None else self.realtime_cursor(account, peer, epoch) is not None)
+            if not eligible or self.realtime_publication_state(peer, mid) != snapshot:
+                # Do not consume a newer claim or replace a newer ledger entry.
+                return "finished", None
+            self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account)
+            return "finished", (pending_path, True)
 
     def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
                                kind: str, size: int, source: Path,
@@ -1139,22 +1239,22 @@ class DownloadHistory:
         identity = self.publication_source_identity(source, size)
         token = uuid.uuid4().hex
         pending = None
-        while True:
-            snapshot = self.realtime_publication_state(job.peer_id, job.message_id)
-            intent, completed = snapshot
-            recovered = self._verify_local_intent(intent) if intent is not None and intent[0] != token else None
-            existing = self._completed_path(completed[0], size) if completed and recovered is None else None
-            candidate = (select_path().absolute()
-                         if pending is None and recovered is None and existing is None else None)
-            phase, result = self.finish_realtime_publication_step(
-                job, account_id, epoch, kind, token, source, identity, snapshot,
-                pending_path=pending, candidate=candidate, recovered=recovered,
-                existing=existing, publish=publish,
-            )
-            if phase == "finished":
-                return result
-            if phase == "prepared":
-                pending = candidate
+        with self.publication_owner(token):
+            while True:
+                snapshot = self.realtime_publication_state(job.peer_id, job.message_id)
+                intent, completed = snapshot
+                recovered = self._verify_local_intent(intent) if intent and intent[0] != token else None
+                existing = self._completed_path(completed[0], size) if completed and recovered is None else None
+                candidate = (select_path().absolute()
+                             if pending is None and recovered is None and existing is None else None)
+                phase, result = self.finish_realtime_publication_step(
+                    job, account_id, epoch, kind, token, source, identity, snapshot,
+                    pending_path=pending, candidate=candidate, recovered=recovered,
+                    existing=existing, publish=publish,
+                )
+                if phase in ("finished", "busy"):
+                    return result
+                pending = candidate if phase == "prepared" else None
 
     def publish_claimed_media(
         self, peer_id: int, message_id: int, account_id: str, claim_token: str,
@@ -1163,11 +1263,9 @@ class DownloadHistory:
     ) -> tuple[Path, bool] | None:
         """Fence final publication and the attributed DB commit to one attempt.
 
-        The callback does only quick, synchronous filesystem publication or
-        validation, after staging/transfer has already finished. If it raises
-        or declines (None), the claim and job are left unchanged. If SQLite
-        subsequently fails, an already-published complete file can be
-        recovered on retry; filesystem publication is not a SQLite operation.
+        This compatibility callback reports an already validated local path.
+        New staged transfers use a durable intent and finish_realtime_publication_step.
+        If the callback declines or raises, the claim and job stay unchanged.
         """
         while True:
             intent = self.publication_intent(peer_id, message_id)
@@ -1185,6 +1283,8 @@ class DownloadHistory:
         intent, recovered: Path | None, now: float | None = None,
     ) -> tuple[bool, tuple[Path, bool] | None]:
         """Apply a probed snapshot or have the caller retry if the intent changed."""
+        if self.publication_active(intent):
+            return True, None
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             check_time = time.time() if now is None else now
@@ -1197,8 +1297,15 @@ class DownloadHistory:
                     peer_id, message_id, intent[3], recovered, intent[4],
                 )
                 return True, (recovered, False)
-            result = publish()
-            if result is None:
+        result = publish()
+        if result is None:
+            return True, None
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            check_time = time.time() if now is None else now
+            if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, check_time):
+                return True, None
+            if self._publication_intent_locked(peer_id, message_id) != intent:
                 return True, None
             path, _created = result
             self._record_saved_locked(peer_id, message_id, kind, path, account_id)

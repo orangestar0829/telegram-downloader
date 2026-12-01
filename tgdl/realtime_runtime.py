@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass
 
-from tgdl.disk_probe import read_disk
+from tgdl.disk_probe import finish_file_write, read_disk
 from tgdl.history import DownloadHistory, PendingMedia
 
 
@@ -99,6 +99,74 @@ def _publication_lock(path, peer, mid):
     return lock
 
 
+async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
+                         current, epoch=None, claim_token=None, on_commit=None):
+    """Serialize same-message finalization, never Telegram transfers or other DB writers."""
+    from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
+
+    source = source.absolute()
+    identity = await read_disk(ledger.publication_source_identity, source, size)
+    async with _publication_lock(ledger.path, job.peer_id, job.message_id):
+        token = uuid.uuid4().hex
+        pending = None
+        with ledger.publication_owner(token):
+            while True:
+                if not current():
+                    raise DownloadLeaseLost("Publication owner changed")
+                snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
+                intent, completed = snapshot
+                recovered = (await read_disk(ledger._verify_local_intent, intent, path=intent[1],
+                                             dedupe=("intent", intent))
+                             if intent is not None and intent[0] != token else None)
+                existing = (await read_disk(ledger._completed_path, completed[0], size)
+                            if completed is not None and recovered is None else None)
+                candidate = None
+                if pending is None and recovered is None and existing is None:
+                    candidate = (await read_disk(_free_path, folder, job.base, suffix)).absolute()
+
+                def step():
+                    if not current():
+                        return "finished", None
+                    return ledger.finish_realtime_publication_step(
+                        job, account, epoch, kind, token, source, identity, snapshot,
+                        pending_path=pending, candidate=candidate, recovered=recovered,
+                        existing=existing, publish=_publish_noclobber, claim_token=claim_token, defer_commit=True,
+                    )
+
+                if pending is None:
+                    # Only local ledger metadata, no media-volume lookup or write.
+                    phase, result = step()
+                else:
+                    # Only an issued link/rename needs draining: never delete its
+                    # TemporaryDirectory early, even when stopping the monitor.
+                    def commit(outcome):
+                        if outcome[0] == "linked":
+                            outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
+                                                              pending, claim_token)
+                            if outcome[1] is not None and on_commit:
+                                on_commit()
+                        return outcome
+
+                    try:
+                        phase, result = await finish_file_write(step, on_result=commit)
+                    except FileExistsError:
+                        # Someone took the candidate after the probe. No overwrite;
+                        # the next iteration selects a new path and updates the intent.
+                        pending = None
+                        continue
+                if phase == "finished":
+                    if result is None:
+                        raise DownloadLeaseLost("Publication owner changed")
+                    if on_commit and pending is None:
+                        on_commit()
+                    return result
+                if phase == "busy":
+                    # Different loop/process owns the final write. Recheck on
+                    # release, cancel immediately if no longer wanted.
+                    await asyncio.sleep(0.1)
+                pending = candidate if phase == "prepared" else None
+
+
 async def transfer_push(push, *, ready, slots, client, account, path, root, flow,
                         on_saved, on_progress, log):
     """Use the shared transport, validation and timeouts, deferring publication."""
@@ -107,9 +175,10 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         FloodWaitError, FloodPremiumWaitError,
     )
 
+    from tgdl.disk_probe import ensure_directory
     from tgdl.downloader import (
         DownloadLeaseLost, DownloadStats, _download_with_retry, _media_variant,
-        _publish_noclobber, download_target, peer_download_folder,
+        download_target, monitor_download_folder,
     )
 
     job = push.job
@@ -119,69 +188,15 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         await asyncio.wait_for(push.durable.wait(), 20)
         if not slots.matches(account, push.item):
             raise DownloadLeaseLost("Real-time subscription changed")
-        def find_bound_folder():
-            return peer_download_folder(root, job.title, push.entity, account_id=account,
-                                        create=False, bound_only=True)
-
-        folder = await read_disk(find_bound_folder, path=root)
-        if folder is None:
-            # A new folder's index assignment is independent of publishing
-            # the staged media. If canceled, it cannot publish any bytes.
-            folder = await asyncio.to_thread(
-                peer_download_folder, root, job.title, push.entity, account_id=account,
-            )
-        folder /= kind_dir
-        if not await read_disk(folder.is_dir, path=folder):
-            # This setup may leave an empty folder on cancellation but does
-            # not own the staged media or write download history.
-            await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+        folder = (await monitor_download_folder(root, job.title, push.entity, account_id=account)) / kind_dir
+        await ensure_directory(folder)
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
-            source = source.absolute()
-            identity = await read_disk(ledger.publication_source_identity, source, size)
-            # Serialize only same-message finalization, not Telegram transfers.
-            # Otherwise a losing attempt could replace a valid in-flight intent
-            # and then be canceled before either staged file becomes visible.
-            async with _publication_lock(path, job.peer_id, job.message_id):
-                token = uuid.uuid4().hex
-                pending = None
-                while True:
-                    snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
-                    intent, completed = snapshot
-                    recovered = (await read_disk(ledger._verify_local_intent, intent, path=intent[1],
-                                                 dedupe=("intent", intent))
-                                 if intent is not None and intent[0] != token else None)
-                    existing = (await read_disk(ledger._completed_path, completed[0], size)
-                                if completed is not None and recovered is None else None)
-                    candidate = None
-                    if pending is None and recovered is None and existing is None:
-                        candidate = await read_disk(_free_path, folder, job.base, suffix)
-                    if not slots.matches(account, push.item):
-                        raise DownloadLeaseLost("Real-time subscription changed")
-
-                    def write():
-                        if not slots.matches(account, push.item):
-                            return "finished", None
-                        return ledger.finish_realtime_publication_step(
-                            job, account, str(push.item.get("realtime_epoch") or ""), kind_dir,
-                            token, source, identity, snapshot, pending_path=pending,
-                            candidate=candidate, recovered=recovered, existing=existing,
-                            publish=_publish_noclobber,
-                        )
-
-                    task = asyncio.create_task(asyncio.to_thread(write))
-                    try:
-                        phase, result = await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        # Once a fenced write starts, don't remove its source cache.
-                        await asyncio.gather(task, return_exceptions=True)
-                        raise
-                    if phase == "finished":
-                        if result is None:
-                            raise DownloadLeaseLost("Real-time subscription changed")
-                        return result
-                    if phase == "prepared":
-                        pending = candidate
+            return await publish_staged(
+                ledger, job, account, kind_dir, source, size, folder, suffix,
+                current=lambda: slots.matches(account, push.item),
+                epoch=str(push.item.get("realtime_epoch") or ""),
+            )
         finally:
             ledger.close()
 
