@@ -91,7 +91,8 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     )
 
     from tgdl.downloader import (
-        DownloadLeaseLost, DownloadStats, _download_with_retry, _publish_noclobber, peer_download_folder,
+        DownloadLeaseLost, DownloadStats, _download_with_retry, _media_variant,
+        _publish_noclobber, download_target, peer_download_folder,
     )
 
     job = push.job
@@ -142,6 +143,17 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     try:
         if not ready.valid(push):
             return
+        expected_size, _ = _media_variant(download_target(push.message))
+        try:
+            eligible = await asyncio.to_thread(
+                DownloadHistory.may_start_realtime_push, path, account,
+                job.peer_id, job.message_id, expected_size,
+            )
+        except (OSError, sqlite3.Error):
+            # Don't start network work if the persisted cooldown cannot be read.
+            return
+        if not eligible or not ready.valid(push):
+            return
         stats = DownloadStats()
         await _download_with_retry(
             client, push.message, Path(root) / kind_dir, job.base, stats,
@@ -189,7 +201,7 @@ def start_fresh(ready, slots, account, workers, active):
 
 
 async def supervise(*, account_id, slots, ready, get_client, active, finished,
-                    path, log, generation=lambda: None):
+                    path, log, generation=lambda: None, draining=lambda: False):
     # This interval checks only local lifecycle/config; no Telegram polling.
     from tgdl.realtime import RealtimeMonitor
 
@@ -215,21 +227,25 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                 current_generation = generation()
                 current_client = get_client()
                 rows = slots.streams(account_id) if active() else ()
-                if (service is not None and (not rows or current_client is not client
+                keep_draining = not active() and draining()
+                if (service is not None and ((not rows and not keep_draining) or current_client is not client
                                              or current_generation is not previous_generation)):
                     await close()
+                if service is not None and keep_draining:
+                    service.drain()
                 if rows and current_client is not None:
                     if service is None:
                         history = DownloadHistory(path, busy_timeout_ms=25)
                         client, previous_generation = current_client, current_generation
 
                         def current(item, owner_generation=current_generation, owner_client=client):
-                            return (active() and generation() is owner_generation and
+                            return ((active() or draining()) and generation() is owner_generation and
                                     get_client() is owner_client and slots.matches(account_id, item))
 
                         service = RealtimeMonitor(client, history, account_id, log=log,
                                                   is_current=current, on_queued=ready.queued.set,
-                                                  on_push=ready.push)
+                                                  on_push=ready.push, accepting=active,
+                                                  write_guard=slots.realtime_write_guard)
                         ready.service = service
                     service.update(rows)  # idempotent; also detects manual reconnect of this client
                 await asyncio.sleep(0.2)

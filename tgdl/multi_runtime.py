@@ -320,6 +320,12 @@ class AccountMonitorRuntime:
         realtime = item.get("mode") == "realtime"
         label = "实时下载" if realtime else "监控下载"
         try:
+            recovered = history.recover_claimed_realtime_media(self.account.id, peer, mid, token=claim_token)
+            if recovered is not None:
+                if on_claim_committed is not None:
+                    on_claim_committed()
+                self.on_saved(self.account.id, f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
+                return
             # Do not import invites when real-time mode needs to reopen a peer.
             alternate = history.is_media_alternate(peer, mid)
             if realtime or alternate:
@@ -654,7 +660,7 @@ class AccountMonitorRuntime:
                     if not monitoring:
                         for key in burst.preempted | capacity_pauses:
                             if (key not in retiring and (key in active_slots
-                                    or len(active_slots) < governor.effective_workers)):
+                                    or slots.base_in_use(account_id) < governor.effective_workers)):
                                 resume(key, workers)
                         await asyncio.sleep(0.25)
                         continue
@@ -713,7 +719,7 @@ class AccountMonitorRuntime:
                         self.active_count = len(active)
                         self.running_count = len(active_slots)
                         continue
-                    if file_cap < workers and len(active_slots) >= file_cap:
+                    if file_cap < workers and slots.base_in_use(account_id) >= file_cap:
                         if isinstance(live, RealtimeDispatch):
                             await live.wait(0.25)
                         else:
@@ -721,9 +727,9 @@ class AccountMonitorRuntime:
                         continue
                     ready = getattr(self, "_realtime_ready", ())
                     after_peer = last_realtime_peer if file_cap < workers else None
-                    if any(launch(item, job, generation, workers, realtime=True)
+                    if any(launch(item, job, generation, file_cap, realtime=True)
                            for item, job in realtime_candidates(
-                               channels, ready, slots, history, account_id, workers, active, after_peer=after_peer,
+                               channels, ready, slots, history, account_id, file_cap, active, after_peer=after_peer,
                            )):
                         continue
                     overflow = list(realtime_candidates(
@@ -964,7 +970,9 @@ class AccountMonitorRuntime:
                 account_id=self.account.id, slots=self._slots, ready=self._realtime_ready,
                 get_client=lambda: self.client, active=lambda: self.monitoring,
                 # A restart replaces the stop event: old operations retain their generation.
-                generation=lambda: self._monitor_scan_stop, finished=self.stop_event.is_set,
+                generation=lambda: self._monitor_scan_stop,
+                finished=lambda: self.stop_event.is_set() and not self.monitoring_draining,
+                draining=lambda: self.monitoring_draining and not self._cancel_transfers_requested.is_set(),
                 path=self.registry.root / "tgdl_download_history.sqlite3", log=self.log,
             ))
             scan = asyncio.create_task(self._scan_loop())
@@ -999,15 +1007,15 @@ class AccountMonitorRuntime:
             # as available. Explicit cancel can still interrupt the drain.
             self.status = error_status or "正在停止"
             try:
-                if watch is not None:
-                    watch.cancel()
-                    await asyncio.gather(watch, return_exceptions=True)
                 if scan is not None:
                     if not scan.done():
                         scan.cancel()
                     await asyncio.gather(scan, return_exceptions=True)
                 if self._download_task is not None:
                     await asyncio.gather(self._download_task, return_exceptions=True)
+                if watch is not None:
+                    watch.cancel()
+                    await asyncio.gather(watch, return_exceptions=True)
                 if self.client is not None:
                     await self.client.disconnect()
                     self.log("[账号停止] 已断开连接")

@@ -8,7 +8,7 @@ import time
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -344,7 +344,7 @@ class DownloadHistory:
             return queued
 
     @contextmanager
-    def _realtime_transaction(self) -> Iterator[None]:
+    def _realtime_transaction(self, guard=None) -> Iterator[None]:
         # This connection is shared with the ordinary worker. Limit how long
         # new push work can block its loop on another SQLite writer; existing
         # ordinary operations retain their established timeout.
@@ -354,7 +354,9 @@ class DownloadHistory:
             try:
                 with self._connection:
                     self._connection.execute("BEGIN IMMEDIATE")
-                    yield
+                    with guard() if guard is not None else nullcontext():
+                        yield
+                        self._connection.commit()
             finally:
                 self._connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
 
@@ -407,14 +409,18 @@ class DownloadHistory:
 
     def commit_realtime(self, account_id: str, peer_id: int, epoch: str,
                         completed: int, items: list[PendingMedia], *,
-                        observed: set[int] | None = None) -> tuple[int, int | None]:
+                        observed: set[int] | None = None,
+                        guard=None, current: Callable[[], bool] | None = None,
+                        ) -> tuple[int, int | None]:
         """Atomically enqueue and checkpoint a proven history range or push batch.
 
         Out-of-order pushes are durable, but cannot move the cursor past a
         missing predecessor. A different epoch cannot write anything, even
         if its asynchronous task is still unwinding.
         """
-        with self._realtime_transaction():
+        with self._realtime_transaction(guard):
+            if current is not None and not current():
+                return 0, None
             cursor = self.realtime_cursor(account_id, peer_id, epoch)
             if cursor is None or completed <= cursor:
                 return 0, cursor
@@ -599,7 +605,7 @@ class DownloadHistory:
             self._connection.execute(
                 """INSERT INTO account_attempt_backoff(account_id,peer_id,message_id,retry_after)
                    VALUES (?,?,?,?) ON CONFLICT(account_id,peer_id,message_id)
-                   DO UPDATE SET retry_after=excluded.retry_after""",
+                   DO UPDATE SET retry_after=MAX(account_attempt_backoff.retry_after, excluded.retry_after)""",
                 (account_id, peer_id, message_id, now + cooldown),
             )
 
@@ -903,22 +909,59 @@ class DownloadHistory:
             "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?", (peer, mid),
         )
 
-    def _completed_realtime_path_locked(self, peer: int, mid: int, size: int) -> Path | None:
-        row = self._connection.execute(
-            "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
-            (peer, mid),
-        ).fetchone()
-        if row is None or not row[0]:
+    def recover_claimed_realtime_media(self, account: str, peer: int, mid: int, *,
+                                       token: str) -> Path | None:
+        """Recover a completed local publication before resolving its Telegram post."""
+        with self._lock, self._connection:
+            exists = self._connection.execute(
+                "SELECT 1 FROM realtime_publication WHERE peer_id=? AND message_id=?", (peer, mid),
+            ).fetchone()
+            if exists is None:
+                return None
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self._owns_claim_locked(account, peer, mid, token, time.time()):
+                return None
+            return self._recover_realtime_publication_locked(peer, mid)
+
+    @staticmethod
+    def may_start_realtime_push(path: Path, account: str, peer: int, mid: int,
+                                 expected_size: int | None) -> bool:
+        """Read-only eligibility; a busy ledger leaves the durable queue in charge."""
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0.025)) as db:
+            if db.execute(
+                """SELECT 1 FROM account_attempt_backoff
+                   WHERE account_id=? AND peer_id=? AND message_id=? AND retry_after>?""",
+                (account, peer, mid, time.time()),
+            ).fetchone():
+                return False
+            row = db.execute(
+                "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
+                (peer, mid),
+            ).fetchone()
+        return row is None or not DownloadHistory._completed_path(row[0], expected_size)
+
+    @staticmethod
+    def _completed_path(value: str, size: int | None) -> Path | None:
+        if not value:
             return None
-        path = Path(row[0])
+        path = Path(value)
         try:
             stored = path.lstat()
         except FileNotFoundError:
             # A successful download still counts after archival or cleanup.
             return path
-        if stat.S_ISREG(stored.st_mode) and stored.st_size == size > 0:
+        if (stat.S_ISREG(stored.st_mode) and stored.st_size > 0
+                and (size is None or stored.st_size == size)):
             return path
         return None
+
+    def _completed_realtime_path_locked(self, peer: int, mid: int, size: int) -> Path | None:
+        row = self._connection.execute(
+            "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
+            (peer, mid),
+        ).fetchone()
+        return None if row is None else self._completed_path(row[0], size)
 
     def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
                                kind: str, size: int, source: Path,

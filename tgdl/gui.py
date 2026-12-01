@@ -371,23 +371,49 @@ class _App:
 
     # ---------- UI ----------
     def _slot_plan(self, account_id=None, *, rows=None, concurrency=None, extra_slots=None):
-        # All config writes happen on Tk. Validate the complete proposed plan
-        # before publishing it to the file workers; do not validate only the tab
-        # which is currently selected (disabling may transfer ownership).
         registry = self._account_registry
         accounts = []
         extras = {}
+        problems = {}
         for account in registry.accounts():
             selected = account.id == account_id
-            monitors = (rows if selected and rows is not None else
-                        load_channels(registry.monitor_path(account.id)))
+            stored = load_channels(registry.monitor_path(account.id))
+            monitors = rows if selected and rows is not None else stored
             env = read_env_values(registry.env_path(account.id))
-            workers = (concurrency if selected and concurrency is not None else
-                       int(env["media_concurrency"]))
-            extras[account.id] = (extra_slots if selected and extra_slots is not None else
-                                  int(env.get("realtime_extra_slots", "3")))
+            saved_workers = int(env["media_concurrency"])
+            workers = concurrency if selected and concurrency is not None else saved_workers
+            value = extra_slots if selected and extra_slots is not None else env.get("realtime_extra_slots", "3")
+            try:
+                extra = int(value)
+                if not 0 <= extra <= 8:
+                    raise ValueError
+            except (TypeError, ValueError):
+                if selected and extra_slots is not None:
+                    raise ValueError("实时额外槽位必须在 0–8 范围内。") from None
+                # Keep this account's base slots and the other accounts' settings.
+                extra = 0
+                problems[account.id] = str(value)
+            extras[account.id] = extra
+            if selected:
+                def reserved(items):
+                    return sum(r.get("enabled", True) and r.get("mode") == "realtime" for r in items)
+                before = max(0, reserved(stored) - saved_workers)
+                after = max(0, reserved(monitors) - workers)
+                if after > before:
+                    raise ValueError(f"实时频道需要 {reserved(monitors)} 个固定名额，但账号 {account.id} 的文件并发是 {workers}。"
+                                     "请先减少实时频道或手动调高并发；未保存更改。")
             accounts.append((account.id, workers, monitors))
-        return make_plan(accounts, extras=extras, validate_all=False, validate_account=account_id)
+        plan = make_plan(accounts, extras=extras, validate_all=False)
+        previous = getattr(self, "_slot_extra_problems", {})
+        for key, value in problems.items():
+            if previous.get(key) != value:
+                message = "[实时监控] 实时额外槽位设置无效，已临时使用 0。请在下载设置中改为 0–8。"
+                if hasattr(self, "_timestamp_formatter"):
+                    self._log(message, owner_id=key)
+                elif hasattr(self, "log_queue"):
+                    self.log_queue.put(LogChunk(key, f"[账号:{account_identity.label(key)}] {message}\n"))
+        self._slot_extra_problems = problems
+        return plan
 
     def _refresh_slot_plan(self, plan=None) -> None:
         if not hasattr(self, "_slots"):
@@ -691,7 +717,7 @@ class _App:
             side="left", padx=10
         )
         ttk.Label(
-            frame, text="实时监听仅处理新消息及断线补漏；独占 1 个文件下载位。同一频道跨账号只占 1 位。",
+            frame, text="实时监听处理新消息及断线补漏；每个账号的每个实时频道各保留 1 个基础下载位。",
             foreground="#555",
         ).pack(anchor="w", padx=6)
         self._monitor_refresh()
@@ -1307,7 +1333,8 @@ class _App:
             watcher = asyncio.create_task(supervise(
                 account_id="default", slots=control, ready=self._realtime_ready,
                 get_client=lambda: self.client, active=lambda: not stop.is_set(),
-                finished=stop.is_set, path=self._account_registry.root / "tgdl_download_history.sqlite3",
+                finished=lambda: False, draining=stop.is_set,
+                path=self._account_registry.root / "tgdl_download_history.sqlite3",
                 log=lambda message: self._log(message + "\n"),
             ))
         try:
@@ -1412,6 +1439,13 @@ class _App:
                     unreadable_reply = False
                     media_timeout = False
                     try:
+                        recovered = history.recover_claimed_realtime_media(
+                            "default", job.peer_id, job.message_id, token=claim_token,
+                        )
+                        if recovered is not None:
+                            committed.add(claim_token)
+                            self._log_download(f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
+                            return
                         alternate = history.is_media_alternate(job.peer_id, job.message_id)
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
@@ -1615,7 +1649,7 @@ class _App:
                         if key in retiring or not ctl.requested:
                             continue
                         if key not in active_slots:
-                            if file_cap < configured_workers and len(active_slots) >= file_cap:
+                            if file_cap < configured_workers and slots.base_in_use("default") >= file_cap:
                                 continue
                             slot = slots.acquire("default", configured_workers, file_key=key, scheduled_monitor=True)
                             if slot is None:
@@ -1714,15 +1748,15 @@ class _App:
                     last_realtime_peer = key[0]
                     self._monitor_active_transfers = len(active_slots)
                     continue
-                if file_cap < configured_workers and len(running_keys) >= file_cap:
+                if file_cap < configured_workers and slots.base_in_use("default") >= file_cap:
                     await wait_for_work(0.25)
                     continue
                 ready = getattr(self, "_realtime_ready", ())
                 after_peer = last_realtime_peer if file_cap < configured_workers else None
-                if any(launch(item, job, configured_workers, realtime=True)
+                if any(launch(item, job, file_cap, realtime=True)
                        for item, job in realtime_candidates(
                            self._monitored, ready, slots, history, "default",
-                           configured_workers, active, after_peer=after_peer,
+                           file_cap, active, after_peer=after_peer,
                        )):
                     self._monitor_active_transfers = len(active_slots)
                     continue

@@ -1,0 +1,368 @@
+import asyncio, sqlite3, time, threading
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from telethon.errors import FloodWaitError
+from tgdl import gui, multi_runtime, monitor_flow, downloader
+from tgdl.accounts import AccountRegistry
+from tgdl.config import update_env
+from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.monitor import configure_monitor_mode, save_channels
+from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
+from tgdl.realtime_runtime import FreshPush, transfer_push
+from tgdl.slots import SlotCoordinator, make_plan
+from tests.test_realtime_lifecycle import (
+    PEER,
+    TARGET,
+    GROUP,
+    post,
+    OfflineTelegram,
+    ACCOUNT,
+    make_app,
+    eventually,
+    stop_monitor,
+)
+from tests.test_throttle_workers import setup_workers, LIVE_JOB
+
+
+def row(peer=PEER):
+    return dict(
+        peer_id=peer,
+        target=f"@p{peer}",
+        enabled=True,
+        minutes=5,
+        types="photo",
+        mode="realtime",
+        realtime_epoch="epoch",
+    )
+
+
+def test_server_wait_and_late_duplicate(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("tgdl.history.time.time", lambda: now[0])
+    db = tmp_path / "ledger"
+    job = PendingMedia(PEER, 99, TARGET, "test", "photo", "img")
+
+    def expiration():
+        with closing(sqlite3.connect(db)) as con:
+            return con.execute("select retry_after from account_attempt_backoff").fetchone()[0]
+
+    async def scenario():
+        slots = SlotCoordinator()
+        item = row()
+        slots.configure(make_plan([("a", 1, [item])]))
+        calls = []
+
+        class Client(OfflineTelegram):
+            async def download_media(self, message, **opts):
+                calls.append(message.id)
+                if message.id == 99:
+                    raise FloodWaitError(request=None, capture=180)
+                return await super().download_media(message, **opts)
+
+        async def send(mid):
+            j = PendingMedia(PEER, mid, TARGET, "test", "photo", "img")
+            d = asyncio.Event()
+            d.set()
+            push = FreshPush(item, j, post(mid), GROUP, 0, 0, d)
+            await transfer_push(
+                push,
+                ready=SimpleNamespace(valid=lambda _: True),
+                slots=slots,
+                client=Client({}),
+                account="a",
+                path=db,
+                root=tmp_path / "media",
+                flow=MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1),
+                on_saved=lambda *_: None,
+                on_progress=lambda *_: None,
+                log=lambda *_: None,
+            )
+
+        with closing(DownloadHistory(db)) as h:
+            h.start_realtime("a", PEER, "epoch", 98)
+            h.commit_realtime("a", PEER, "epoch", 99, [job])
+            await send(99)
+            first = expiration()
+            now[0] += 1
+            assert h.try_claim("a", PEER, 99) is None
+            await send(99)
+            assert calls == [99]
+            h.defer_realtime_push("a", PEER, 99, 60)
+            assert (first, expiration()) == (1180, 1180)
+            assert h.mark_saved(PEER, 100, "photos", tmp_path / "archived.jpg")
+            await send(100)
+            assert calls == [99]
+            assert not list((tmp_path / "media").rglob("*.jpg"))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("account", ["default", "secondary"])
+def test_committed_file_is_recovered_before_telegram(tmp_path, monkeypatch, account):
+    app, owner, db, env, launch, stop, _ = setup_workers(
+        account, tmp_path, monkeypatch, include_live=True
+    )
+    client = owner.client
+
+    async def missing(_entity, ids):
+        polls.append(ids)
+        return None
+
+    client.get_messages = missing
+    polls = []
+    peer = LIVE_JOB.peer_id
+    mid = LIVE_JOB.message_id
+    live = next(
+        r
+        for r in (app._monitored if account == "default" else owner._channels())
+        if r["peer_id"] == peer
+    )
+    live["realtime_epoch"] = "epoch"
+    slots = owner._slots
+    slots.configure(make_plan([(account, 2, [live])]))
+    staged = tmp_path / "stage"
+    staged.write_bytes(b"photo")
+    final = tmp_path / "complete.mp4"
+    with closing(DownloadHistory(db)) as h:
+        h.start_realtime(account, peer, "epoch", mid - 1)
+        h.commit_realtime(account, peer, "epoch", mid, [LIVE_JOB])
+
+        def interrupt(src, dst):
+            downloader._publish_noclobber(src, dst)
+            raise sqlite3.OperationalError("interrupted before commit")
+
+        with pytest.raises(sqlite3.OperationalError):
+            h.publish_realtime_media(
+                LIVE_JOB, account, "epoch", "videos", 5, staged, lambda: final, interrupt
+            )
+        assert not h.contains(peer, mid)
+
+    async def scenario():
+        app.loop = SimpleNamespace(loop=asyncio.get_running_loop())
+        task = launch()
+        try:
+            for _ in range(100):
+                with closing(DownloadHistory(db)) as h:
+                    if h.contains(peer, mid):
+                        break
+                if task.done():
+                    task.result()
+                await asyncio.sleep(0.02)
+            assert not polls
+        finally:
+            stop()
+            await asyncio.wait_for(task, 4)
+
+    asyncio.run(scenario())
+    with closing(DownloadHistory(db)) as h:
+        assert h.contains(peer, mid)
+        assert final.read_bytes() == b"photo"
+
+
+def test_config_cross_account_effects(tmp_path, monkeypatch):
+    app = object.__new__(gui._App)
+    app._account_registry = reg = AccountRegistry(tmp_path)
+    second = reg.add("test")
+    update_env({"media_concurrency": "1"}, reg.env_path(second.id))
+    rows = [row(i) for i in range(1, 4)]
+    save_channels(rows, reg.monitor_path(second.id))
+    assert len(app._slot_plan().streams[second.id]) == 3
+    app._selected_view_account = lambda: second.id
+    for edit in ([{**rows[0], "enabled": False}, *rows[1:]], rows[1:]):
+        save_channels(rows, reg.monitor_path(second.id))
+        app._save_visible_monitors(edit)
+        assert len(app._slots.streams(second.id)) == 2
+        with pytest.raises(ValueError, match="需要 3 个"):
+            app._save_visible_monitors(rows)
+    update_env({"realtime_extra_slots": "9"}, reg.env_path(second.id))
+    save_channels([row(8)], reg.monitor_path("default"))
+    for account in (None, "default"):
+        plan = app._slot_plan(account)
+        assert plan.extras[second.id] == 0 and plan.extras["default"] == 3
+        assert len(plan.streams["default"]) == 1
+
+
+@pytest.mark.parametrize("account", ["default", "secondary"])
+def test_extra_permit_does_not_stall_durable_job(tmp_path, monkeypatch, account):
+    app, owner, db, env, launch, stop, module = setup_workers(
+        account, tmp_path, monkeypatch, include_live=True
+    )
+    hooks = gui if account == "default" else multi_runtime
+    slots = owner._slots
+    with closing(DownloadHistory(db)) as h:
+        h.start_realtime(account, 200, "epoch", 10)
+        h.commit_realtime(account, 200, "epoch", 11, [LIVE_JOB])
+
+        async def run():
+            gate = asyncio.Event()
+            phase = asyncio.Event()
+            fetch = asyncio.Event()
+            registered = app._monitored if account == "default" else owner._channels()
+            fake_live = next(r for r in registered if r["peer_id"] == 200)
+            slots.configure(make_plan([(account, 2, [fake_live])]))
+
+            class Governor(monitor_flow.MonitorAutoThrottle):
+                @property
+                def effective_workers(self):
+                    return 1
+
+            monkeypatch.setattr(monitor_flow, "MonitorAutoThrottle", Governor)
+            key = (200, 12)
+            granted = False
+
+            def next_push(*_):
+                nonlocal granted
+                if granted:
+                    return
+                base = slots.acquire(account, 1, 200, file_key=(200, 13))
+                assert base
+                extra = slots.acquire(account, 1, 200, file_key=key, extra=True)
+                slots.release(base)
+                assert extra and slots.available(account, 1, 200, file_key=(200, 11))
+                granted = True
+                return (
+                    key,
+                    extra,
+                    SimpleNamespace(
+                        job=PendingMedia(200, 12, "@live", "live", "video", "12"), item=fake_live
+                    ),
+                )
+
+            async def held(*_, **__):
+                phase.set()
+                await gate.wait()
+
+            async def fetch_message(_entity, ids):
+                if ids == 11:
+                    fetch.set()
+                return None
+
+            owner.client.get_messages = fetch_message
+            monkeypatch.setattr(hooks, "start_fresh", next_push)
+            monkeypatch.setattr(hooks, "transfer_push", held)
+            app.loop = SimpleNamespace(loop=asyncio.get_running_loop())
+            task = launch()
+            try:
+                await asyncio.wait_for(phase.wait(), 2)
+                await asyncio.wait_for(fetch.wait(), 2)
+                assert not gate.is_set()
+            finally:
+                gate.set()
+                stop()
+                await asyncio.wait_for(task, 4)
+
+        asyncio.run(run())
+
+
+def test_switch_replays_image_instead_of_advancing_on_stale_writer(tmp_path, monkeypatch):
+    db = tmp_path / "tgdl_download_history.sqlite3"
+    monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(db))
+    started, released, written = threading.Event(), threading.Event(), threading.Event()
+    original = DownloadHistory.commit_realtime
+
+    def commit(self, account, peer, epoch, completed, items, *, observed=None, **options):
+        if completed == 2 and observed == {2} and not items:
+            started.set()
+            assert released.wait(5)
+            result = original(
+                self, account, peer, epoch, completed, items, observed=observed, **options
+            )
+            written.set()
+            return result
+        return original(self, account, peer, epoch, completed, items, observed=observed, **options)
+
+    monkeypatch.setattr(DownloadHistory, "commit_realtime", commit)
+
+    async def run():
+        old = {**row(), "target": TARGET, "types": "video"}
+        new = {**old, "types": "photo"}
+        configure_monitor_mode(new, old, "realtime", [])
+        assert new["realtime_epoch"] == old["realtime_epoch"]
+        c = OfflineTelegram({1: post(1)})
+        app = make_app(tmp_path, c, [old])
+        with closing(DownloadHistory(db)) as h:
+            h.start_realtime(ACCOUNT, PEER, "epoch", 1)
+            task = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+            try:
+                await eventually(lambda: PEER in app._realtime_ready)
+                c.server[2] = post(2)
+                await c.push(2)
+                assert await asyncio.to_thread(started.wait, 3)
+                app._monitored = [new]
+                app._slots.configure(make_plan([(ACCOUNT, 1, [new])]))
+                assert PEER not in app._realtime_ready
+                released.set()
+                assert await asyncio.to_thread(written.wait, 3)
+                await eventually(lambda: PEER in app._realtime_ready)
+                await eventually(lambda: h.contains(PEER, 2))
+                c.server[3] = post(3)
+                await c.push(3)
+                await eventually(lambda: h.contains(PEER, 3))
+                assert c.downloads == [2, 3]
+            finally:
+                released.set()
+                await stop_monitor(app, task)
+
+    asyncio.run(run())
+
+
+def test_graceful_stop_publishes_complete_staged_file(tmp_path, monkeypatch):
+    db = tmp_path / "tgdl_download_history.sqlite3"
+    monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(db))
+    monkeypatch.setenv("TGDL_DATA_DIR", str(tmp_path))
+    entering, release = threading.Event(), threading.Event()
+    original = DownloadHistory.commit_realtime
+
+    def commit(self, account, peer, epoch, completed, items, *, observed=None, **options):
+        if completed == 2:
+            entering.set()
+            assert release.wait(6)
+        return original(self, account, peer, epoch, completed, items, observed=observed, **options)
+
+    monkeypatch.setattr(DownloadHistory, "commit_realtime", commit)
+
+    async def run():
+        r = {**row(), "target": TARGET}
+        staged = []
+
+        class Client(OfflineTelegram):
+            async def download_media(self, message, **opts):
+                path = await super().download_media(message, **opts)
+                staged.append(Path(path))
+                return path
+
+        c = Client({1: post(1)})
+        app = make_app(tmp_path, c, [r])
+        app._monitor_job = None
+        app._monitor_refresh = lambda: None
+        with closing(DownloadHistory(db)) as h:
+            h.start_realtime(ACCOUNT, PEER, "epoch", 1)
+            worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+            await eventually(lambda: PEER in app._realtime_ready)
+            c.server[2] = post(2)
+            await c.push(2)
+            try:
+                await eventually(
+                    lambda: entering.is_set() and len(staged) == 1 and staged[0].is_file()
+                )
+                before = time.monotonic()
+                app._stop_primary_monitor()
+                await eventually(lambda: not c.handlers)
+                c.server[3] = post(3)
+                await c.push(3)
+                release.set()
+                await asyncio.wait_for(worker, 26)
+                elapsed = time.monotonic() - before
+                ids = [x.message_id for x in h.pending_for_target(TARGET)]
+                assert elapsed < 5 and not ids
+                assert not staged[0].exists() and h.contains(PEER, 2)
+                assert len(list(app.settings.download_dir.rglob("*.jpg"))) == 1
+                assert c.downloads == [2]
+            finally:
+                release.set()
+                if not worker.done():
+                    await stop_monitor(app, worker)
+
+    asyncio.run(run())

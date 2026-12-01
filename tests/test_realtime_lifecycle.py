@@ -189,8 +189,9 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             await first.push(51)
             await first.push(53)
             await first.push(53)
-            await eventually(lambda: history.contains(PEER, 53))
-            assert first.downloads == [51, 53]
+            await eventually(lambda: history.contains(PEER, 51) and history.contains(PEER, 53))
+            # Extra lanes run in parallel; preflight I/O may finish in either order.
+            assert sorted(first.downloads) == [51, 53]
             assert not first.lookups, "fresh push must not reread the message by ID"
             assert history.realtime_cursor(ACCOUNT, PEER, epoch) == 51
             first.release_catchup.set()
@@ -262,11 +263,11 @@ def test_live_bytes_reach_cache_while_sqlite_enqueue_is_blocked(tmp_path, monkey
     entered, resume = threading.Event(), threading.Event()
     commit = DownloadHistory.commit_realtime
 
-    def delayed(self, account, peer, epoch, completed, items, *, observed=None):
+    def delayed(self, account, peer, epoch, completed, items, *, observed=None, **options):
         if observed is not None:
             entered.set()
             assert resume.wait(5)
-        return commit(self, account, peer, epoch, completed, items, observed=observed)
+        return commit(self, account, peer, epoch, completed, items, observed=observed, **options)
 
     monkeypatch.setattr(DownloadHistory, "commit_realtime", delayed)
 

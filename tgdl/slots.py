@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
@@ -73,6 +74,17 @@ class SlotCoordinator:
     def configure(self, plan: SlotPlan):
         with self._lock:
             self._plan = plan
+
+    @contextmanager
+    def realtime_write_guard(self):
+        """Serialize configuration publication with the short SQLite commit."""
+        with self._lock:
+            yield
+
+    def base_in_use(self, account_id: str) -> int:
+        with self._lock:
+            return sum(slot.account == account_id and not slot.extra
+                       for slot in self._active.values())
 
     def streams(self, account_id: str) -> tuple[dict, ...]:
         """Read-only snapshot of this account’s independent listeners."""

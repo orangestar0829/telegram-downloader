@@ -126,7 +126,8 @@ class RealtimeMonitor:
                  is_active: Callable[[], bool] | None = None,
                  is_current: Callable[[dict], bool] | None = None,
                  on_queued: Callable[[], None] | None = None,
-                 on_push: Callable | None = None) -> None:
+                 on_push: Callable | None = None,
+                 write_guard=None, accepting: Callable[[], bool] | None = None) -> None:
         self.client = client
         self.history = history
         self.account_id = account_id
@@ -134,11 +135,14 @@ class RealtimeMonitor:
         self.is_active = is_active or (lambda: True)
         self.on_queued = on_queued
         self.on_push = on_push
+        self.write_guard = write_guard
+        self.accepting = accepting or (lambda: True)
         self.is_current = is_current or (lambda item: True)
         self._peers: dict[int, _Subscription] = {}
         self._tasks: set[asyncio.Task] = set()
         self._registered = False
         self._closed = False
+        self._draining = False
         self._disconnected = False
         self._loss_task: asyncio.Task | None = None
         self._handler = self._on_message
@@ -242,6 +246,17 @@ class RealtimeMonitor:
                 sub = self._peers[peer] = _Subscription(config, item)
                 sub.task = self._track(self._run(sub))
 
+    def drain(self) -> None:
+        """Stop listening/catch-up, but let buffered pushes finish their SQLite writes."""
+        if self._draining:
+            return
+        self._draining = True
+        self._unregister()
+        for sub in self._peers.values():
+            if sub.task is not None:
+                sub.task.cancel()
+            self._ensure_flusher(sub)
+
     async def close(self) -> None:
         self.update([])
         self._closed = True
@@ -284,8 +299,12 @@ class RealtimeMonitor:
         if self.on_push is None:
             count, cursor = self.history.commit_realtime(*args, observed=observed)
         else:
+            options = {} if self.write_guard is None else {
+                "guard": self.write_guard,
+                "current": lambda: self._current(sub) and sub.generation == generation,
+            }
             writer = asyncio.create_task(asyncio.to_thread(
-                self.history.commit_realtime, *args, observed=observed,
+                self.history.commit_realtime, *args, observed=observed, **options,
             ))
             try:
                 count, cursor = await asyncio.shield(writer)
@@ -357,6 +376,8 @@ class RealtimeMonitor:
                 sub.change.set()
 
     async def _on_message(self, event) -> None:
+        if not self.accepting():
+            return
         message = event.message
         peer = getattr(message, "peer_id", None)
         if not isinstance(peer, PeerChannel):
