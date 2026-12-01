@@ -715,3 +715,20 @@ def test_switch_and_refresh_show_the_same_status_for_each_account(tmp_path):
     app._refresh_main_account_status()
     assert app.status_var.get() == "登录已失效｜请重新登录"
     assert app._account_status_label.options["foreground"] == "#b62d32"
+
+
+@pytest.mark.parametrize("previous", ["bad", "0", "9"])
+def test_media_settings_can_repair_invalid_saved_concurrency(tmp_path, previous):
+    from tgdl.config import read_env_values
+
+    app, b = _make_app(tmp_path)
+    registry = app._account_registry
+    other = registry.add("Other bad account")
+    update_env({"media_concurrency": "broken"}, registry.env_path(other.id))
+    update_env({"media_concurrency": previous}, registry.env_path(b.id))
+    app._switch_main_account(b.id)
+    app.media_concurrency_var.set("4")
+    app._apply_media_settings()
+    assert read_env_values(registry.env_path(b.id))["media_concurrency"] == "4"
+    assert read_env_values(registry.env_path(other.id))["media_concurrency"] == "broken"
+    assert app._slot_plan().limits["default"] == 2

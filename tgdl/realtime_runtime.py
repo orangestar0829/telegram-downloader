@@ -200,6 +200,30 @@ def start_fresh(ready, slots, account, workers, active):
     return None
 
 
+class LocalPublicationRecovery:
+    """Recheck outstanding intents at startup and after expiring claims."""
+    def __init__(self):
+        self._next_check = 0.0
+
+    async def check(self, history, log):
+        now = time.monotonic()
+        if now < self._next_check:
+            return
+        self._next_check = now + 15
+        try:
+            task = asyncio.create_task(asyncio.to_thread(history.recover_local_realtime_publications))
+            try:
+                recovered = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        except sqlite3.Error as exc:
+            log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
+            return
+        if recovered:
+            log(f"[实时下载] 已补记 {len(recovered)} 个已落盘成品，无需重新下载。")
+
+
 async def supervise(*, account_id, slots, ready, get_client, active, finished,
                     path, log, generation=lambda: None, draining=lambda: False):
     # This interval checks only local lifecycle/config; no Telegram polling.

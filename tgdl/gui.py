@@ -60,7 +60,7 @@ from tgdl.monitor import (
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
-from tgdl.realtime_runtime import RealtimeDispatch, start_fresh, transfer_push
+from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
@@ -380,8 +380,16 @@ class _App:
             stored = load_channels(registry.monitor_path(account.id))
             monitors = rows if selected and rows is not None else stored
             env = read_env_values(registry.env_path(account.id))
-            saved_workers = int(env["media_concurrency"])
-            workers = concurrency if selected and concurrency is not None else saved_workers
+            editing_workers = selected and concurrency is not None
+            try:
+                saved_workers = int(env["media_concurrency"])
+                if not 1 <= saved_workers <= 8:
+                    raise ValueError
+            except (TypeError, ValueError):
+                saved_workers = None
+                if not editing_workers:
+                    problems[account.id, "workers"] = str(env["media_concurrency"])
+            workers = concurrency if editing_workers else (saved_workers or Settings.media_concurrency)
             value = extra_slots if selected and extra_slots is not None else env.get("realtime_extra_slots", "3")
             try:
                 extra = int(value)
@@ -392,27 +400,33 @@ class _App:
                     raise ValueError("实时额外槽位必须在 0–8 范围内。") from None
                 # Keep this account's base slots and the other accounts' settings.
                 extra = 0
-                problems[account.id] = str(value)
+                problems[account.id, "extra"] = str(value)
             extras[account.id] = extra
             if selected:
                 def reserved(items):
                     return sum(r.get("enabled", True) and r.get("mode") == "realtime" for r in items)
-                before = max(0, reserved(stored) - saved_workers)
+                if editing_workers and saved_workers is None:
+                    before = 0  # A repair must produce a valid layout.
+                else:
+                    before = max(0, reserved(stored) - (saved_workers or workers))
                 after = max(0, reserved(monitors) - workers)
                 if after > before:
                     raise ValueError(f"实时频道需要 {reserved(monitors)} 个固定名额，但账号 {account.id} 的文件并发是 {workers}。"
                                      "请先减少实时频道或手动调高并发；未保存更改。")
             accounts.append((account.id, workers, monitors))
         plan = make_plan(accounts, extras=extras, validate_all=False)
-        previous = getattr(self, "_slot_extra_problems", {})
-        for key, value in problems.items():
-            if previous.get(key) != value:
-                message = "[实时监控] 实时额外槽位设置无效，已临时使用 0。请在下载设置中改为 0–8。"
+        previous = getattr(self, "_slot_setting_problems", {})
+        for (key, field), value in problems.items():
+            if previous.get((key, field)) != value:
+                if field == "workers":
+                    message = "[实时监控] 文件并发设置无效，槽位规划暂用默认值。请在下载设置中改为 1–8。"
+                else:
+                    message = "[实时监控] 实时额外槽位设置无效，已临时使用 0。请在下载设置中改为 0–8。"
                 if hasattr(self, "_timestamp_formatter"):
                     self._log(message, owner_id=key)
                 elif hasattr(self, "log_queue"):
                     self.log_queue.put(LogChunk(key, f"[账号:{account_identity.label(key)}] {message}\n"))
-        self._slot_extra_problems = problems
+        self._slot_setting_problems = problems
         return plan
 
     def _refresh_slot_plan(self, plan=None) -> None:
@@ -1561,10 +1575,14 @@ class _App:
                         if token is not None:
                             history.release_claim("default", *key, token=token)
 
+        recovery = LocalPublicationRecovery()
         try:
+            await recovery.check(history, print)
             await self._ensure_client()
             last_lease_refresh = time.monotonic()
             while not self._monitor_download_stop.is_set() or active:
+                if not self._monitor_download_stop.is_set():
+                    await recovery.check(history, print)
                 for line in dispatch_log.drain() + unreadable_log.drain():
                     print(line)
                 enabled, baseline = getattr(self, "_monitor_live_throttle_settings", (

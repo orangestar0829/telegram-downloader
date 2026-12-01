@@ -96,15 +96,34 @@ def test_server_wait_and_late_duplicate(tmp_path, monkeypatch):
             assert calls == [99]
             assert not list((tmp_path / "media").rglob("*.jpg"))
 
+            stopped = PendingMedia(PEER, 101, TARGET, "test", "photo", "101")
+            h.commit_realtime("a", PEER, "epoch", 101, [stopped])
+            for round_number in range(1, 5):
+                token = h.try_claim("a", PEER, 101)
+                result = h.finish_media_timeout("a", PEER, 101, token=token)
+                assert result.rounds == round_number
+                await send(101)
+                assert calls == [99]
+                if result.delay_seconds is not None:
+                    now[0] += result.delay_seconds + 1
+            assert [job.message_id for job in h.stopped_media_downloads()] == [101]
+            assert h.retry_stopped_media(PEER, 101)
+            await send(101)
+            assert calls == [99, 101]
+            assert h.contains(PEER, 101)
+
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("account", ["default", "secondary"])
-def test_committed_file_is_recovered_before_telegram(tmp_path, monkeypatch, account):
+@pytest.mark.parametrize("channel_ready", [True, False])
+def test_committed_file_is_recovered_before_telegram(tmp_path, monkeypatch, account, channel_ready):
     app, owner, db, env, launch, stop, _ = setup_workers(
         account, tmp_path, monkeypatch, include_live=True
     )
     client = owner.client
+    if not channel_ready:
+        owner._realtime_ready = set()
 
     async def missing(_entity, ids):
         polls.append(ids)
@@ -366,3 +385,29 @@ def test_graceful_stop_publishes_complete_staged_file(tmp_path, monkeypatch):
                     await stop_monitor(app, worker)
 
     asyncio.run(run())
+
+
+def test_local_recovery_never_adopts_wrong_file_or_interrupts_live_claim(tmp_path):
+    stage, final = tmp_path / "stage", tmp_path / "final.jpg"
+    stage.write_bytes(b"photo")
+    job = PendingMedia(PEER, 123, TARGET, "test", "photo", "123")
+    with closing(DownloadHistory(tmp_path / "ledger")) as h:
+        h.start_realtime("a", PEER, "epoch", 122)
+        h.commit_realtime("a", PEER, "epoch", 123, [job])
+
+        def interrupt(src, dst):
+            downloader._publish_noclobber(src, dst)
+            raise sqlite3.OperationalError("interrupted before commit")
+
+        with pytest.raises(sqlite3.OperationalError):
+            h.publish_realtime_media(job, "a", "epoch", "photos", 5, stage, lambda: final, interrupt)
+
+        token = h.try_claim("a", PEER, 123)
+        assert token is not None
+        assert not h.recover_local_realtime_publications()
+        assert h.has_live_claim(PEER, 123)
+        h.release_claim("a", PEER, 123, token=token)
+        final.write_bytes(b"incomplete replacement")
+        assert not h.recover_local_realtime_publications()
+        assert not h.contains(PEER, 123)
+        assert final.read_bytes() == b"incomplete replacement"

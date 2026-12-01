@@ -923,6 +923,27 @@ class DownloadHistory:
                 return None
             return self._recover_realtime_publication_locked(peer, mid)
 
+    def recover_local_realtime_publications(self) -> list[tuple[int, int]]:
+        """Reconcile completed publication intents without Telegram or a slot."""
+        with self._lock:
+            candidates = self._connection.execute(
+                "SELECT peer_id, message_id FROM realtime_publication"
+            ).fetchall()
+        recovered = []
+        for peer, mid in candidates:
+            with self._lock, self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                if self._has_live_claim_locked(peer, mid, time.time()):
+                    continue
+                try:
+                    path = self._recover_realtime_publication_locked(peer, mid)
+                except OSError:
+                    # An unavailable save drive is not evidence of completion.
+                    continue
+                if path is not None:
+                    recovered.append((peer, mid))
+        return recovered
+
     @staticmethod
     def may_start_realtime_push(path: Path, account: str, peer: int, mid: int,
                                  expected_size: int | None) -> bool:
@@ -934,6 +955,14 @@ class DownloadHistory:
                    WHERE account_id=? AND peer_id=? AND message_id=? AND retry_after>?""",
                 (account, peer, mid, time.time()),
             ).fetchone():
+                return False
+            if db.execute(
+                """SELECT 1 FROM media_timeout_retry
+                   WHERE peer_id=? AND message_id=?
+                     AND (retry_after IS NULL OR retry_after>?)""",
+                (peer, mid, time.time()),
+            ).fetchone():
+                # The durable queue owns cooldowns and the one alternate attempt.
                 return False
             row = db.execute(
                 "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",

@@ -34,7 +34,7 @@ from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_mon
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
-from tgdl.realtime_runtime import RealtimeDispatch, start_fresh, transfer_push
+from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
 
 
@@ -550,8 +550,11 @@ class AccountMonitorRuntime:
                     if token is not None:
                         history.release_claim(account_id, *key, token=token)
 
+        recovery = LocalPublicationRecovery()
         try:
             while not self.stop_event.is_set() or active:
+                if not self.stop_event.is_set():
+                    await recovery.check(history, self.log)
                 now = time.monotonic()
                 for line in unreadable_log.drain(now=now):
                     self.log(line)
