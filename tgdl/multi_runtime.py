@@ -587,6 +587,8 @@ class AccountMonitorRuntime:
                             history.release_claim(self.account.id, *key, token=token)
                     except Exception as exc:
                         self.log(f"[下载协程异常] {type(exc).__name__}: {exc}")
+                    finally:
+                        slots.finish_suspended(account_id, key)
                 self.active_count = len(active)
                 self.running_count = len(active_slots)
                 generation = self._monitor_scan_stop
@@ -636,14 +638,22 @@ class AccountMonitorRuntime:
                     by_target = {item["target"]: item for item in channels}
                     reserved = slots.reserved_peers()
                     saved_ordinary = slots.ordinary_capacity(account_id, workers)
+                    # A permit already held by the preceding scheduled mode
+                    # finishes even when a live lane takes over this peer.
+                    draining = {key for key in active_slots
+                                if key[0] in reserved and key not in realtime_jobs and key not in retiring}
                     # A yielded file still owns its lease and bytes. Retire it
                     # only when an edit made an ordinary resume impossible.
                     for key in burst.preempted | capacity_pauses:
-                        if key in retiring or not pauses[key].safely_suspended:
+                        if key in retiring or key in draining or not pauses[key].safely_suspended:
                             continue
-                        permit = active_slots.pop(key, None)
+                        permit = active_slots.get(key)
                         if permit is not None:
-                            slots.release(permit)
+                            if not slots.suspend_scheduled(permit):
+                                # A newer plan owns the peer; keep the running permit.
+                                draining.add(key)
+                                continue
+                            active_slots.pop(key)
                             _task, target, began, _token = active[key]
                             occupancy[target] = occupancy.get(target, 0) + max(0, now - began)
                             paused_since[key] = now
@@ -656,6 +666,12 @@ class AccountMonitorRuntime:
                             retiring.add(key)
                             task.cancel()
                             self.log(f"[调度] {target} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
+                    for key in draining:
+                        if pauses[key].requested:
+                            pauses[key].resume()
+                            burst.preempted.discard(key)
+                            capacity_pauses.discard(key)
+                            recovery_files.discard(key)
                     self.running_count = len(active_slots)
                     if not monitoring:
                         for key in burst.preempted | capacity_pauses:
@@ -684,7 +700,7 @@ class AccountMonitorRuntime:
                         )
                         capacity_pauses.update(pause_excess_scheduled(
                             ranked, ordinary_capacity, pauses, burst.preempted,
-                            excluded=staged_jobs | retiring | {k for k in ranked if active[k][3] in committed},
+                            excluded=staged_jobs | retiring | draining | {k for k in ranked if active[k][3] in committed},
                         ))
                     if not ordinary_capacity:
                         recovery_files.update(capacity_pauses)
@@ -751,7 +767,7 @@ class AccountMonitorRuntime:
                         if not slots.available(account_id, file_cap):
                             victims = sorted(
                                 (key for key in active_slots if key not in realtime_jobs
-                                 and key not in retiring and key not in staged_jobs
+                                 and key not in retiring and key not in staged_jobs and key not in draining
                                  and active[key][3] not in committed),
                                 key=lambda key: (
                                     int(by_target.get(active[key][1], {}).get("priority", 0)),
@@ -854,6 +870,8 @@ class AccountMonitorRuntime:
                     if token is not None:
                         history.release_claim(self.account.id, *key, token=token)
             finally:
+                for key in active:
+                    slots.finish_suspended(account_id, key)
                 self.active_count = self.running_count = 0
                 if self._monitor_throttle is governor:
                     self._monitor_throttle = None

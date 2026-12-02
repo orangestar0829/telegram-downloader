@@ -1629,6 +1629,8 @@ class _App:
                             history.release_claim("default", *key, token=token)
                     except Exception as exc:
                         print(f"[监控] 下载任务 {key} 异常：{exc}")
+                    finally:
+                        slots.finish_suspended("default", key)
                 if now_lease - last_lease_refresh >= 30:
                     for key, task in active.items():
                         token = claims[key]
@@ -1647,19 +1649,34 @@ class _App:
                 stopping = self._monitor_download_stop.is_set()
                 reserved = slots.reserved_peers()
                 by_target = {item["target"]: item for item in self._monitored}
+                # Existing scheduled permits keep their files running even
+                # after the same peer's live lane is activated.
+                draining = {key for key in active_slots
+                            if key[0] in reserved and key not in realtime_jobs and key not in retiring}
                 # A paused file normally keeps its durable claim while yielding
                 # its permit. If an edit removed its lane, however, it could
                 # never resume: retire it without deleting the pending row.
                 for key, ctl in pauses.items():
-                    if key in retiring or not ctl.safely_suspended:
+                    if key in retiring or key in draining or not ctl.safely_suspended:
                         continue
-                    release_slot(key)
+                    permit = active_slots.get(key)
+                    if permit is not None:
+                        if not slots.suspend_scheduled(permit):
+                            # The GUI may have published a newer plan since our snapshot.
+                            draining.add(key)
+                            continue
+                        active_slots.pop(key)
                     item = by_target.get(active_target[key])
                     if (saved_ordinary == 0 or item is None
                             or item.get("mode") == "realtime" or key[0] in reserved):
                         retiring.add(key)
                         active[key].cancel()
                         print(f"[调度] {active_target[key]} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
+                for key in draining:
+                    if pauses[key].requested:
+                        pauses[key].resume()
+                        burst.preempted.discard(key)
+                        capacity_pauses.discard(key)
                 if stopping:
                     # Drain already-started files and renew their leases; do
                     # not borrow an idle reservation to resume a paused file.
@@ -1737,7 +1754,7 @@ class _App:
                     ))
                     for key in pause_excess_scheduled(
                         ranked, ordinary_capacity, pauses, burst.preempted,
-                        excluded=staged_jobs | retiring | {k for k in ranked if claims[k] in committed},
+                        excluded=staged_jobs | retiring | draining | {k for k in ranked if claims[k] in committed},
                     ):
                         pause_requested_at.setdefault(key, time.monotonic())
                         if not ordinary_capacity:
@@ -1802,7 +1819,7 @@ class _App:
                     if not slots.available("default", file_cap):
                         victims = sorted(
                             (key for key in ordinary_running if key not in staged_jobs
-                             and key not in retiring and claims[key] not in committed),
+                             and key not in retiring and key not in draining and claims[key] not in committed),
                             key=lambda key: (
                                 int(by_target.get(active_target[key], {}).get("priority", 0)),
                                 active_started[key],
@@ -1864,7 +1881,7 @@ class _App:
                             if key not in retiring and key not in active_slots and ctl.suspended
                             and active_target[key] == item["target"]
                             and (not manual_busy or key in burst.preempted)
-                            and slots.file_available(key)
+                            and slots.file_available(key, resuming="default")
                         ]
                         pending.extend((item, suspended) for suspended in suspended_jobs)
                         if suspended_jobs:
@@ -1909,7 +1926,7 @@ class _App:
                         )
                         victims = [
                             key for key in ordinary_running
-                            if key not in retiring and claims[key] not in committed
+                            if key not in retiring and key not in draining and claims[key] not in committed
                             and pauses[key].in_transfer and not pauses[key].requested
                             and priority_by_target.get(active_target[key], 0) < high_priority
                         ]
@@ -2029,6 +2046,8 @@ class _App:
                     if token is not None:
                         history.release_claim("default", *key, token=token)
             finally:
+                for key in active:
+                    slots.finish_suspended("default", key)
                 recovery.stop()
                 history.close()
                 if self._monitor_throttle is governor:

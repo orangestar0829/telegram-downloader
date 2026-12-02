@@ -118,12 +118,13 @@ def test_workers_never_borrow_realtime_and_schedule_one_live_file_per_peer(
         try:
             old_peer, old_id = await asyncio.wait_for(started.get(), 3)
             assert (old_peer, old_id) == (100, 1)
-            # Through each real worker, not just the coordinator API: an old
-            # scheduled file prevents a second account from racing the cutover.
+            # Check the permit held by each actual worker: the running file
+            # is fenced across accounts, but a different file may go live.
             taking_over = [{**rows[0], "mode": "realtime"}]
             slots.configure(make_plan([(account_id, 2, rows), ("other", 1, taking_over)]))
             assert slots.owns("other", old_peer)
-            assert not slots.available("other", 1, old_peer)
+            assert not slots.available("other", 1, old_peer, file_key=(old_peer, old_id))
+            assert slots.available("other", 1, old_peer, file_key=(old_peer, old_id + 1))
             slots.configure(make_plan([(account_id, 2, rows)]))
             await asyncio.sleep(0.32)
             assert started.empty(), "the idle live lane cannot process any ordinary backlog"

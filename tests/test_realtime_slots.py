@@ -43,16 +43,83 @@ def test_realtime_expands_when_effective_concurrency_is_one():
     assert slots.acquire("a", 1, 10, file_key=(10, 2), extra=True) is None
 
 
-def test_cutover_waits_for_same_peer_scheduled_transfer_on_another_account():
+def test_cutover_blocks_only_the_scheduled_file_across_accounts():
     slots = SlotCoordinator()
-    slots.configure(make_plan([("a", 2, []), ("b", 2, [])]))
-    prior = slots.acquire("b", 2, file_key=(40, 9), scheduled_monitor=True)
+    slots.configure(make_plan([("a", 3, []), ("b", 2, [])]))
+    key = (40, 9)
+    prior = slots.acquire("b", 2, file_key=key, scheduled_monitor=True)
     assert prior is not None
-    slots.configure(make_plan([("a", 2, [row(40)]), ("b", 2, [])]))
-    assert not slots.available("a", 2, 40)
+    slots.configure(make_plan([("a", 3, [row(40)]), ("b", 2, [row(40)])], extras={"a": 1}))
+    assert slots.available("a", 3, 40)
+    assert slots.acquire("a", 3, 40, file_key=key) is None
+    assert slots.acquire("b", 2, 40, file_key=key) is None
+    assert slots.acquire("a", 3, 40, file_key=key, extra=True) is None
     assert slots.acquire("b", 2, file_key=(40, 10), scheduled_monitor=True) is None
+
+    live = slots.acquire("a", 3, 40, file_key=(40, 10))
+    assert live is not None
+    assert slots.acquire("b", 2, 40, file_key=(40, 10)) is not None  # realtime vs realtime preserved
+    assert slots.acquire("a", 3, 40, file_key=key, borrow=True) is None
+    assert slots.acquire("a", 3, 40, file_key=(40, 11), borrow=True) is not None
+    assert slots.acquire("a", 3, 40, file_key=(40, 12), extra=True) is not None
     slots.release(prior)
-    assert slots.available("a", 2, 40)
+    assert slots.acquire("a", 3, 40, file_key=key, borrow=True) is not None
+
+
+def test_cutover_still_counts_a_draining_file_toward_the_same_account_budget():
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("a", 1, [])]))
+    old = slots.acquire("a", 1, file_key=(40, 9), scheduled_monitor=True)
+    assert old is not None
+    slots.configure(make_plan([("a", 1, [row(40)])], extras={"a": 1}))
+    assert slots.acquire("a", 1, 40, file_key=(40, 10)) is None
+    assert slots.acquire("a", 1, 40, file_key=(40, 9), extra=True) is None
+    assert slots.acquire("a", 1, 40, file_key=(40, 10), extra=True) is not None
+    slots.release(old)
+    assert slots.acquire("a", 1, 40, file_key=(40, 9)) is not None
+
+
+def test_scheduled_yield_rechecks_reservation_before_freeing_permit():
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("a", 1, []), ("b", 1, [])]))
+    key = (40, 9)
+    prior = slots.acquire("b", 1, file_key=key, scheduled_monitor=True)
+    assert prior is not None
+    assert 40 not in slots.reserved_peers()  # Scheduler's now-stale snapshot.
+    slots.configure(make_plan([("a", 1, [row(40)]), ("b", 1, [])]))
+    refused = slots.suspend_scheduled(prior)
+    assert slots.base_in_use("b") == 1
+    assert refused is False
+    assert not slots.file_available(key)
+    assert slots.acquire("a", 1, 40, file_key=key) is None
+    slots.release(prior)
+    assert slots.file_available(key)
+
+
+def test_suspended_scheduled_file_keeps_its_fence_without_using_a_slot():
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("a", 1, []), ("b", 1, [])]))
+    key = (40, 9)
+    prior = slots.acquire("b", 1, file_key=key, scheduled_monitor=True)
+    slots.suspend_scheduled(prior)
+    assert slots.base_in_use("b") == 0
+    assert not slots.file_available(key)
+    assert slots.file_available(key, resuming="b")
+    assert slots.acquire("a", 1, file_key=key, scheduled_monitor=True) is None
+    resumed = slots.acquire("b", 1, file_key=key, scheduled_monitor=True)
+    assert resumed is not None
+    slots.suspend_scheduled(resumed)
+
+    slots.configure(make_plan([("a", 1, [row(40)]), ("b", 1, [])]))
+    assert slots.acquire("a", 1, 40, file_key=key) is None
+    assert slots.acquire("b", 1, file_key=key, scheduled_monitor=True) is None
+    other = slots.acquire("a", 1, 40, file_key=(40, 10))
+    assert other is not None
+    slots.release(other)
+    slots.finish_suspended("a", key)  # Only the previous owner can retire the fence.
+    assert slots.acquire("a", 1, 40, file_key=key) is None
+    slots.finish_suspended("b", key)
+    assert slots.acquire("a", 1, 40, file_key=key) is not None
 
 
 def test_reconfigure_does_not_overbook_during_existing_transfers():
