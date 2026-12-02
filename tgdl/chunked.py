@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
+
 REQUEST_BYTES = 512 * 1024
 MIN_CHUNKED_BYTES = 16 * 1024 * 1024
 CHUNK_IDLE_TIMEOUT = 45
@@ -95,9 +97,7 @@ async def download_chunked(
     ranges = byte_ranges(size, parts)
     output = Path(output)
     prepare_started = time.perf_counter()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("wb") as handle:
-        handle.truncate(size)
+    await run_staging_write(prepare_staging_file, output, size, path=output)
     if timings is not None:
         timings["prepare_s"] = time.perf_counter() - prepare_started
 

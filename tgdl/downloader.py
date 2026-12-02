@@ -10,7 +10,7 @@ import tempfile
 import time
 import threading
 import unicodedata
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
 from collections.abc import AsyncIterable
 from collections.abc import Callable, Set
 from datetime import datetime, timezone
@@ -67,7 +67,7 @@ from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
 from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
 from tgdl.temp_cleanup import (
-    PEER_DOWNLOADS_DIR, is_link_or_reparse_point, own_temporary, temporary_root,
+    PEER_DOWNLOADS_DIR, is_link_or_reparse_point, own_temporary, run_staging_write, temporary_root,
 )
 
 PHOTO_TYPES = {"photo"}
@@ -961,6 +961,38 @@ async def download_channel(
     return stats
 
 
+@asynccontextmanager
+async def _owned_staging(parent: Path, prefix: str):
+    """Keep mkdir, marker locking and cleanup off the shared download loop."""
+    # This shared root owns no payload or marker; stop waiting immediately
+    # if canceled even if the drive hasn't returned from root setup.
+    root = await setup_disk_folder(
+        lambda: temporary_root(parent, create=True), root=parent, key="cache-root",
+    )
+    stack = ExitStack()
+    started = False
+
+    def enter():
+        nonlocal started
+        started = True
+        path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=root)))
+        stack.enter_context(own_temporary(path))
+        return path
+
+    try:
+        yield await run_staging_write(enter, path=root)
+    finally:
+        # An unstarted setup can be dropped. If it started, it has drained
+        # and every resource registered by it must now be closed.
+        if started:
+            try:
+                await run_staging_write(stack.close, path=root, must_run=True)
+            except OSError as exc:
+                # A locked temporary file is a cleanup issue, not a reason
+                # to retry a completed download or mask its primary error.
+                print(f"[缓存清理] 暂存目录清理失败：{exc}")
+
+
 async def _download_one(
     client: TelegramClient,
     message: Message,
@@ -996,9 +1028,13 @@ async def _download_one(
         publish: Callable[[], tuple[Path, bool] | None], *,
         existing: tuple[Path, int] | None = None,
     ) -> tuple[Path, bool] | None:
+        from tgdl.realtime_runtime import publication_is_active
+
         assert history is not None and peer_id is not None and account_id and claim_token
         while True:
             intent = history.publication_intent(peer_id, message.id)
+            if intent is not None and await publication_is_active(history, intent):
+                return None
             recovered = (await read_disk(history._verify_local_intent, intent, path=intent[1],
                                            dedupe=("intent", intent))
                          if intent is not None else None)
@@ -1007,7 +1043,7 @@ async def _download_one(
                 return None
             matched, result = history.finish_claimed_publication(
                 peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
-                intent=intent, recovered=recovered,
+                intent=intent, recovered=recovered, inactive_intent=intent,
             )
             if matched:
                 break
@@ -1065,7 +1101,6 @@ async def _download_one(
     rpc_before = rpc_snapshot() if callable(rpc_snapshot) else None
     mode = "普通下载"
     chunk_timings: dict[str, float] = {}
-    publish_seconds = 0.0
     document = chunkable_document(
         target, max(2, chunk_concurrency) if monitor_flow is not None else chunk_concurrency
     )
@@ -1081,9 +1116,6 @@ async def _download_one(
                   if use_chunks and temp_download_dir is not None else None)
     cache_parent = (ssd_parent if ssd_parent is not None else
                     dest_dir.parent if realtime_publish is not None else dest_dir)
-    temp_parent = await setup_disk_folder(
-        lambda: temporary_root(cache_parent, create=True), root=cache_parent, key="cache-root",
-    )
     prefix = "tgdl-"
     if realtime_account is not None:
         from hashlib import sha256
@@ -1094,226 +1126,231 @@ async def _download_one(
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        with tempfile.TemporaryDirectory(prefix=prefix, dir=temp_parent) as temporary:
-            with own_temporary(Path(temporary)):
-                if cache_lease is not None:
-                    cache_lease.track(Path(temporary))
-                media_started = time.monotonic()
-                governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
-                with (
-                    (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
-                    tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
-                ):
-                    def progress(current: int, total: int) -> None:
-                        bar.total = total or bar.total
-                        bar.n = current
-                        bar.refresh()
-                        transfer.emit("下载中", done=current, total=total)
+        async with _owned_staging(cache_parent, prefix) as temporary:
+            require_claim()
+            if cache_lease is not None:
+                cache_lease.track(Path(temporary))
+            media_started = time.monotonic()
+            governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
+            with (
+                (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
+                tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
+            ):
+                def progress(current: int, total: int) -> None:
+                    bar.total = total or bar.total
+                    bar.n = current
+                    bar.refresh()
+                    transfer.emit("下载中", done=current, total=total)
 
-                    last_monitored_bytes = 0
-                    idle = MediaIdle(client) if monitor_flow is not None else None
+                last_monitored_bytes = 0
+                idle = MediaIdle(client) if monitor_flow is not None else None
 
-                    async def monitored_progress(current: int, total: int) -> None:
-                        nonlocal last_monitored_bytes
-                        with idle.local_wait() if idle is not None else nullcontext():
-                            if current > 0 and last_monitored_bytes == 0:
-                                transfer.emit("已收到媒体数据", done=current, total=total)
-                            if monitor_flow is not None:
-                                await monitor_flow.pause.checkpoint()
-                                await monitor_flow.limiter.consume(
-                                    max(0, current - last_monitored_bytes),
-                                    pause=monitor_flow.pause,
-                                )
-                            last_monitored_bytes = current
-                            progress(current, total)
-
-                    async def monitored_direct_download(file: str) -> Path | str | None:
+                async def monitored_progress(current: int, total: int) -> None:
+                    nonlocal last_monitored_bytes
+                    with idle.local_wait() if idle is not None else nullcontext():
+                        if current > 0 and last_monitored_bytes == 0:
+                            transfer.emit("已收到媒体数据", done=current, total=total)
                         if monitor_flow is not None:
-                            monitor_flow.pause.register()
-                        try:
-                            if monitor_flow is not None:
-                                await monitor_flow.pause.checkpoint()
-                            begin_transport()
-                            if idle is not None:
-                                transfer.emit("等待媒体数据", done=0, force=True)
-                                return await idle.run(client.download_media(
-                                    target, file=file, progress_callback=monitored_progress,
-                                ))
-                            return await client.download_media(target, file=file, progress_callback=progress)
-                        finally:
-                            if monitor_flow is not None:
-                                monitor_flow.pause.unregister()
+                            await monitor_flow.pause.checkpoint()
+                            await monitor_flow.limiter.consume(
+                                max(0, current - last_monitored_bytes),
+                                pause=monitor_flow.pause,
+                            )
+                        last_monitored_bytes = current
+                        progress(current, total)
 
-                    if use_chunks and monitor_flow is not None:
-                        chunk_output = Path(temporary) / ("data" + document_suffix(document))
-                        try:
-                            saved = await monitor_download_document(
-                                client, document, chunk_output, monitor_flow,
-                                on_bytes=lambda n: (bar.update(n), transfer.advance(n)),
-                                before_request=begin_transport,
-                            )
-                            mode = "监控动态分块"
-                        except ChunkDownloadStalled as exc:
-                            # Preserve the existing fallback if Telegram never
-                            # completes a window despite bounded retries.
-                            print(f"[监控分块] {base} 请求停顿：{exc}；回退普通下载")
-                            chunk_output.unlink(missing_ok=True)
-                            saved = await monitored_direct_download(
-                                str(Path(temporary) / ("normal" + document_suffix(document)))
-                            )
-                            mode = "监控普通回退"
-                    elif use_chunks:
-                        chunk_output = Path(temporary) / ("data" + document_suffix(document))
-                        try:
-                            saved = await download_chunked(
-                                client, document, chunk_output,
-                                parts=chunk_concurrency, on_bytes=lambda n: (
-                                    bar.update(n), transfer.advance(n)
-                                ),
-                                timings=chunk_timings,
-                                diagnostic_label=f"{dest_dir.parent.name}/{base}",
-                            )
-                        except ChunkDownloadStalled as exc:
-                            chunk_timings.clear()
-                            transfer.emit("普通下载回退", done=0, force=True)
-                            print(f"[分块] {base} 超时/失败: {exc}; 自动退回普通下载")
-                            # The chunked file is preallocated at full size.
-                            # Delete it BEFORE normal fallback, so SSD staging
-                            # never needs space for two full copies of one media.
-                            chunk_output.unlink(missing_ok=True)
-                            saved = await monitored_direct_download(
-                                str(Path(temporary) / ("normal" + document_suffix(document)))
-                            )
-                        else:
-                            mode = f"分块{chunk_concurrency}路"
-                    else:
-                        file = Path(temporary)
-                        if expected_suffix is not None:
-                            file /= "normal" + expected_suffix
-                        saved = await monitored_direct_download(str(file))
-                media_elapsed = max(time.monotonic() - media_started, 0.001)
-                require_claim()
-                if not saved:
-                    stats.failed += 1
-                    transfer.emit("失败", force=True)
-                    return None
-                saved_path = Path(saved)
-                size = await read_disk(_regular_media_size, saved_path)
-                # When the variant has no exact size metadata, use the actual
-                # direct transfer's authoritative callback total if available.
-                transfer_size = expected_size if expected_size is not None else transfer.total or None
-                if size is None or size <= 0:
-                    raise IOError("Telegram download did not produce a non-empty regular file")
-                if transfer_size is not None and size != transfer_size:
-                    raise IOError(f"Telegram media size mismatch: {size} != {transfer_size}")
-                suffix = saved_path.suffix or ".bin"
-                verified_size = (expected_size if skip_existing and expected_suffix
-                                 and suffix.lower() == expected_suffix.lower() else None)
-                async def publish_ready(source: Path) -> tuple[Path, bool]:
-                    if has_claim and verified_size is not None:
-                        existing = await read_disk(_existing_media, dest_dir, base, suffix, verified_size)
-                        if existing is not None:
-                            adopted = await adopt_existing(existing, verified_size)
-                            if adopted is not None:
-                                return adopted
+                async def monitored_direct_download(file: str) -> Path | str | None:
+                    if monitor_flow is not None:
+                        monitor_flow.pause.register()
+                    try:
+                        if monitor_flow is not None:
+                            await monitor_flow.pause.checkpoint()
+                        begin_transport()
+                        if idle is not None:
+                            transfer.emit("等待媒体数据", done=0, force=True)
+                            return await idle.run(client.download_media(
+                                target, file=file, progress_callback=monitored_progress,
+                            ))
+                        return await client.download_media(target, file=file, progress_callback=progress)
+                    finally:
+                        if monitor_flow is not None:
+                            monitor_flow.pause.unregister()
 
-                    if not has_claim:
-                        # The caller owns the temporary payload until an issued write completes.
-                        return await finish_file_write(
-                            _publish_media, source, dest_dir, base, suffix, verified_size=verified_size,
+                if use_chunks and monitor_flow is not None:
+                    chunk_output = Path(temporary) / ("data" + document_suffix(document))
+                    try:
+                        saved = await monitor_download_document(
+                            client, document, chunk_output, monitor_flow,
+                            on_bytes=lambda n: (bar.update(n), transfer.advance(n)),
+                            before_request=begin_transport,
                         )
-                    from tgdl.history import PendingMedia
-                    from tgdl.realtime_runtime import publish_staged
-
-                    job = PendingMedia(peer_id, message.id, "", "", dest_dir.name, base)
-                    return await publish_staged(
-                        history, job, account_id, dest_dir.name, source, size, dest_dir, suffix,
-                        current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
-                        claim_token=claim_token, on_commit=on_claim_committed,
-                    )
-
-                publish_started = time.monotonic()
-                transfer.emit("正在保存", force=True)
-                # Publishing within a volume does not copy media bytes.
-                if realtime_publish is not None:
-                    final_path, published = await realtime_publish(
-                        saved_path, size, suffix,
-                    )
-                elif not await read_disk(same_volume, saved_path, dest_dir, path=dest_dir):
-                    # On cross-volume moves, first copy sequentially to a hidden
-                    # incomplete destination, and publish only after full verification.
-                    # Never interleave large file copies on a mechanical disk:
-                    # one sequential publishing pass at a time.
-                    require_claim()
-                    publish_root = temporary_root(dest_dir, create=True)
-                    with tempfile.TemporaryDirectory(prefix="tgdl-publish-", dir=publish_root) as publishing:
-                        with own_temporary(Path(publishing)):
-                            partial = Path(publishing) / f"data{suffix}"
-                            async with _STAGED_PUBLISH_LOCK:
-
-                                require_claim()
-                                stop_copy = threading.Event()
-                                await finish_file_write(
-                                    _copy_staged_media, saved_path, partial, stop_copy,
-                                    on_cancel=stop_copy.set,
-                                )
-                            if await read_disk(_regular_media_size, partial) != size:
-                                raise IOError("Staged media copy size mismatch")
-                            final_path, published = await publish_ready(partial)
+                        mode = "监控动态分块"
+                    except ChunkDownloadStalled as exc:
+                        # Preserve the existing fallback if Telegram never
+                        # completes a window despite bounded retries.
+                        print(f"[监控分块] {base} 请求停顿：{exc}；回退普通下载")
+                        await run_staging_write(chunk_output.unlink, path=chunk_output, missing_ok=True)
+                        saved = await monitored_direct_download(
+                            str(Path(temporary) / ("normal" + document_suffix(document)))
+                        )
+                        mode = "监控普通回退"
+                elif use_chunks:
+                    chunk_output = Path(temporary) / ("data" + document_suffix(document))
+                    try:
+                        saved = await download_chunked(
+                            client, document, chunk_output,
+                            parts=chunk_concurrency, on_bytes=lambda n: (
+                                bar.update(n), transfer.advance(n)
+                            ),
+                            timings=chunk_timings,
+                            diagnostic_label=f"{dest_dir.parent.name}/{base}",
+                        )
+                    except ChunkDownloadStalled as exc:
+                        chunk_timings.clear()
+                        transfer.emit("普通下载回退", done=0, force=True)
+                        print(f"[分块] {base} 超时/失败: {exc}; 自动退回普通下载")
+                        # The chunked file is preallocated at full size.
+                        # Delete it BEFORE normal fallback, so SSD staging
+                        # never needs space for two full copies of one media.
+                        await run_staging_write(chunk_output.unlink, path=chunk_output, missing_ok=True)
+                        saved = await monitored_direct_download(
+                            str(Path(temporary) / ("normal" + document_suffix(document)))
+                        )
+                    else:
+                        mode = f"分块{chunk_concurrency}路"
                 else:
-                    final_path, published = await publish_ready(saved_path)
+                    file = Path(temporary)
+                    if expected_suffix is not None:
+                        file /= "normal" + expected_suffix
+                    saved = await monitored_direct_download(str(file))
+            media_elapsed = max(time.monotonic() - media_started, 0.001)
+            require_claim()
+            if not saved:
+                stats.failed += 1
+                transfer.emit("失败", force=True)
+                return None
+            saved_path = Path(saved)
+            size = await read_disk(_regular_media_size, saved_path)
+            # When the variant has no exact size metadata, use the actual
+            # direct transfer's authoritative callback total if available.
+            transfer_size = expected_size if expected_size is not None else transfer.total or None
+            if size is None or size <= 0:
+                raise IOError("Telegram download did not produce a non-empty regular file")
+            if transfer_size is not None and size != transfer_size:
+                raise IOError(f"Telegram media size mismatch: {size} != {transfer_size}")
+            suffix = saved_path.suffix or ".bin"
+            verified_size = (expected_size if skip_existing and expected_suffix
+                             and suffix.lower() == expected_suffix.lower() else None)
+            # Log a known outcome before asynchronous staging cleanup. A
+            # stop during cleanup must not erase a committed success from logs.
+            def finish(outcome: tuple[Path, bool]) -> Path | None:
+                final_path, published = outcome
                 publish_seconds = time.monotonic() - publish_started
-                if not has_claim and history is not None and peer_id is not None:
-                    history.mark_saved(peer_id, message.id, dest_dir.name, final_path)
                 if not published:
                     stats.skipped += 1
                     transfer.emit("已跳过", force=True)
                     return None
-    stats.saved += 1
-    transfer.emit("完成", force=True)
-    elapsed = max(time.monotonic() - started, 0.001)
-    size_bytes = size  # The published payload already passed exact-size validation.
-    size_mib = size_bytes / 1048576
-    detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
-              f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"
-              f" | 传输阶段{media_elapsed:.1f}秒，均速{size_mib / media_elapsed:.2f} MiB/s")
-    if flood_before is not None and callable(flood_snapshot):
-        flood_after = flood_snapshot()
-        changes = []
-        for kind in ("FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"):
-            prev = flood_before.get(kind, (0, 0))
-            new = flood_after.get(kind, (0, 0))
-            count, seconds = new[0] - prev[0], new[1] - prev[1]
-            if count:
-                changes.append(f"{kind}={count}次/{seconds}s")
-        if changes:
-            detail += " | 同期全局限流响应：" + "，".join(changes) + "（并发任务可能重叠，非实际总停顿）"
-    if rpc_before is not None and callable(rpc_snapshot):
-        rpc_after = rpc_snapshot()
-        changes = {
-            kind: count - rpc_before.get(kind, 0)
-            for kind, count in rpc_after.items()
-            if count > rpc_before.get(kind, 0)
-        }
-        if changes:
-            total = sum(changes.values())
-            classes = "，".join(f"{kind}={count}" for kind, count in sorted(changes.items()))
-            detail += (
-                f" | 同期全局GetFile RPC异常{total}次（{classes}），"
-                f"名义重试等待约{total * 2}s"
-                "（并发或内部重试可重叠，非实际阻塞时间）"
-            )
-    if chunk_timings:
-        detail += (
-            f" | 文件准备{chunk_timings.get('prepare_s', 0):.2f}秒"
-            f" / 分块传输{chunk_timings.get('transfer_s', 0):.2f}秒"
-            f" / 最终保存{publish_seconds:.2f}秒"
-        )
-    if on_saved is not None:
-        on_saved(detail)
-    else:
-        print(detail)
-    return final_path
+                stats.saved += 1
+                transfer.emit("完成", force=True)
+                elapsed = max(time.monotonic() - started, 0.001)
+                size_bytes = size  # The published payload already passed exact-size validation.
+                size_mib = size_bytes / 1048576
+                detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
+                          f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"
+                          f" | 传输阶段{media_elapsed:.1f}秒，均速{size_mib / media_elapsed:.2f} MiB/s")
+                if flood_before is not None and callable(flood_snapshot):
+                    flood_after = flood_snapshot()
+                    changes = []
+                    for kind in ("FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"):
+                        prev = flood_before.get(kind, (0, 0))
+                        new = flood_after.get(kind, (0, 0))
+                        count, seconds = new[0] - prev[0], new[1] - prev[1]
+                        if count:
+                            changes.append(f"{kind}={count}次/{seconds}s")
+                    if changes:
+                        detail += " | 同期全局限流响应：" + "，".join(changes) + "（并发任务可能重叠，非实际总停顿）"
+                if rpc_before is not None and callable(rpc_snapshot):
+                    rpc_after = rpc_snapshot()
+                    changes = {
+                        kind: count - rpc_before.get(kind, 0)
+                        for kind, count in rpc_after.items()
+                        if count > rpc_before.get(kind, 0)
+                    }
+                    if changes:
+                        total = sum(changes.values())
+                        classes = "，".join(f"{kind}={count}" for kind, count in sorted(changes.items()))
+                        detail += (
+                            f" | 同期全局GetFile RPC异常{total}次（{classes}），"
+                            f"名义重试等待约{total * 2}s"
+                            "（并发或内部重试可重叠，非实际阻塞时间）"
+                        )
+                if chunk_timings:
+                    detail += (
+                        f" | 文件准备{chunk_timings.get('prepare_s', 0):.2f}秒"
+                        f" / 分块传输{chunk_timings.get('transfer_s', 0):.2f}秒"
+                        f" / 最终保存{publish_seconds:.2f}秒"
+                    )
+                if on_saved is not None:
+                    on_saved(detail)
+                else:
+                    print(detail)
+                return final_path
+
+            async def publish_ready(source: Path) -> Path | None:
+                if has_claim and verified_size is not None:
+                    existing = await read_disk(_existing_media, dest_dir, base, suffix, verified_size)
+                    if existing is not None:
+                        adopted = await adopt_existing(existing, verified_size)
+                        if adopted is not None:
+                            return finish(adopted)
+
+                if not has_claim:
+                    def record(outcome):
+                        if history is not None and peer_id is not None:
+                            history.mark_saved(peer_id, message.id, dest_dir.name, outcome[0])
+                        return finish(outcome)
+
+                    return await finish_file_write(
+                        _publish_media, source, dest_dir, base, suffix,
+                        verified_size=verified_size, on_result=record,
+                    )
+                from tgdl.history import PendingMedia
+                from tgdl.realtime_runtime import publish_staged
+
+                job = PendingMedia(peer_id, message.id, "", "", dest_dir.name, base)
+                final_path, published = await publish_staged(
+                    history, job, account_id, dest_dir.name, source, size, dest_dir, suffix,
+                    current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
+                    claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
+                )
+                return final_path if published else None
+
+            publish_started = time.monotonic()
+            transfer.emit("正在保存", force=True)
+            # Publishing within a volume does not copy media bytes.
+            if realtime_publish is not None:
+                final_path, published = await realtime_publish(saved_path, size, suffix, on_outcome=finish)
+                return final_path if published else None
+            elif not await read_disk(same_volume, saved_path, dest_dir, path=dest_dir):
+                # On cross-volume moves, first copy sequentially to a hidden
+                # incomplete destination, and publish only after full verification.
+                # Never interleave large file copies on a mechanical disk:
+                # one sequential publishing pass at a time.
+                require_claim()
+                async with _owned_staging(dest_dir, "tgdl-publish-") as publishing:
+                    partial = publishing / f"data{suffix}"
+                    async with _STAGED_PUBLISH_LOCK:
+                        require_claim()
+                        stop_copy = threading.Event()
+                        await finish_file_write(
+                            _copy_staged_media, saved_path, partial, stop_copy,
+                            on_cancel=stop_copy.set,
+                        )
+                    if await read_disk(_regular_media_size, partial) != size:
+                        raise IOError("Staged media copy size mismatch")
+                    return await publish_ready(partial)
+            else:
+                return await publish_ready(saved_path)
 
 
 async def _download_with_retry(
@@ -1338,6 +1375,14 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
 ) -> Path | None:
+    finalized = False
+
+    def progress(key, label, done, total, state):
+        nonlocal finalized
+        if state in ("完成", "已跳过"):
+            finalized = True
+        on_progress(key, label, done, total, state)
+
     for attempt in range(retries + 1):
         try:
             if monitor_flow is not None and monitor_flow.pause.requested:
@@ -1356,7 +1401,7 @@ async def _download_with_retry(
                 history=history, peer_id=peer_id,
                 on_saved=on_saved,
                 temp_download_dir=temp_download_dir,
-                on_progress=on_progress,
+                on_progress=progress if on_progress is not None else None,
                 monitor_flow=monitor_flow,
                 account_id=account_id,
                 claim_token=claim_token,
@@ -1364,7 +1409,7 @@ async def _download_with_retry(
                 realtime_account=realtime_account,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
-            if on_progress is not None:
+            if on_progress is not None and not finalized:
                 on_progress(f"{peer_id or 0}:{message.id}:{base}",
                             f"{dest_dir.parent.name} / {base}", 0, 0, "已取消")
             raise

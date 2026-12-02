@@ -340,28 +340,30 @@ class RealtimeMonitor:
             while (self._current(sub) and sub.entity is not None
                    and sub.cursor is not None and sub.pushes):
                 mids = tuple(islice(sub.pushes, _PUSH_BATCH_SIZE))
-                observed = {mid for mid in mids if mid > sub.cursor}
-                if observed:
-                    try:
-                        items = [
-                            self._pending(sub, mid, media) for mid in sorted(observed)
-                            if (media := sub.pushes[mid]) is not None
-                        ]
-                        if not await self._commit(sub, max(observed), items, observed=observed):
-                            return
-                    except Exception as exc:
-                        if self._sqlite_busy(exc):
-                            await asyncio.sleep(retry)
-                            retry = min(1.0, retry * 2)
-                            continue  # No progress/eviction while DB is locked.
-                        # Telegram considers these updates delivered. Retry
-                        # from the durable cursor instead of advancing it.
-                        sub.ready = False
-                        sub.entity = None
-                        sub.generation += 1
-                        sub.change.set()
-                        self.log(f"[实时入队异常] {sub.title or sub.config.peer}：{type(exc).__name__}")
+                # Each event passed the cursor check when buffered. A catch-up
+                # commit racing this flush is not proof the event's media was
+                # visible in history. Still persist its exact observed ID.
+                observed = set(mids)
+                try:
+                    items = [
+                        self._pending(sub, mid, media) for mid in sorted(observed)
+                        if (media := sub.pushes[mid]) is not None
+                    ]
+                    if not await self._commit(sub, max(observed), items, observed=observed):
                         return
+                except Exception as exc:
+                    if self._sqlite_busy(exc):
+                        await asyncio.sleep(retry)
+                        retry = min(1.0, retry * 2)
+                        continue  # No progress/eviction while DB is locked.
+                    # Telegram considers these updates delivered. Retry
+                    # from the durable cursor instead of advancing it.
+                    sub.ready = False
+                    sub.entity = None
+                    sub.generation += 1
+                    sub.change.set()
+                    self.log(f"[实时入队异常] {sub.title or sub.config.peer}：{type(exc).__name__}")
+                    return
                 for mid in mids:
                     del sub.pushes[mid]
                     event = sub.push_committed.pop(mid, None)
@@ -428,6 +430,18 @@ class RealtimeMonitor:
         batch: list[PendingMedia] = []
         scanned = 0
         last = lower
+
+        async def checkpoint(end: int) -> bool:
+            # A pushed post can already have disappeared from the fetched
+            # history while its buffered queue write hasn't run yet. Carry it
+            # into the same transaction rather than advancing past its media.
+            if sub.pushes:
+                found = {entry.message_id for entry in batch}
+                batch.extend(self._pending(sub, mid, media)
+                             for mid, media in sub.pushes.items()
+                             if media is not None and lower < mid <= end and mid not in found)
+            return await self._commit(sub, end, batch)
+
         async for message in self.client.iter_messages(
             entity, reverse=True, min_id=lower, max_id=upper + 1,
         ):
@@ -441,7 +455,7 @@ class RealtimeMonitor:
                 batch.append(self._pending(sub, last, media))
             scanned += 1
             if scanned == _CATCH_UP_BATCH:
-                if not await self._commit(sub, last, batch):
+                if not await checkpoint(last):
                     return
                 batch = []
                 scanned = 0
@@ -450,14 +464,15 @@ class RealtimeMonitor:
             # The authoritative, exhausted range proves gaps (deleted or
             # otherwise unavailable posts) without treating event arrival
             # order as a guarantee.
-            await self._commit(sub, upper, batch)
+            await checkpoint(upper)
 
-    async def _refresh(self, sub: _Subscription, generation: int) -> None:
+    async def _refresh(self, sub: _Subscription, generation: int, *, repair_through: int = 0) -> None:
         cfg = sub.config
         entity = await resolve_realtime_peer(self.client, cfg.target, expected_peer_id=cfg.peer)
         if not self._current(sub) or generation != sub.generation:
             return
         sub.title = str(entity.title or cfg.peer)
+        initializing_cursor = sub.cursor is None
         sub.cursor = self.history.realtime_cursor(self.account_id, cfg.peer, cfg.epoch)
         baseline = sub.cursor
         if baseline is None:
@@ -496,9 +511,19 @@ class RealtimeMonitor:
                 self.account_id, cfg.peer, cfg.epoch, baseline,
                 promote_before=upper if cfg.backfill else None, kinds=cfg.types,
             )
+        if initializing_cursor:
+            # Before the first cursor is known, push ingress cannot reject
+            # pre-enrollment IDs. Unlike races with a later repair, these
+            # buffered entries have never passed an authoritative boundary.
+            for mid in tuple(sub.pushes):
+                if mid <= sub.cursor:
+                    del sub.pushes[mid]
         sub.entity = entity
         self._ensure_flusher(sub)
-        await self._read_window(sub, entity, upper, generation)
+        # A witnessed high ID may since have been deleted. Only an exhausted
+        # query through that snapshot (not a stale visible tail alone) closes
+        # the hole. Later pushes above the snapshot get a separate window.
+        await self._read_window(sub, entity, max(upper, repair_through), generation)
         if self._current(sub) and generation == sub.generation:
             sub.ready = True
 
@@ -531,7 +556,7 @@ class RealtimeMonitor:
                         gap_deadline = None
                         if (self._current(sub) and generation == sub.generation
                                 and sub.cursor is not None and sub.highest_event > sub.cursor):
-                            await self._refresh(sub, generation)
+                            await self._refresh(sub, generation, repair_through=sub.highest_event)
                     continue
                 gap_deadline = None
                 await sub.change.wait()

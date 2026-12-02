@@ -6,10 +6,12 @@ import os
 import sqlite3
 import time
 import uuid
+from collections import deque
 from weakref import WeakValueDictionary
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import finish_file_write, read_disk
 from tgdl.history import DownloadHistory, PendingMedia
 
@@ -99,10 +101,23 @@ def _publication_lock(path, peer, mid):
     return lock
 
 
+async def publication_is_active(ledger, intent):
+    return await read_disk(
+        lambda: ledger.publication_active(intent, reap=False), path=ledger.path,
+        dedupe=("publication-owner", ledger.path, intent),
+    )
+
+
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
-                         current, epoch=None, claim_token=None, on_commit=None):
+                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
+
+    def report(outcome):
+        phase, result = outcome
+        if phase == "finished" and result is not None and on_outcome is not None:
+            on_outcome(result)
+        return outcome
 
     source = source.absolute()
     identity = await read_disk(ledger.publication_source_identity, source, size)
@@ -115,6 +130,13 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                     raise DownloadLeaseLost("Publication owner changed")
                 snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
                 intent, completed = snapshot
+                inactive_intent = None
+                if intent is not None and intent[0] != token:
+                    if await publication_is_active(ledger, intent):
+                        # A different loop/process owns this exact intent.
+                        await asyncio.sleep(0.1)
+                        continue
+                    inactive_intent = intent
                 recovered = (await read_disk(ledger._verify_local_intent, intent, path=intent[1],
                                              dedupe=("intent", intent))
                              if intent is not None and intent[0] != token else None)
@@ -130,7 +152,8 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                     return ledger.finish_realtime_publication_step(
                         job, account, epoch, kind, token, source, identity, snapshot,
                         pending_path=pending, candidate=candidate, recovered=recovered,
-                        existing=existing, publish=_publish_noclobber, claim_token=claim_token, defer_commit=True,
+                        existing=existing, publish=_publish_noclobber, claim_token=claim_token,
+                        defer_commit=True, inactive_intent=inactive_intent,
                     )
 
                 if pending is None:
@@ -145,7 +168,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                                                               pending, claim_token)
                             if outcome[1] is not None and on_commit:
                                 on_commit()
-                        return outcome
+                        return report(outcome)
 
                     try:
                         phase, result = await finish_file_write(step, on_result=commit)
@@ -157,8 +180,10 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                 if phase == "finished":
                     if result is None:
                         raise DownloadLeaseLost("Publication owner changed")
-                    if on_commit and pending is None:
-                        on_commit()
+                    if pending is None:
+                        if on_commit:
+                            on_commit()
+                        report((phase, result))
                     return result
                 if phase == "busy":
                     # Different loop/process owns the final write. Recheck on
@@ -184,7 +209,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
 
-    async def publish(source, size, suffix):
+    async def publish(source, size, suffix, *, on_outcome):
         await asyncio.wait_for(push.durable.wait(), 20)
         if not slots.matches(account, push.item):
             raise DownloadLeaseLost("Real-time subscription changed")
@@ -195,7 +220,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             return await publish_staged(
                 ledger, job, account, kind_dir, source, size, folder, suffix,
                 current=lambda: slots.matches(account, push.item),
-                epoch=str(push.item.get("realtime_epoch") or ""),
+                epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=on_outcome,
             )
         finally:
             ledger.close()
@@ -325,46 +350,98 @@ def start_fresh(ready, slots, account, workers, active):
     return None
 
 
+@dataclass
+class _RecoveryVolume:
+    pending: deque = field(default_factory=deque)
+    active: set = field(default_factory=set)
+    workers: set[asyncio.Task] = field(default_factory=set)
+
+
 class LocalPublicationRecovery:
-    """A single background sweep per dispatch loop, never on its critical path."""
+    """Refresh the recovery snapshot independently of slow per-volume workers."""
+    _WORKERS_PER_VOLUME = 2
+
     def __init__(self):
         self._next_check = 0.0
         self._task = None
+        self._volumes: dict[object, _RecoveryVolume] = {}
+        self._stopped = False
 
     def kick(self, history, log):
         now = time.monotonic()
-        if now < self._next_check or (self._task is not None and not self._task.done()):
+        if (self._stopped or now < self._next_check
+                or (self._task is not None and not self._task.done())):
             return
         self._next_check = now + 15
         self._task = asyncio.create_task(self._check(history, log))
 
-    @staticmethod
-    async def _check(history, log):
-        recovered = 0
+    async def _check(self, history, log):
         try:
-            for peer, mid, *fields in history.publication_intents():
-                intent = tuple(fields)
-                verified = await read_disk(history._verify_local_intent, intent, path=intent[1],
-                                           dedupe=("intent", intent))
-                if verified is not None and history._commit_verified_intent(peer, mid, intent, verified):
-                    recovered += 1
+            rows = history.publication_intents()
         except (OSError, sqlite3.Error) as exc:
             log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
-        if recovered:
-            log(f"[实时下载] 已补记 {recovered} 个已落盘成品，无需重新下载。")
+            return
+
+        for state in self._volumes.values():
+            state.pending.clear()
+        for peer, mid, *fields in rows:
+            intent = tuple(fields)
+            try:
+                volume = disk_volume_key(intent[1])
+            except (ValueError, TypeError) as exc:
+                log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
+                continue
+            state = self._volumes.setdefault(volume, _RecoveryVolume())
+            entry = peer, mid, intent
+            if entry not in state.active:
+                state.pending.append(entry)
+        for volume, state in tuple(self._volumes.items()):
+            state.workers.difference_update(task for task in tuple(state.workers) if task.done())
+            available = min(len(state.pending), self._WORKERS_PER_VOLUME - len(state.workers))
+            for _ in range(available):
+                state.workers.add(asyncio.create_task(self._recover_volume(history, state, log)))
+            if not state.workers:
+                del self._volumes[volume]
+
+    async def _recover_volume(self, history, state, log):
+        while not self._stopped and state.pending:
+            entry = state.pending.popleft()
+            peer, mid, intent = entry
+            state.active.add(entry)
+            try:
+                verified = await _probe_recoverable(history, intent)
+                if (not self._stopped and verified is not None
+                        and history._commit_inactive_verified_intent(peer, mid, intent, verified)):
+                    log(f"[实时下载] 已补记 {peer}/{mid} 的已落盘成品，无需重新下载。")
+            except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:
+                # An unavailable volume or a transient item-specific failure
+                # is not evidence to discard its intent, nor to skip others.
+                log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
+            finally:
+                state.active.remove(entry)
 
     def stop(self):
+        self._stopped = True
         if self._task is not None:
             self._task.cancel()
+        for state in self._volumes.values():
+            state.pending.clear()
+            for task in state.workers:
+                task.cancel()
+        self._volumes.clear()
+
+
+async def _probe_recoverable(history, intent):
+    return await read_disk(history._probe_inactive_publication, intent, path=intent[1],
+                           dedupe=("inactive-intent", history.path, intent))
 
 
 async def recover_claimed(history, account, peer, mid, *, token):
     intent = history.publication_intent(peer, mid)
     if intent is None:
         return None
-    verified = await read_disk(history._verify_local_intent, intent, path=intent[1],
-                                           dedupe=("intent", intent))
-    if verified is not None and history._commit_verified_intent(
+    verified = await _probe_recoverable(history, intent)
+    if verified is not None and history._commit_inactive_verified_intent(
         peer, mid, intent, verified, claim=(account, token),
     ):
         return verified

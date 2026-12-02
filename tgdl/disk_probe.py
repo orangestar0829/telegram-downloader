@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
-from functools import partial
 from pathlib import PurePath
 from threading import Lock, Thread
 
@@ -95,24 +94,59 @@ async def ensure_directory(path):
     await setup_disk_folder(lambda: path.mkdir(parents=True, exist_ok=True), root=path, key="mkdir")
 
 
-async def finish_file_write(write, *args, on_cancel=None, on_result=None, **kwargs):
-    """Drain an issued working-file mutation before its ownership context can unwind.
+class _WriteWaiter(asyncio.Future):
+    """Fence a queued worker synchronously when Task.cancel() cancels its waiter."""
 
-    An executor Future (unlike a helper Task) isn't canceled by loop shutdown.
-    Repeated cancellation may notify the worker once, but never releases its
-    staging directory early. Final bookkeeping runs on the event loop.
+    def __init__(self, admission):
+        super().__init__()
+        self.admission = admission
+
+    def cancel(self, msg=None):
+        if not self.done() and self.admission is not None:
+            self.admission.cancel()
+        return super().cancel(msg)
+
+    def wake(self, _pending):
+        if not self.done():
+            self.set_result(None)
+
+
+async def finish_file_write(write, *args, on_cancel=None, on_result=None, must_run=False, executor=None, **kwargs):
+    """Cancel queued media work; drain an active mutation before releasing its stage.
+
+    Set must_run only for cleanup of resources already owned. Such operations
+    must finish even if cancellation arrives while they are still queued.
     """
-    pending = asyncio.get_running_loop().run_in_executor(None, partial(write, *args, **kwargs))
+    # run_in_executor exposes an asyncio Future: cancel() on that wrapper
+    # doesn't tell us whether the underlying worker already started. Arbitrate
+    # worker admission against cancellation using a concurrent Future instead.
+    admission = Future()
+
+    def run():
+        if admission.set_running_or_notify_cancel():
+            return write(*args, **kwargs)
+
+    pending = asyncio.get_running_loop().run_in_executor(executor, run)
+    waiter = _WriteWaiter(None if must_run else admission)
+    pending.add_done_callback(waiter.wake)
     interrupted = None
     try:
         while not pending.done():
             try:
-                await asyncio.shield(pending)
+                if interrupted is None:
+                    await waiter
+                else:
+                    await asyncio.shield(pending)
             except asyncio.CancelledError as exc:
                 if interrupted is None:
                     interrupted = exc
+                    skipped = admission.cancelled()
+                    if skipped:
+                        pending.cancel()  # The gate guarantees run() cannot touch the stage.
                     if on_cancel:
                         on_cancel()
+                    if skipped:
+                        raise
         result = pending.result()
         return on_result(result) if on_result else result
     finally:

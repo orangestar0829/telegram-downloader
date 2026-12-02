@@ -137,6 +137,17 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
 
     async def exercise():
         starts = asyncio.Queue()
+        live_permits = []
+        original_acquire = slots.acquire
+
+        def acquire(*args, **kwargs):
+            token = original_acquire(*args, **kwargs)
+            key = kwargs.get("file_key")
+            if token is not None and key is not None and key[0] == 200:
+                live_permits.append((key[1], kwargs.get("borrow", False)))
+            return token
+
+        monkeypatch.setattr(slots, "acquire", acquire)
         low_at_checkpoint, low_resumed, low_finish = (asyncio.Event() for _ in range(3))
         last_live = 14 if ordinary == "sustained" else 11
         live_finish = {mid: asyncio.Event() for mid in range(10, last_live + 1)}
@@ -186,7 +197,9 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
                 PendingMedia(200, mid, "@live", "live", "photo", str(mid))
                 for mid in live_finish
             ]) == (len(live_finish), last_live)
-            assert await asyncio.wait_for(starts.get(), 5) == (200, 10)
+            first_live = await asyncio.wait_for(starts.get(), 5)
+            if ordinary not in {"free", "idle"}:
+                assert first_live == (200, 10)
             if interruptible:
                 assert await asyncio.wait_for(evaluated_victims.get(), 5) == ([(100, 1)], (100, 1))
                 assert starts.empty()
@@ -203,7 +216,11 @@ def test_realtime_borrows_only_a_safe_ordinary_slot(tmp_path, monkeypatch, accou
                 else:
                     slots.release(manual)
                     manual = None
-            assert await asyncio.wait_for(starts.get(), 5) == (200, 11)
+            second_live = await asyncio.wait_for(starts.get(), 5)
+            # With two free permits, independent cache setup can finish in
+            # either order. Admission must still use the dedicated lane first.
+            assert {first_live, second_live} == {(200, 10), (200, 11)}
+            assert live_permits[:2] == [(10, False), (11, True)]
             assert not live_finish[10].is_set()  # dedicated and borrowed really overlap
             if interruptible:
                 assert not low_resumed.is_set()

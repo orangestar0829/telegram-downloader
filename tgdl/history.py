@@ -428,14 +428,18 @@ class DownloadHistory:
             if current is not None and not current():
                 return 0, None
             cursor = self.realtime_cursor(account_id, peer_id, epoch)
-            if cursor is None or completed <= cursor:
+            if cursor is None or (observed is None and completed <= cursor):
                 return 0, cursor
             changed = 0
             for item in items:
                 if item.peer_id != peer_id or not 0 < item.message_id <= completed:
                     raise ValueError("Real-time queue item does not match its cursor")
-                if item.message_id <= cursor:
+                if item.message_id <= cursor and (observed is None or item.message_id not in observed):
                     continue
+                # A concurrent history scan can reach this ID even if its
+                # already-buffered push was not visible in that scan. The
+                # exact observed push may still enqueue idempotently without
+                # moving the cursor backward or changing retry state.
                 self._enqueue(item)
                 changed += self._connection.execute(
                     """UPDATE pending_media SET realtime=1,
@@ -999,6 +1003,19 @@ class DownloadHistory:
     def _commit_verified_intent(self, peer, mid, intent, path, *, claim=None) -> bool:
         if self.publication_active(intent):
             return False
+        return self._commit_inactive_verified_intent(peer, mid, intent, path, claim=claim)
+
+    def _probe_inactive_publication(self, intent) -> Path | None:
+        """Verify media and its owner off-loop; reap only an inactive marker."""
+        verified = self._verify_local_intent(intent)
+        if verified is None or self.publication_active(intent):
+            return None
+        return verified
+
+    def _commit_inactive_verified_intent(self, peer, mid, intent, path, *, claim=None) -> bool:
+        # The token was locked before it could appear in SQLite and is never
+        # reused. A publisher found inactive cannot become active again for
+        # this token; a replacement always has to pass the exact-row check.
         with self._realtime_transaction():
             if self._publication_intent_locked(peer, mid) != intent:
                 return False
@@ -1147,7 +1164,7 @@ class DownloadHistory:
             except (FileNotFoundError, PermissionError):
                 pass
 
-    def publication_active(self, intent) -> bool:
+    def publication_active(self, intent, *, reap=True) -> bool:
         if intent is None:
             return False
         try:
@@ -1161,11 +1178,13 @@ class DownloadHistory:
                 unlock_file(probe)
         except FileNotFoundError:
             return False
+        if not reap:
+            return False
         # Reap a marker left by a crashed process. Tokens are never reused.
         try:
             marker.unlink()
-        except (FileNotFoundError, PermissionError):
-            pass
+        except OSError:
+            pass  # Reaping is best-effort; owner inactivity is already proven.
         return False
 
     def finish_realtime_publication_step(
@@ -1173,7 +1192,7 @@ class DownloadHistory:
         token: str, source: Path, identity: str, snapshot, *,
         pending_path: Path | None, candidate: Path | None, recovered: Path | None,
         existing: Path | None, publish: Callable[[Path, Path], None],
-        claim_token: str | None = None, defer_commit: bool = False,
+        claim_token: str | None = None, defer_commit: bool = False, inactive_intent=None,
     ) -> tuple[str, tuple[Path, bool] | None]:
         """Fence intent, publish without a SQLite lock, then commit that exact intent."""
         peer, mid = job.peer_id, job.message_id
@@ -1184,7 +1203,10 @@ class DownloadHistory:
                 return self._owns_claim_locked(account, peer, mid, claim_token, time.time())
             return self.realtime_cursor(account, peer, epoch) is not None
 
-        if intent and intent[0] != token and self.publication_active(intent):
+        # Async callers may check the owner off-loop. Honor that proof only
+        # for the exact snapshot; a newly published token must be checked.
+        if (intent and intent[0] != token and intent != inactive_intent
+                and self.publication_active(intent)):
             return "busy", None
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1280,10 +1302,11 @@ class DownloadHistory:
     def finish_claimed_publication(
         self, peer_id: int, message_id: int, account_id: str, claim_token: str,
         kind: str, publish: Callable[[], tuple[Path, bool] | None], *,
-        intent, recovered: Path | None, now: float | None = None,
+        intent, recovered: Path | None, now: float | None = None, inactive_intent=None,
     ) -> tuple[bool, tuple[Path, bool] | None]:
         """Apply a probed snapshot or have the caller retry if the intent changed."""
-        if self.publication_active(intent):
+        if (intent is not None and intent != inactive_intent
+                and self.publication_active(intent)):
             return True, None
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")

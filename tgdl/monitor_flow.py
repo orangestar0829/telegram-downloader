@@ -19,6 +19,7 @@ from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
 )
+from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 
 WINDOW_BYTES = 8 * REQUEST_BYTES
 
@@ -180,9 +181,7 @@ async def monitor_download_document(
     if size <= 0:
         raise ValueError("Document size must be positive")
     output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("wb") as handle:
-        handle.truncate(size)
+    await run_staging_write(prepare_staging_file, output, size, path=output)
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
