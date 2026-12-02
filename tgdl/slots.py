@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
 
@@ -14,6 +14,7 @@ class SlotPlan:
     limits: dict[str, int]
     streams: dict[str, tuple[dict, ...]]
     extras: dict[str, int]
+    paused: dict[str, tuple[dict, ...]] = field(default_factory=dict)
 
 
 def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
@@ -25,10 +26,12 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
     owners: dict[int, str] = {}
     limits: dict[str, int] = {}
     streams: dict[str, tuple[dict, ...]] = {}
+    paused: dict[str, tuple[dict, ...]] = {}
     for account, limit, rows in accounts:
         limits[account] = limit
-        streams[account] = tuple(dict(row) for row in rows
-                                 if row.get("enabled", True) and row.get("mode") == "realtime")
+        realtime = [dict(row) for row in rows if row.get("mode") == "realtime"]
+        streams[account] = tuple(row for row in realtime if row.get("enabled", True))
+        paused[account] = tuple(row for row in realtime if not row.get("enabled", True))
         seen = set()
         for row in streams[account]:
             peer = row.get("peer_id")
@@ -46,7 +49,24 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
         if reserved > limit and (validate_all or account == validate_account):
             raise ValueError(f"实时频道需要 {reserved} 个固定名额，但账号 {account} 的文件并发是 {limit}。"
                              "请先减少实时频道或手动调高该账号并发；未保存更改。")
-    return SlotPlan(owners, limits, streams, dict(extras or {}))
+    return SlotPlan(owners, limits, streams, dict(extras or {}), paused)
+
+
+def _subscription_key(item):
+    # Display-only edits do not change the subscription.
+    fields = ("peer_id", "target", "realtime_epoch", "types", "realtime_backfill", "realtime_since")
+    return tuple(item.get(k) for k in fields)
+
+
+@dataclass(eq=False)
+class _SubscriptionWatch:
+    account: str
+    key: tuple
+    paused: threading.Event = field(default_factory=threading.Event)
+    revoked: threading.Event = field(default_factory=threading.Event)
+
+    def current(self):
+        return not self.revoked.is_set()
 
 
 @dataclass(frozen=True)
@@ -70,10 +90,31 @@ class SlotCoordinator:
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
         self._active: dict[object, _Permit] = {}
+        self._pushes: set[_SubscriptionWatch] = set()
 
     def configure(self, plan: SlotPlan):
         with self._lock:
             self._plan = plan
+            for watch in self._pushes:
+                if not any(_subscription_key(r) == watch.key for r in plan.streams.get(watch.account, ())):
+                    if any(_subscription_key(r) == watch.key for r in plan.paused.get(watch.account, ())):
+                        watch.paused.set()
+                    else:
+                        # Restoring an identical-looking row must not revive the old attempt.
+                        watch.revoked.set()
+
+    def watch_push(self, account_id, item):
+        with self._lock:
+            if not self.matches(account_id, item):
+                return None
+            watch = _SubscriptionWatch(account_id, _subscription_key(item))
+            self._pushes.add(watch)
+            return watch
+
+    def finish_push(self, watch):
+        with self._lock:
+            watch.revoked.set()
+            self._pushes.discard(watch)
 
     @contextmanager
     def realtime_write_guard(self):
@@ -92,11 +133,8 @@ class SlotCoordinator:
             return self._plan.streams.get(account_id, ())
 
     def matches(self, account_id: str, item) -> bool:
-        # Display name, scheduling interval, etc. do not invalidate the live
-        # subscription. Only identity, epoch and the media selection matter.
-        fields = ("peer_id", "target", "realtime_epoch", "types", "realtime_backfill", "realtime_since")
-        return any(all(row.get(k) == item.get(k) for k in fields)
-                   for row in self.streams(account_id))
+        key = _subscription_key(item)
+        return any(_subscription_key(row) == key for row in self.streams(account_id))
 
     def owner(self, peer_id: int) -> str | None:
         with self._lock:

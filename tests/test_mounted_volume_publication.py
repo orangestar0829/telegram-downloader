@@ -144,10 +144,11 @@ def test_fresh_push_checks_final_folder_and_fences_cross_volume_copy(
 
     root, db = tmp_path / "media", tmp_path / "ledger"
     checked, copied, fetched, logged = [], [], [], []
-    allowed = True
+    slots = SlotCoordinator()
     mid = 99
     peer = GROUP.id
     job = PendingMedia(peer, mid, TARGET, GROUP.title, "photo", "img")
+    channel = row(peer)
 
     async def check(source, folder, **kwargs):
         checked.append((source, folder))
@@ -165,11 +166,10 @@ def test_fresh_push_checks_final_folder_and_fences_cross_volume_copy(
     copy = downloader._copy_staged_media
 
     def copy_to_mount(src, dst, stop):
-        nonlocal allowed
         copied.append(dst)
         copy(src, dst, stop)
         if lost:
-            allowed = False
+            slots.configure(make_plan([("a", 1, [{**channel, "realtime_epoch": "replacement"}])]))
 
     monkeypatch.setattr(downloader, "same_volume", check)
     monkeypatch.setattr(os, "link", link_across_mount)
@@ -181,11 +181,7 @@ def test_fresh_push_checks_final_folder_and_fences_cross_volume_copy(
             return await super().download_media(msg, **kwargs)
 
     async def run():
-        slots = SlotCoordinator()
-        channel = row(peer)
         slots.configure(make_plan([("a", 1, [channel])]))
-        current = slots.matches
-        monkeypatch.setattr(slots, "matches", lambda *args: allowed and current(*args))
         durable = asyncio.Event()
         durable.set()
         push = FreshPush(channel, job, post(mid), GROUP, 0, time.monotonic(), durable)

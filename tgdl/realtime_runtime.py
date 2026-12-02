@@ -191,13 +191,20 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                 if pending is None and recovered is None and existing is None:
                     candidate = (await read_disk(_free_path, folder, job.base, suffix)).absolute()
 
+                def publish_current(staged, target):
+                    # SQLite may have waited for its transaction in the worker.
+                    # Check before issuing the no-clobber operation, not after it.
+                    if not current():
+                        raise DownloadLeaseLost("Publication owner changed")
+                    _publish_noclobber(staged, target)
+
                 def step():
                     if not current():
                         return "finished", None
                     return ledger.finish_realtime_publication_step(
                         job, account, epoch, kind, token, source, identity, snapshot,
                         pending_path=pending, candidate=candidate, recovered=recovered,
-                        existing=existing, publish=_publish_noclobber, claim_token=claim_token,
+                        existing=existing, publish=publish_current, claim_token=claim_token,
                         defer_commit=True, inactive_intent=inactive_intent,
                     )
 
@@ -237,6 +244,47 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                 pending = candidate if phase == "prepared" else None
 
 
+async def _await_push_durable(push, slots, watch, account, path):
+    """Drain an already-started push even when pausing stops its flusher."""
+    from tgdl.downloader import DownloadLeaseLost
+
+    def persist_one():
+        ledger = DownloadHistory(path, busy_timeout_ms=25)
+        try:
+            return ledger.commit_realtime(
+                account, push.job.peer_id, str(push.item.get("realtime_epoch") or ""),
+                push.job.message_id, [push.job], observed={push.job.message_id},
+                current=watch.current, guard=slots.realtime_write_guard,
+            )[1]
+        finally:
+            ledger.close()
+
+    deadline = time.monotonic() + 20
+    while not push.durable.is_set():
+        if not watch.current():
+            raise DownloadLeaseLost("Real-time subscription changed")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Real-time push could not be persisted")
+        if watch.paused.is_set():
+            try:
+                cursor = await finish_file_write(persist_one)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if not ((code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+                        or "locked" in str(exc).lower()):
+                    raise
+            else:
+                if cursor is None:
+                    raise DownloadLeaseLost("Real-time subscription changed")
+                push.durable.set()
+                return
+        try:
+            await asyncio.wait_for(push.durable.wait(), min(0.1, remaining))
+        except asyncio.TimeoutError:
+            pass
+
+
 async def transfer_push(push, *, ready, slots, client, account, path, root, flow,
                         on_saved, on_progress, log):
     """Use the shared transport, validation and timeouts, deferring publication."""
@@ -253,11 +301,17 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
+    if not ready.valid(push):
+        return
+    watch = slots.watch_push(account, push.item)
+    if watch is None:
+        return
 
     async def publish(source, size, suffix, *, on_outcome):
-        await asyncio.wait_for(push.durable.wait(), 20)
+        await _await_push_durable(push, slots, watch, account, path)
+
         def require_current():
-            if not slots.matches(account, push.item):
+            if not watch.current():
                 raise DownloadLeaseLost("Real-time subscription changed")
 
         require_current()
@@ -274,7 +328,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         async def publish_ready(staged):
             return await publish_staged(
                 ledger, job, account, kind_dir, staged, size, folder, suffix,
-                current=lambda: slots.matches(account, push.item),
+                current=watch.current,
                 epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
             )
 
@@ -302,8 +356,6 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         on_progress(key, label, done, total, state)
 
     try:
-        if not ready.valid(push):
-            return
         started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
@@ -315,7 +367,8 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         except (OSError, sqlite3.Error):
             # Don't start network work if the persisted cooldown cannot be read.
             return
-        if not eligible or not ready.valid(push):
+        if (not eligible or not watch.current() or watch.paused.is_set()
+                or not ready.valid(push) or not slots.matches(account, push.item)):
             return
         stats = DownloadStats()
         await _download_with_retry(
@@ -324,36 +377,50 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
         )
         if stats.media_timeout:
-            await finish_push_timeout(push, slots, client, account, path, started, log)
-        elif stats.failed:
-            await record_push_backoff(path, account, job, 60)
+            if watch.current():
+                await finish_push_timeout(
+                    push, slots, client, account, path, started, log, current=watch.current,
+                    wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
+                )
+        elif stats.failed and watch.current():
+            await record_push_backoff(path, account, job, 60, current=watch.current)
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
         ready.queued.set()
     except (FloodWaitError, FloodPremiumWaitError) as exc:
-        await record_push_backoff(path, account, job, max(60, int(exc.seconds)))
+        await record_push_backoff(path, account, job, max(60, int(exc.seconds)), current=watch.current)
         log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {exc.seconds} 秒")
     except DownloadLeaseLost:
         return
+    finally:
+        slots.finish_push(watch)
 
 
-async def finish_push_timeout(push, slots, client, account, path, started, log):
+async def finish_push_timeout(push, slots, client, account, path, started, log, *,
+                              current=lambda: True, wait_durable=None):
     """Use the durable retry rules only after a speculative transfer stalls."""
     from telethon.errors import FloodPremiumWaitError, FloodWaitError
     from tgdl.downloader import recheck_missing_media
 
     job = push.job
     key = job.peer_id, job.message_id
+    if wait_durable is None:
+        wait_durable = lambda: asyncio.wait_for(push.durable.wait(), 20)
+        eligible = lambda: slots.matches(account, push.item)
+    else:
+        eligible = current  # An admitted transfer may finish accounting while paused.
     try:
-        await asyncio.wait_for(push.durable.wait(), 20)
-    except TimeoutError:
+        await wait_durable()
+    except (TimeoutError, asyncio.TimeoutError):
         return  # No confirmed queue entry to retry.
-    if not slots.matches(account, push.item):
+    if not eligible():
         return
 
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
+            if not eligible():
+                return None
             return ledger.record_realtime_failure(
                 account, *key, epoch=str(push.item.get("realtime_epoch") or ""),
                 started=started, missing=missing, cooldown=wait,
@@ -364,12 +431,15 @@ async def finish_push_timeout(push, slots, client, account, path, started, log):
     missing = False
     wait = 0
     try:
-        missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
+        # Pausing blocks new RPCs. The transport timeout already happened,
+        # so record it without an optional metadata reread while disabled.
+        if slots.matches(account, push.item):
+            missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
     except (FloodWaitError, FloodPremiumWaitError) as exc:
         wait = max(60, int(exc.seconds))
         log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {wait} 秒")
     finally:
-        if slots.matches(account, push.item):
+        if eligible():
             commit = asyncio.create_task(asyncio.to_thread(write))
             try:
                 retry = await asyncio.shield(commit)
@@ -385,11 +455,12 @@ async def finish_push_timeout(push, slots, client, account, path, started, log):
                     log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
 
 
-async def record_push_backoff(path, account, job, cooldown):
+async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True):
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
-            ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
+            if current():
+                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
         finally:
             ledger.close()
     await asyncio.to_thread(write)
