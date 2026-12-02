@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 
-from tgdl.disk_probe import _volume as disk_volume_key, finish_file_write
+from tgdl.disk_probe import _volume as disk_volume_key, disk_volume_view, finish_file_write, prime_disk_volume
 from tgdl.windows_volume import is_registered_windows_mount
 
 MARKER = ".tgdl-owner.lock"
@@ -52,18 +52,29 @@ async def run_staging_write(write, *args, path: Path, must_run=False, ssd_stage=
     path = path.absolute()
     stage = _SSD_STAGE.get()
     ssd_stage = ssd_stage or (stage is not None and path.is_relative_to(stage))
-    # Drive letters can conceal a second mounted volume. Separate roles
-    # without touching either disk to decide where to queue the write.
-    key = ssd_stage, disk_volume_key(path)
     interrupted = None
+    try:
+        await prime_disk_volume(path)
+    except asyncio.CancelledError as exc:
+        if not must_run:
+            raise
+        interrupted = exc
+    ticket = object()
     while True:
-        with _STAGING_LOCK:
-            active = _STAGING_ACTIVE.get(key, 0)
+        # Count already admitted paths under the current mount map, including
+        # writes that started under a cold drive-letter fallback. Retirement
+        # uses the immutable ticket, not a potentially changed volume key.
+        with disk_volume_view(path), _STAGING_LOCK:
+            volume = disk_volume_key(path)
+            active = sum(
+                is_ssd == ssd_stage and disk_volume_key(active_path) == volume
+                for is_ssd, active_path in _STAGING_ACTIVE.values()
+            )
             has_capacity = (not ssd_stage or sum(
-                count for (is_ssd, _), count in _STAGING_ACTIVE.items() if is_ssd
+                is_ssd for is_ssd, _ in _STAGING_ACTIVE.values()
             ) < _SSD_STAGING_LIMIT)
             if has_capacity and active < _STAGING_PER_VOLUME:
-                _STAGING_ACTIVE[key] = active + 1
+                _STAGING_ACTIVE[ticket] = ssd_stage, path
                 break
         try:
             await asyncio.sleep(0.05)
@@ -77,11 +88,7 @@ async def run_staging_write(write, *args, path: Path, must_run=False, ssd_stage=
         )
     finally:
         with _STAGING_LOCK:
-            active = _STAGING_ACTIVE[key] - 1
-            if active:
-                _STAGING_ACTIVE[key] = active
-            else:
-                del _STAGING_ACTIVE[key]
+            del _STAGING_ACTIVE[ticket]
         if interrupted is not None:
             raise interrupted
 
@@ -255,6 +262,12 @@ def enqueue_staging_reclamation(path: Path) -> bool:
     path = path.absolute()
     key = disk_volume_key(path)
     with _RECLAIM_LOCK:
+        # A mount-map refresh may give this same cache a new scheduler key.
+        # Keep an outstanding overflow scan and subsequent exact jobs in the
+        # same lane until that scan retires, rather than start two for one root.
+        hint = _RECLAIM_DIRTY.get(path.parent)
+        if hint is not None:
+            key = hint.key
         queue = _RECLAIM_QUEUES.get(key)
         if queue is not None and len(queue) < _RECLAIM_PENDING_PER_VOLUME:
             queue.append(path)
@@ -361,12 +374,16 @@ def _valid_marker(handle, *, replay=False):
 def _size(directory: Path):
     total = 0
     for root, dirs, files in os.walk(directory, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        # On Windows a directory junction is not reported as a symlink.
+        # Sizing an owned cache must not walk a different tree or volume.
+        parent = Path(root)
+        dirs[:] = [d for d in dirs if not is_link_or_reparse_point(parent / d)]
         for name in files:
             try:
-                file = Path(root) / name
-                if not file.is_symlink():
-                    total += file.stat().st_size
+                info = (parent / name).lstat()
+                if (stat.S_ISREG(info.st_mode)
+                        and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    total += info.st_size
             except OSError:
                 continue
     return total
@@ -442,16 +459,20 @@ def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_
         base = None
     parents = _temporary_parents(base)
     roots = {temporary_root(parent) for parent in parents}
-    # Only the configured download root may itself be a registered mount.
-    # The private cache, its children, and the marker keep strict checks.
+    # Admission of a configured mount never extends to its managed children.
     if base is not None:
         roots.add(temporary_root(base.resolve()))
-    if ssd_dir is not None and _plain_directory(Path(ssd_dir)):
-        staging = Path(ssd_dir).resolve()
-        roots.add(temporary_root(staging))
-        # An older download root contains channel names, not private staging.
-        if include_old_layout and (download_dir is None or staging != Path(download_dir).resolve()):
-            parents.add(staging)
+    if ssd_dir is not None:
+        configured = Path(ssd_dir)
+        plain = _plain_directory(configured)
+        if plain or is_registered_windows_mount(configured):
+            staging = configured.resolve()
+            roots.add(temporary_root(staging))
+            # A mounted volume is not a legacy staging area: inspect only its
+            # private cache. A shared download root also contains channel names.
+            if (plain and include_old_layout and
+                    (download_dir is None or staging != Path(download_dir).resolve())):
+                parents.add(staging)
     if include_old_layout:
         roots.update(parents)
     for root in sorted(roots):
@@ -494,7 +515,7 @@ def staging_orphan_bytes(folder: Path) -> int:
     if not _plain_directory(folder) or folder.name == PEER_DOWNLOADS_DIR:
         return 0
     marker = folder / MARKER
-    if marker.is_symlink():
+    if is_link_or_reparse_point(marker):
         return 0
     if marker.is_file():
         with marker.open("rb") as handle:

@@ -7,6 +7,9 @@ from concurrent.futures import Future
 from pathlib import PurePath
 from threading import Lock, Thread
 
+from tgdl import mount_lanes
+from tgdl.mount_lanes import disk_volume_view
+
 _LOCK = Lock()
 # Keep the original process-wide worker cap. Each class can borrow unused
 # common capacity, but never the seats reserved for another class. Sweeping
@@ -24,7 +27,7 @@ _TOTAL = 16
 def _volume(path):
     path = path if isinstance(path, PurePath) else PurePath(path)
     if path.drive:
-        return path.drive.casefold()  # Includes UNC shares.
+        return mount_lanes.lane_key(path)
     parts = path.parts
     # Use lexical mount roots rather than probing the possibly stalled drive.
     if parts[:2] == ("/", "mnt"):
@@ -34,6 +37,12 @@ def _volume(path):
     if parts[:3] == ("/", "run", "media"):
         return parts[:5]
     return path.anchor
+
+
+async def prime_disk_volume(path):
+    """Give a cold Windows mount map a bounded head start; no target-path I/O."""
+    if mount_lanes.is_local(path):
+        await mount_lanes._cache.prime()
 
 
 def _probe(pool, key, future, read, args):
@@ -54,20 +63,33 @@ def _observe_result(future):
         future.exception()
 
 
+def _pending(group, key, volume):
+    # Prefer the exact spelling even if the mount map just changed. Callers
+    # may also supply the same operation identity through two aliases.
+    return group.get(key) or next((future for k, future in group.items()
+                                    if k[1:] == key[1:] and _volume(k[0]) == volume), None)
+
+
 async def _run_disk(read, *args, path=None, dedupe=None, pool=_MEDIA, share=None):
-    volume = _volume(args[0] if path is None else path)
-    key = (volume, read, args) if dedupe is None else (volume, dedupe)
+    path = args[0] if path is None else path
+    await prime_disk_volume(path)
+    # The operation's identity cannot change when a snapshot refreshes while
+    # it is in flight. A restarted/cancelled waiter must join that same read.
+    key = (path, read, args) if dedupe is None else (path, dedupe)
     active, reserve = pool
     while True:
-        with _LOCK:
-            future = active.get(key)
+        with disk_volume_view(path), _LOCK:
+            volume = _volume(path)
+            future = _pending(active, key, volume)
             if future is None and share is not None:
-                future = share[0].get(key)
+                future = _pending(share[0], key, volume)
             if future is not None:
                 break
             capacity = (len(active) < reserve
                         or sum(max(len(group), seats) for group, seats in _POOLS) < _TOTAL)
-            if capacity and sum(k[0] == volume for k in active) < _PER_VOLUME:
+            # Reclassify bounded active paths too: a stalled read admitted on
+            # the cold fallback still occupies a seat on its discovered GUID.
+            if capacity and sum(_volume(k[0]) == volume for k in active) < _PER_VOLUME:
                 future = Future()
                 active[key] = future
                 try:

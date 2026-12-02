@@ -78,3 +78,52 @@ def is_registered_windows_mount(path: Path) -> bool:
         return False
     key = _mount_key(mount)
     return any(_mount_key(name) == key for name in names[:used.value].split("\0") if name)
+
+
+def windows_volume_aliases():
+    """Snapshot local (drive/folder mount, volume GUID) pairs via the mount manager.
+
+    A (None, GUID) entry means its aliases are temporarily unavailable.
+    Never opens or stats a configured download path. Enumeration can still stall
+    in a system provider: callers must run it outside admission/worker pools.
+    """
+    if os.name != "nt":
+        return []
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    first, following, close = kernel.FindFirstVolumeW, kernel.FindNextVolumeW, kernel.FindVolumeClose
+    first.argtypes = (wintypes.LPWSTR, wintypes.DWORD)
+    first.restype = wintypes.HANDLE
+    following.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD)
+    following.restype = wintypes.BOOL
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    guid = ctypes.create_unicode_buffer(64)
+    handle = first(guid, len(guid))
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    aliases = []
+    try:
+        while True:
+            # The output is a MULTI_SZ. Never use a truncated list; a volume
+            # without accessible mount aliases must not hide other volumes.
+            size = 512
+            complete = False
+            while size <= 1_048_576:
+                paths = ctypes.create_unicode_buffer(size)
+                used = wintypes.DWORD()
+                if _mount_paths_api()(guid.value, paths, size, ctypes.byref(used)):
+                    aliases.extend((p, guid.value) for p in paths[:used.value].split("\0") if p)
+                    complete = True
+                    break
+                if ctypes.get_last_error() != 234 or used.value <= size:  # ERROR_MORE_DATA
+                    break
+                size = used.value
+            if not complete:
+                aliases.append((None, guid.value))
+            if not following(handle, guid, len(guid)):
+                error = ctypes.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError(error)
+                return aliases
+    finally:
+        close(handle)

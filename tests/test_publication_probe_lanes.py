@@ -231,7 +231,7 @@ def test_unconfirmed_local_volume_cannot_open_a_second_budget(tmp_path, monkeypa
                 lease.track(stage)
                 (stage / "data.mp4").write_bytes(b"x" * (15 * unit))
         budget = lease.budget
-        assert budget.active_bytes == 0 and 15 * unit <= budget._orphan_bytes(budget._roots, set()) < budget.capacity
+        assert budget.active_bytes == 0 and 15 * unit <= budget._orphan_bytes(budget._scan_roots, set()) < budget.capacity
         with pytest.raises(OSError, match="无法确认 SSD 缓存目录"):
             await reserve(alias, 12 * unit)
         assert tuple(cache_budget._budgets.values()) == (budget,)

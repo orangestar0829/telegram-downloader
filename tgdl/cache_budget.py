@@ -39,7 +39,7 @@ class _CacheBudget:
         self.active_bytes = 0
         self._condition = asyncio.Condition()
         self._waiters: deque[object] = deque()
-        self._roots: set[Path] = set()
+        self._scan_roots: set[Path] = set()
         self._owned_directories: set[Path] = set()
         self._revision = 0
 
@@ -47,9 +47,7 @@ class _CacheBudget:
     def _orphan_bytes(roots, owned) -> int:
         """Count leftovers against an immutable snapshot of active staging paths."""
         total = 0
-        scan_roots = set(roots)
-        scan_roots.update(temporary_root(parent) for parent in roots)
-        for root in scan_roots:
+        for root in roots:
             try:
                 if is_link_or_reparse_point(root):
                     continue
@@ -69,7 +67,7 @@ class _CacheBudget:
     def _measure(directory, roots, owned):
         return shutil.disk_usage(directory).free, _CacheBudget._orphan_bytes(roots, owned)
 
-    async def acquire(self, directory: Path, size: int) -> None:
+    async def acquire(self, directory: Path, size: int, *, include_legacy=True) -> None:
         """Reserve against the already canonical staging root, in FIFO order."""
         if size > self.capacity:
             raise CacheFileTooLarge(
@@ -77,16 +75,19 @@ class _CacheBudget:
             )
         ticket = object()
         announced = granted = False
+        scan_roots = {temporary_root(directory)}
+        if include_legacy:
+            scan_roots.add(directory)
         async with self._condition:
-            if directory not in self._roots:
-                self._roots.add(directory)
+            if not scan_roots <= self._scan_roots:
+                self._scan_roots.update(scan_roots)
                 self._revision += 1
             self._waiters.append(ticket)
         try:
             while True:
                 async with self._condition:
                     await self._condition.wait_for(lambda: self._waiters[0] is ticket)
-                    roots = frozenset(self._roots)
+                    roots = frozenset(self._scan_roots)
                     owned = frozenset(self._owned_directories)
                     revision = self._revision
                 # No locks or live sets go to the disk worker. A stuck share
@@ -187,12 +188,15 @@ def _volume_key(directory: Path) -> str:
     return f"device:{directory.stat().st_dev}"
 
 
-def _staging_identity(directory: Path) -> tuple[Path, str]:
+def _staging_identity(directory: Path) -> tuple[Path, str, bool]:
+    # Preserve the configured root's scan policy before resolving a mount
+    # alias to an ordinary drive path. Cleanup only enters its private cache.
+    include_legacy = not is_link_or_reparse_point(directory)
     canonical = directory.resolve()
-    return canonical, _volume_key(canonical)
+    return canonical, _volume_key(canonical), include_legacy
 
 
-async def _read_staging_identity(directory: Path) -> tuple[Path, str]:
+async def _read_staging_identity(directory: Path) -> tuple[Path, str, bool]:
     for delay in _VOLUME_RETRY_DELAYS:
         try:
             return await read_ssd(_staging_identity, directory)
@@ -205,9 +209,9 @@ async def _read_staging_identity(directory: Path) -> tuple[Path, str]:
 async def staging_reservation(directory: Path, size: int):
     directory = Path(os.path.abspath(directory))
     await ensure_directory(directory, ssd=True)
-    canonical, key = await _read_staging_identity(directory)
+    canonical, key, include_legacy = await _read_staging_identity(directory)
     budget = _budgets.setdefault(key, _CacheBudget())
-    await budget.acquire(canonical, size)
+    await budget.acquire(canonical, size, include_legacy=include_legacy)
     lease = _Reservation(budget, directory, canonical)
     try:
         yield lease

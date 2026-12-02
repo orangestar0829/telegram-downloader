@@ -15,7 +15,10 @@ from pathlib import Path
 from dataclasses import dataclass, field
 
 from tgdl.disk_probe import _volume as disk_volume_key
-from tgdl.disk_probe import finish_file_write, read_disk, read_ledger, read_owner_marker, read_recovery_disk, read_ssd
+from tgdl.disk_probe import (
+    disk_volume_view, finish_file_write, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
+    read_recovery_disk, read_ssd,
+)
 from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
 
 
@@ -442,18 +445,26 @@ class LocalPublicationRecovery:
             log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
             return
 
+        if rows:
+            await prime_disk_volume(history.path)
+        in_flight = set()
         for state in self._volumes.values():
             state.pending.clear()
-        for peer, mid, *fields in rows:
-            intent = tuple(fields)
-            try:
-                volume = disk_volume_key(intent[1])
-            except (ValueError, TypeError) as exc:
-                log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
-                continue
-            state = self._volumes.setdefault(volume, _RecoveryVolume())
-            entry = peer, mid, intent
-            if entry not in state.active:
+            in_flight.update(state.active)
+        with disk_volume_view(history.path):
+            for peer, mid, *fields in rows:
+                intent = tuple(fields)
+                entry = peer, mid, intent
+                # A refreshed mount map can reclassify this path while the
+                # previous recovery is still running. Do not start it twice.
+                if entry in in_flight:
+                    continue
+                try:
+                    volume = disk_volume_key(intent[1])
+                except (ValueError, TypeError) as exc:
+                    log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
+                    continue
+                state = self._volumes.setdefault(volume, _RecoveryVolume())
                 state.pending.append(entry)
         for volume, state in tuple(self._volumes.items()):
             state.workers.difference_update(task for task in tuple(state.workers) if task.done())

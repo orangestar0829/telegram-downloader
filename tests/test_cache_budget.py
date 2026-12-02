@@ -161,10 +161,10 @@ def test_dedicated_cache_orphans_count_against_ssd_budget(tmp_path):
     with own_temporary(orphan):
         (orphan / "pending.mp4").write_bytes(b"12345")
     budget = cache_budget._CacheBudget()
-    budget._roots.add(tmp_path.resolve())
-    assert budget._orphan_bytes(budget._roots, budget._owned_directories) >= 5
+    budget._scan_roots.add(orphan.parent.resolve())
+    assert budget._orphan_bytes(budget._scan_roots, budget._owned_directories) >= 5
     budget._owned_directories.add(orphan.resolve())
-    assert budget._orphan_bytes(budget._roots, budget._owned_directories) == 0
+    assert budget._orphan_bytes(budget._scan_roots, budget._owned_directories) == 0
 
 
 @pytest.mark.parametrize("slow", ["free-space", "orphan-scan"])
