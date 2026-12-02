@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Event, Lock, Thread
 
 from tgdl.disk_probe import _volume as disk_volume_key, finish_file_write
 
@@ -70,9 +70,26 @@ def prepare_staging_file(output: Path, size: int) -> None:
 # A completed, unreserved stage is safe to reclaim after releasing its owner
 # handle. Keep slow recursive removal out of both the slot and staging pool.
 _RECLAIM_LOCK = Lock()
+_RECLAIM_WAKE = Condition(_RECLAIM_LOCK)
 _RECLAIM_QUEUES = {}
 _RECLAIM_VOLUMES = 4
 _RECLAIM_PENDING_PER_VOLUME = 16
+# One hint covers all missed stages below that exact cache root, not an
+# unbounded list of transferred files. Never climb to a volume-wide scan.
+_RECLAIM_ROOT_LIMIT = 128
+_RECLAIM_DIRTY = {}
+_RECLAIM_OVERFLOW = Event()
+_RECLAIM_SCAN_BATCH = 8
+_RECLAIM_PROCESS = uuid.uuid4().hex
+_RECLAIM_RETRY_DELAYS = (0.05, 0.2, 0.8)
+
+
+@dataclass
+class _RootHint:
+    key: object
+    generation: object = field(default_factory=object)
+    failures: int = 0
+    due: float = 0.0
 
 
 def remove_staging_tree(path: Path) -> None:
@@ -86,44 +103,158 @@ def remove_staging_tree(path: Path) -> None:
         pass
 
 
+def _replay_root(root):
+    """Scan only this process's explicitly reclaimable stages in this exact cache."""
+    changed = failed = False
+    if root.name != CACHE_DIR:
+        return changed, failed
+    info = root.lstat()  # ENOENT on a temporarily unavailable mount is retryable.
+    if (stat.S_ISDIR(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.startswith(CANDIDATE_PREFIXES):
+                    try:
+                        # Creation writes the replay permission under the OS
+                        # ownership lock. Never adopt another process's stage,
+                        # an SSD reservation, or an incomplete marker.
+                        if _remove_released_stage(root / entry.name, replay=True):
+                            changed = True
+                    except OSError as exc:
+                        failed = True
+                        print(f"[缓存清理] 暂存目录清理失败：{exc}")
+                yield  # Bound entries examined between exact-path jobs.
+    return changed, failed
+
+
+def _start_reclaimer_locked(key, queue):
+    _RECLAIM_QUEUES[key] = queue
+    try:
+        Thread(target=_reclaim_stages, args=(key, queue), name="tgdl-stage-reclaim",
+               daemon=True).start()
+        return True
+    except RuntimeError:
+        del _RECLAIM_QUEUES[key]
+        return False
+
+
+def _retire_reclaimer_locked(key, queue):
+    if _RECLAIM_QUEUES.get(key) is not queue:
+        return
+    del _RECLAIM_QUEUES[key]
+    # A fifth volume may have queued only a root hint while all four worker
+    # slots were occupied. Start it without relying on any later download.
+    for hint in _RECLAIM_DIRTY.values():
+        if hint.key not in _RECLAIM_QUEUES:
+            _start_reclaimer_locked(hint.key, deque())
+            break
+
+
 def _reclaim_stages(key, queue):
+    scan = scan_root = None
     try:
         while True:
-            with _RECLAIM_LOCK:
-                if not queue:
-                    del _RECLAIM_QUEUES[key]
+            with _RECLAIM_WAKE:
+                path = queue.popleft() if queue else None
+                if scan is None:
+                    now = time.monotonic()
+                    scan_root = next((r for r, h in _RECLAIM_DIRTY.items()
+                                      if h.key == key and h.due <= now), None)
+                    if scan_root is not None:
+                        generation = _RECLAIM_DIRTY[scan_root].generation
+                        exact_mutation = False
+                        scan = _replay_root(scan_root)  # Lazy: FS runs outside lock.
+                if path is None and scan is None:
+                    due = min((h.due for h in _RECLAIM_DIRTY.values() if h.key == key), default=None)
+                    if due is not None:
+                        _RECLAIM_WAKE.wait(max(0., due - now))
+                        continue  # Fresh paths and other roots can wake a retrying worker.
+                    _retire_reclaimer_locked(key, queue)
                     return
-                path = queue.popleft()
-            try:
-                _remove_released_stage(path)
-            except OSError as exc:
-                print(f"[缓存清理] 暂存目录清理失败：{exc}")
+            if _RECLAIM_OVERFLOW.is_set():
+                _RECLAIM_OVERFLOW.clear()
+                print("[缓存清理] 待补扫缓存目录超出上限；未登记的目录保留到下次启动或手动清理。")
+            if path is not None:
+                try:
+                    if _remove_released_stage(path) and path.parent == scan_root:
+                        exact_mutation = True
+                except OSError as exc:
+                    print(f"[缓存清理] 暂存目录清理失败：{exc}")
+                    with _RECLAIM_LOCK:
+                        _mark_replay_locked(path, key)
+            if scan is not None:
+                try:
+                    for _ in range(_RECLAIM_SCAN_BATCH):
+                        next(scan)
+                    continue
+                except StopIteration as stop:
+                    changed, failed = stop.value
+                except OSError as exc:
+                    print(f"[缓存清理] 补扫缓存目录失败：{exc}")
+                    changed, failed = False, True
+                with _RECLAIM_LOCK:
+                    hint = _RECLAIM_DIRTY.pop(scan_root)
+                    # Mutating a directory during enumeration can skip entries.
+                    # Re-run after a deletion, an overlapping overflow, or a
+                    # transient read/unlink error, behind other ready roots.
+                    if failed and hint.generation is not generation:
+                        # Don't charge a failure from the old scan to work
+                        # that arrived while that scan was already in flight.
+                        hint.failures = 0
+                        hint.due = time.monotonic() + (_RECLAIM_RETRY_DELAYS[0]
+                                                      if _RECLAIM_RETRY_DELAYS else 0.)
+                        _RECLAIM_DIRTY[scan_root] = hint
+                    elif failed and hint.failures < len(_RECLAIM_RETRY_DELAYS):
+                        hint.due = time.monotonic() + _RECLAIM_RETRY_DELAYS[hint.failures]
+                        hint.failures += 1
+                        _RECLAIM_DIRTY[scan_root] = hint
+                    elif changed or exact_mutation or hint.generation is not generation:
+                        # One permanently unremovable file doesn't invalidate
+                        # fresh work admitted after the directory cursor passed.
+                        hint.due = (time.monotonic() + _RECLAIM_RETRY_DELAYS[-1]
+                                    if failed and _RECLAIM_RETRY_DELAYS else 0.)
+                        if not failed:
+                            hint.failures = 0
+                        _RECLAIM_DIRTY[scan_root] = hint
+                scan = scan_root = None
     finally:
+        if scan is not None:
+            scan.close()
         with _RECLAIM_LOCK:
-            if _RECLAIM_QUEUES.get(key) is queue:
-                del _RECLAIM_QUEUES[key]
+            if scan_root is not None:
+                _RECLAIM_DIRTY.pop(scan_root, None)
+            _retire_reclaimer_locked(key, queue)
 
 
 def enqueue_staging_reclamation(path: Path) -> bool:
-    """Queue a released directory; on overflow its ownership marker remains."""
+    """Schedule an exact removal or coalesce overflow by trusted cache root."""
     path = path.absolute()
     key = disk_volume_key(path)
     with _RECLAIM_LOCK:
         queue = _RECLAIM_QUEUES.get(key)
-        if queue is not None:
-            if len(queue) >= _RECLAIM_PENDING_PER_VOLUME:
-                return False
+        if queue is not None and len(queue) < _RECLAIM_PENDING_PER_VOLUME:
             queue.append(path)
-        elif len(_RECLAIM_QUEUES) < _RECLAIM_VOLUMES:
-            queue = _RECLAIM_QUEUES[key] = deque([path])
-            try:
-                Thread(target=_reclaim_stages, args=(key, queue), name="tgdl-stage-reclaim",
-                       daemon=True).start()
-            except RuntimeError:
-                del _RECLAIM_QUEUES[key]
-                return False
-        else:
-            return False
+            _RECLAIM_WAKE.notify_all()
+            return True
+        if queue is None and len(_RECLAIM_QUEUES) < _RECLAIM_VOLUMES:
+            return _start_reclaimer_locked(key, deque([path]))
+        return _mark_replay_locked(path, key)
+
+
+def _mark_replay_locked(path, key):
+    root = path.parent
+    if root.name != CACHE_DIR or not path.name.startswith(CANDIDATE_PREFIXES):
+        return False
+    if root not in _RECLAIM_DIRTY and len(_RECLAIM_DIRTY) >= _RECLAIM_ROOT_LIMIT:
+        _RECLAIM_OVERFLOW.set()
+        return False
+    if root not in _RECLAIM_DIRTY:
+        _RECLAIM_DIRTY[root] = _RootHint(key)
+    else:
+        hint = _RECLAIM_DIRTY[root]
+        hint.generation = object()
+        hint.failures = 0  # Preserve any delay; new work gets its own retry budget.
+    _RECLAIM_WAKE.notify_all()
     return True
 
 
@@ -162,7 +293,7 @@ def _unlock(file):
 
 
 @contextmanager
-def own_temporary(directory: Path):
+def own_temporary(directory: Path, *, reclaimable: bool = False):
     """Hold an OS lock for the entire lifetime of a temporary directory."""
     directory = Path(directory)
     marker = directory / MARKER
@@ -172,12 +303,15 @@ def own_temporary(directory: Path):
         if not _lock(handle):
             raise RuntimeError("Unable to lock new download temporary directory")
         handle.seek(1)
-        handle.write(json.dumps({
+        owner = {
             "signature": SIGNATURE,
             "pid": os.getpid(),
             "created": time.time(),
             "nonce": uuid.uuid4().hex,
-        }).encode("utf-8"))
+        }
+        if reclaimable:
+            owner["reclaim_process"] = _RECLAIM_PROCESS
+        handle.write(json.dumps(owner).encode("utf-8"))
         handle.flush()
         try:
             yield
@@ -185,12 +319,18 @@ def own_temporary(directory: Path):
             _unlock(handle)
 
 
-def _valid_marker(handle):
+def _valid_marker(handle, *, replay=False):
     try:
         handle.seek(1)
         entry = json.loads(handle.read().decode("utf-8"))
-        return entry.get("signature") == SIGNATURE and bool(entry.get("nonce"))
-    except (OSError, UnicodeError, ValueError, AttributeError):
+        return (entry.get("signature") == SIGNATURE and bool(entry.get("nonce"))
+                and (not replay or (entry.get("reclaim_process") == _RECLAIM_PROCESS
+                                    and entry.get("pid") == os.getpid())))
+    except OSError:
+        if replay:
+            raise  # A transient marker read failure isn't proof of invalid ownership.
+        return False
+    except (UnicodeError, ValueError, AttributeError):
         return False
 
 
@@ -349,25 +489,26 @@ def _remove_staging_contents(candidate: Path, marker: Path) -> None:
             raise OSError(f"Unexpected entry in staging directory: {child}")
 
 
-def _remove_released_stage(candidate: Path) -> None:
+def _remove_released_stage(candidate: Path, *, replay=False) -> bool:
     """Revalidate and re-lock released ownership; keep the marker until data is gone."""
     marker = candidate / MARKER
     if (not _plain_directory(candidate) or is_link_or_reparse_point(marker)
             or not marker.is_file()):
-        return
+        return False
     try:
         with marker.open("r+b") as handle:
-            if not _valid_marker(handle) or not _lock(handle):
-                return
+            if not _valid_marker(handle, replay=replay) or not _lock(handle):
+                return False
             try:
                 _remove_staging_contents(candidate, marker)
             finally:
                 _unlock(handle)
         marker.unlink()
         candidate.rmdir()
+        return True
     except FileNotFoundError:
         # Another cache cleanup may remove the same released directory.
-        pass
+        return False
 
 
 def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,

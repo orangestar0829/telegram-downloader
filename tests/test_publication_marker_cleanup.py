@@ -102,12 +102,13 @@ def test_retired_marker_queue_stays_bounded_while_every_deleter_is_stalled(tmp_p
                 await asyncio.wait_for(wait_until(lambda: all(e.is_set() for e in entering)), 2)
                 for token in tokens[2:]:
                     await asyncio.wait_for(hold(token), 2)
-                assert cleanup._pending.qsize() == 2
+                with cleanup._ready:
+                    assert len(cleanup._pending) == 2
                 assert all(p.exists() for p in markers)
                 assert not any(ledger.publication_active((t,), reap=False) for t in tokens)
             finally:
                 release.set()
-            await asyncio.wait_for(wait_until(lambda: cleanup._pending.unfinished_tasks == 0), 2)
+            await asyncio.wait_for(wait_until(lambda: all(not p.exists() for p in markers[:4])), 2)
             assert [p.exists() for p in markers] == [False] * 4 + [True] * 2
 
         asyncio.run(run())

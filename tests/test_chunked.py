@@ -163,12 +163,15 @@ def test_ssd_staging_then_atomic_publish_to_other_volume(tmp_path, monkeypatch):
     monkeypatch.setattr(cache_budget.shutil, "disk_usage",
                         lambda path: SimpleNamespace(free=40 * cache_budget.GIB))
     from tgdl.temp_cleanup import temporary_root
-    real_temporary = downloader.tempfile.TemporaryDirectory
+    from tests.test_completed_stage_reclamation import wait_for_reclamation
+    real_owner = downloader.own_temporary
     staging_paths = []
-    def track_temporary(*args, **kwargs):
-        staging_paths.append(kwargs["dir"])
-        return real_temporary(*args, **kwargs)
-    monkeypatch.setattr(downloader.tempfile, "TemporaryDirectory", track_temporary)
+
+    def track_owner(path, **kwargs):
+        staging_paths.append(path.parent)
+        return real_owner(path, **kwargs)
+
+    monkeypatch.setattr(downloader, "own_temporary", track_owner)
     logs = []
     result = asyncio.run(downloader._download_one(
         client, message, output, "20261119_99",
@@ -180,7 +183,9 @@ def test_ssd_staging_then_atomic_publish_to_other_volume(tmp_path, monkeypatch):
     assert "最终保存" in logs[0]
     assert result.parent == output
     assert staging_paths == [temporary_root(staging), temporary_root(output)]
-    assert all(not list(path.iterdir()) for path in staging_paths)
+    assert not list(temporary_root(staging).iterdir())
+    asyncio.run(wait_for_reclamation(temporary_root(output)))
+    assert not list(temporary_root(output).iterdir())
 
 
 def test_staging_without_enough_space_waits_and_can_be_cancelled(tmp_path, monkeypatch):

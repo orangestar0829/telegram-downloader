@@ -16,6 +16,7 @@ from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.monitor_flow import SharedSpeedLimiter
 from tgdl.slots import SlotCoordinator, make_plan
+from tests.test_realtime_lifecycle import published_photos
 
 
 @pytest.mark.parametrize("account_id", ["default", "secondary"])
@@ -158,7 +159,7 @@ def test_workers_never_borrow_realtime_and_schedule_one_live_file_per_peer(
 
         assert slots.available(account_id, 2), "stopping releases in-flight tokens"
         assert history.contains(100, 1) and history.contains(200, 11) and history.contains(200, 12)
-        assert sorted(p.read_bytes() for p in settings.download_dir.rglob("*.jpg")) == [
+        assert sorted(p.read_bytes() for p in published_photos(settings.download_dir)) == [
             f"test data for {mid}".encode() for mid in sorted((1, 11, 12, next_job[1]), key=str)
         ]
         assert history.pending_count() == 1
@@ -340,7 +341,7 @@ def test_secondary_realtime_media_refused_by_telegram_is_never_marked_saved(tmp_
         assert runtime.client.reads == 1  # The normal media request; no alternate path.
         assert not history.contains(job.peer_id, job.message_id)
         assert not successes and not history.active_claims()
-        assert not list(settings.download_dir.rglob("*.jpg"))
+        assert not list(published_photos(settings.download_dir))
         assert any("下载失败" in line for line in logs)
         assert history.pending_for_peer(job.peer_id, account_id=account_id) == []
         assert history.pending_for_peer(job.peer_id, account_id=account_id,

@@ -21,6 +21,7 @@ from tests.test_realtime_lifecycle import (
     ACCOUNT,
     make_app,
     eventually,
+    published_photos,
     stop_monitor,
 )
 from tests.test_throttle_workers import setup_workers, LIVE_JOB
@@ -376,8 +377,9 @@ def test_graceful_stop_publishes_complete_staged_file(tmp_path, monkeypatch):
                 elapsed = time.monotonic() - before
                 ids = [x.message_id for x in h.pending_for_target(TARGET)]
                 assert elapsed < 5 and not ids
-                assert not staged[0].exists() and h.contains(PEER, 2)
-                assert len(list(app.settings.download_dir.rglob("*.jpg"))) == 1
+                assert h.contains(PEER, 2)
+                assert len(published_photos(app.settings.download_dir)) == 1
+                await eventually(lambda: not staged[0].exists())
                 assert c.downloads == [2]
             finally:
                 release.set()

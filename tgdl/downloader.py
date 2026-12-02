@@ -16,6 +16,7 @@ from collections.abc import Callable, Set
 from datetime import datetime, timezone
 from glob import escape as glob_escape
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
@@ -76,7 +77,7 @@ from tgdl.temp_cleanup import (
 PHOTO_TYPES = {"photo"}
 VIDEO_TYPES = {"video", "animation"}
 ALL_TYPES = PHOTO_TYPES | VIDEO_TYPES
-_STAGED_PUBLISH_LOCK = asyncio.Lock()
+_COPY_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int | None], asyncio.Lock] = WeakValueDictionary()
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv"}
@@ -511,11 +512,27 @@ def unique_path(path: Path) -> Path:
     raise RuntimeError(f"Cannot find a free filename for {path}")
 
 
+def _device_id(path: Path) -> int | None:
+    # st_dev identifies the mounted filesystem (volume serial on Windows).
+    # Drive letters alone miss mount points and aliases.
+    return path.stat().st_dev or None
+
+
 def same_volume(source: Path, destination_directory: Path) -> bool:
     """Decide whether publishing can be an atomic rename."""
     if os.name == "nt":
         return source.anchor.casefold() == destination_directory.anchor.casefold()
     return source.stat().st_dev == destination_directory.stat().st_dev
+
+
+def _copy_lock(device: int | None) -> asyncio.Lock:
+    # One loop serves the GUI accounts. Values live only while a copier holds
+    # or waits for the lock. Unknown volumes conservatively share one lane.
+    key = asyncio.get_running_loop(), device
+    lock = _COPY_LOCKS.get(key)
+    if lock is None:
+        lock = _COPY_LOCKS[key] = asyncio.Lock()
+    return lock
 
 
 async def resolve_channel(client: TelegramClient, target: str):
@@ -989,7 +1006,8 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
             # No implicit destructor can synchronously delete a deferred stage
             # if the reclaim queue is full or the event loop is shutting down.
             path = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-        stack.enter_context(own_temporary(path))
+        owner = own_temporary(path, reclaimable=True) if defer_delete is not None else own_temporary(path)
+        stack.enter_context(owner)
         return path
 
     def close():
@@ -1147,21 +1165,23 @@ async def _download_one(
     if realtime_account is not None:
         from hashlib import sha256
         prefix += "live-" + sha256(realtime_account.encode()).hexdigest()[:12] + "-"
-    # An SSD reservation accounts for staged bytes until deletion. For
-    # unreserved monitored jobs only, release the slot after a known commit.
     completed = False
 
-    def committed():
+    def committed() -> bool:
         return completed
 
-    defer_delete = committed if ssd_parent is None and (has_claim or realtime_publish is not None) else None
+    # Only the source directory is charged to the optional SSD reservation.
+    # When it is reserved, finish removing it before releasing those bytes.
+    defer_source_delete = (
+        committed if ssd_parent is None and (has_claim or realtime_publish is not None) else None
+    )
     # Per-task directories keep failed/cancelled partial files isolated.
     async with optional_staging_reservation(
         ssd_parent,
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        async with _owned_staging(cache_parent, prefix, defer_delete=defer_delete) as temporary:
+        async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete) as temporary:
             require_claim()
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
@@ -1401,12 +1421,14 @@ async def _download_one(
             elif not await read_disk(same_volume, saved_path, dest_dir, path=dest_dir):
                 # On cross-volume moves, first copy sequentially to a hidden
                 # incomplete destination, and publish only after full verification.
-                # Never interleave large file copies on a mechanical disk:
-                # one sequential publishing pass at a time.
+                # Serialize writes to this target volume, not unrelated disks.
                 require_claim()
-                async with _owned_staging(dest_dir, "tgdl-publish-", defer_delete=defer_delete) as publishing:
+                # This target-side copy has no SSD lease. After a confirmed
+                # publication and owner close, reclaim it independently.
+                async with _owned_staging(dest_dir, "tgdl-publish-", defer_delete=committed) as publishing:
                     partial = publishing / f"data{suffix}"
-                    async with _STAGED_PUBLISH_LOCK:
+                    device = await read_disk(_device_id, dest_dir)
+                    async with _copy_lock(device):
                         require_claim()
                         stop_copy = threading.Event()
                         await finish_file_write(

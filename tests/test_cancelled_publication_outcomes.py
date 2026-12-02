@@ -179,8 +179,8 @@ def test_stage_cleanup_error_does_not_change_transfer_outcome(tmp_path, monkeypa
     actual_owner = downloader.own_temporary
 
     @contextmanager
-    def denied_cleanup(directory):
-        with actual_owner(directory):
+    def denied_cleanup(directory, **kwargs):
+        with actual_owner(directory, **kwargs):
             yield
             raise PermissionError("cleanup error sentinel")
 

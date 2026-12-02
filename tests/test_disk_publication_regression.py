@@ -27,6 +27,7 @@ from tests.test_realtime_lifecycle import (
     GROUP,
     post,
     OfflineTelegram,
+    published_photos,
 )
 from tests.test_realtime_release_regressions import row
 
@@ -368,7 +369,7 @@ def test_canceled_competitor_keeps_other_staged_transfer(tmp_path, monkeypatch):
                 await asyncio.wait_for(a, 2)
                 assert h.publication_intent(LIVE_PEER, 99) is None
                 assert h.contains(LIVE_PEER, 99)
-                files = list(root.rglob("*.jpg"))
+                files = published_photos(root)
                 assert len(files) == 1
                 from tests.test_realtime_lifecycle import payload
 

@@ -30,8 +30,8 @@ def test_other_channel_completes_during_blocked_staging(tmp_path, monkeypatch, w
         assert release.wait(5), "staging blocked the event loop"
 
     @contextmanager
-    def slow_owner(path):
-        with real_owner(path):
+    def slow_owner(path, **kwargs):
+        with real_owner(path, **kwargs):
             stage = "cross_volume" if path.name.startswith("tgdl-publish-") else "initial"
             if path_a in path.parents and where == stage:
                 block()
@@ -204,8 +204,8 @@ def test_commit_and_success_log_precede_cancelled_stage_cleanup(tmp_path, monkey
     entered, release = threading.Event(), threading.Event()
 
     @contextmanager
-    def owner(directory):
-        with actual(directory):
+    def owner(directory, **kwargs):
+        with actual(directory, **kwargs):
             yield
             if directory.name.startswith("tgdl-publish-") == cross_volume:
                 entered.set()

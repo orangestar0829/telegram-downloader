@@ -47,8 +47,8 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
         real_owner = downloader.own_temporary
 
         @contextmanager
-        def delayed_owner_exit(path):
-            with real_owner(path):
+        def delayed_owner_exit(path, **kwargs):
+            with real_owner(path, **kwargs):
                 yield
             if path.parent == staged_root:
                 marker_released.set()
@@ -87,7 +87,7 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
         return result
 
     monkeypatch.setattr(shutil, "rmtree", lambda p, *a, **k: slow_delete(real_rmtree, p, *a, **k))
-    monkeypatch.setattr(temp_cleanup, "_remove_released_stage", lambda p: slow_delete(real_reclaim, p))
+    monkeypatch.setattr(temp_cleanup, "_remove_released_stage", lambda p, **k: slow_delete(real_reclaim, p, **k))
 
     async def run():
         msg = message()
@@ -167,7 +167,7 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
     asyncio.run(run())
 
 
-def test_stalled_reclaimer_keeps_bounded_backlog_and_leaves_marked_overflow(tmp_path, monkeypatch):
+def test_stalled_reclaimer_keeps_bounded_backlog_and_replays_marked_overflow(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     real_remove = temp_cleanup._remove_released_stage
     monkeypatch.setattr(temp_cleanup, "_RECLAIM_PENDING_PER_VOLUME", 1)
@@ -175,28 +175,27 @@ def test_stalled_reclaimer_keeps_bounded_backlog_and_leaves_marked_overflow(tmp_
     paths = [root / f"tgdl-test-{i}" for i in range(3)]
     for path in paths:
         path.mkdir()
-        with temp_cleanup.own_temporary(path):
+        with temp_cleanup.own_temporary(path, reclaimable=True):
             pass
 
-    def blocked_remove(path):
+    def blocked_remove(path, **kwargs):
         if path == paths[0]:
             entered.set()
             assert release.wait(5)
-        real_remove(path)
+        return real_remove(path, **kwargs)
 
     monkeypatch.setattr(temp_cleanup, "_remove_released_stage", blocked_remove)
     assert temp_cleanup.enqueue_staging_reclamation(paths[0])
     try:
         assert entered.wait(2)
         assert temp_cleanup.enqueue_staging_reclamation(paths[1])
-        assert not temp_cleanup.enqueue_staging_reclamation(paths[2])
+        assert temp_cleanup.enqueue_staging_reclamation(paths[2])
         assert (paths[2] / temp_cleanup.MARKER).is_file()
     finally:
         release.set()
 
         asyncio.run(wait_for_reclamation(root))
-    assert not paths[0].exists() and not paths[1].exists()
-    assert (paths[2] / temp_cleanup.MARKER).is_file()
+    assert not any(path.exists() for path in paths)
 
 
 def test_reclaim_does_not_follow_directory_links(tmp_path):

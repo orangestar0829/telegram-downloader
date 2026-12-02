@@ -16,12 +16,17 @@ from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.monitor import configure_monitor_mode, load_channels, save_channels
 from tgdl.realtime_runtime import RealtimeDispatch
 from tgdl.slots import SlotCoordinator, make_plan
+from tgdl.temp_cleanup import CACHE_DIR
 
 
 PEER = 84563
 TARGET = "@joined_test"
 ACCOUNT = "default"
 GROUP = Channel(PEER, "Joined test", ChatPhotoEmpty(), None, broadcast=True)
+
+
+def published_photos(root):
+    return [p for p in root.rglob("*.jpg") if CACHE_DIR not in p.relative_to(root).parts]
 
 
 def payload(mid):
@@ -244,7 +249,7 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
         assert not history.contains(PEER, 1)
         assert history.pending_count() == 0
         assert not history.active_claims()
-        files = {p.read_bytes() for p in (tmp_path / "files").rglob("*.jpg")}
+        files = {p.read_bytes() for p in published_photos(tmp_path / "files")}
         assert files == {payload(mid) for mid in (49, 51, 52, 53, 54, 55, 56, 57, 58)}
 
     history = DownloadHistory(db_path)
@@ -352,9 +357,9 @@ def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_pa
             assert ledger.contains(PEER, 99)
             release_a.set()
             await asyncio.wait_for(tasks[0], 3)
-            files = list(root.rglob("*.jpg"))
+            files = published_photos(root)
             assert len(files) == 1 and files[0].read_bytes() == payload(99)
-            assert not list((root / CACHE_DIR).rglob("*.jpg"))
+            await eventually(lambda: not list((root / CACHE_DIR).rglob("*.jpg")))
         finally:
             release_a.set()
             release_b.set()

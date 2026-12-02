@@ -14,7 +14,7 @@ from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_runtime import FreshPush, LocalPublicationRecovery, recover_claimed, transfer_push
 from tgdl.slots import SlotCoordinator, make_plan
 from tests.test_independent_publication_recovery import pending, wait_until
-from tests.test_realtime_lifecycle import PEER, TARGET, GROUP, OfflineTelegram, payload, post
+from tests.test_realtime_lifecycle import PEER, TARGET, GROUP, OfflineTelegram, payload, post, published_photos
 from tests.test_realtime_release_regressions import row
 
 
@@ -77,7 +77,7 @@ def test_two_stalled_recoveries_dont_block_published_fresh_push(tmp_path, monkey
                     on_saved=logs.append, on_progress=lambda *_: None, log=logs.append,
                 ), 2)
                 assert history.contains(PEER, 99), logs
-                assert [p.read_bytes() for p in media.rglob("*.jpg")] == [payload(99)]
+                assert [p.read_bytes() for p in published_photos(media)] == [payload(99)]
                 assert all(history.publication_intent(mid, 1) for mid in (1, 2))
                 release.set()
                 await asyncio.wait_for(wait_until(lambda: all(history.contains(mid, 1) for mid in (1, 2))), 2)
