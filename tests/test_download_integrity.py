@@ -1,4 +1,5 @@
 """Offline tests for size/variant verification and no-clobber publication."""
+from unittest.mock import AsyncMock
 import asyncio
 import errno
 import os
@@ -193,7 +194,7 @@ def test_dangling_link_does_not_get_replaced(tmp_path):
 def test_collision_during_cross_volume_copy_preserves_newly_occupied_path(tmp_path, monkeypatch):
     folder = tmp_path / "media"
     occupied = folder / f"{BASE}.mp4"
-    monkeypatch.setattr(downloader, "same_volume", lambda source, destination: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     real_copy = downloader._copy_staged_media
 
     def occupy_while_copying(source, partial, stop):

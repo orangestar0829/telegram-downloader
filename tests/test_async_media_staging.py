@@ -1,4 +1,5 @@
 """Offline slow-media-volume and staging ownership regressions."""
+from unittest.mock import AsyncMock
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -49,7 +50,7 @@ def test_other_channel_completes_during_blocked_staging(tmp_path, monkeypatch, w
     monkeypatch.setattr(downloader, "own_temporary", slow_owner)
     monkeypatch.setattr(Path, "open", slow_open)
     monkeypatch.setattr(downloader, "same_volume",
-                        lambda source, target: target != path_a or where != "cross_volume")
+                        AsyncMock(side_effect=lambda src, dst, **kw: dst != path_a or where != "cross_volume"))
 
     async def run():
         stats = downloader.DownloadStats()
@@ -212,7 +213,7 @@ def test_commit_and_success_log_precede_cancelled_stage_cleanup(tmp_path, monkey
                 assert release.wait(5)
 
     monkeypatch.setattr(downloader, "own_temporary", owner)
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: not cross_volume)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=not cross_volume))
 
     async def run():
         stats, logs = downloader.DownloadStats(), []

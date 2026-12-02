@@ -15,8 +15,8 @@ from pathlib import Path
 from dataclasses import dataclass, field
 
 from tgdl.disk_probe import _volume as disk_volume_key
-from tgdl.disk_probe import finish_file_write, read_disk, read_ledger, read_owner_marker, read_recovery_disk
-from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.disk_probe import finish_file_write, read_disk, read_ledger, read_owner_marker, read_recovery_disk, read_ssd
+from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
 
 
 @dataclass(frozen=True)
@@ -110,10 +110,17 @@ def _publication_lock(path, peer, mid):
 
 
 async def publication_is_active(ledger, intent):
-    return await read_owner_marker(
-        lambda: ledger.publication_active(intent, reap=False), path=ledger.path,
-        dedupe=("publication-owner", ledger.path, intent),
-    )
+    for delay in (*MARKER_OPEN_DELAYS, None):
+        try:
+            return await read_owner_marker(
+                lambda: ledger.publication_active(intent, reap=False, defer_open_retry=True),
+                path=ledger.path, dedupe=("publication-owner", ledger.path, intent),
+            )
+        except MarkerOpenDeferred as exc:
+            if delay is None:
+                raise exc.error from None
+        # Back off outside the event loop's worker pools and outside SQLite.
+        await asyncio.sleep(delay)
 
 
 @asynccontextmanager
@@ -144,7 +151,7 @@ async def _owned_publication(ledger, token):
 
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
-                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None):
+                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None, ssd_source=False):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -155,7 +162,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
         return outcome
 
     source = source.absolute()
-    identity = await read_disk(ledger.publication_source_identity, source, size)
+    identity = await (read_ssd if ssd_source else read_disk)(ledger.publication_source_identity, source, size)
     async with _publication_lock(ledger.path, job.peer_id, job.message_id):
         token = uuid.uuid4().hex
         pending = None

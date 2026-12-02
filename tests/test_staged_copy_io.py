@@ -1,4 +1,5 @@
 """Actual media writes may need to drain without blocking the download loop."""
+from unittest.mock import AsyncMock
 import asyncio
 import threading
 from pathlib import Path
@@ -22,7 +23,7 @@ def test_stalled_cross_volume_copy_does_not_block_worker_loop(work, monkeypatch)
         return open_file(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", stalled_open)
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     message = SimpleNamespace(
         id=MESSAGE,
         media=SimpleNamespace(document=SimpleNamespace(size=len(PAYLOAD), mime_type="video/mp4")),

@@ -1,4 +1,5 @@
 """Monitor publication must be owned by the current durable lease generation."""
+from unittest.mock import AsyncMock
 import asyncio
 import sqlite3
 from pathlib import Path
@@ -109,7 +110,7 @@ def test_expired_completed_transfer_cannot_replace_new_attempt(work, account):
 
 def test_cross_volume_copy_is_fenced_after_awaiting(work, monkeypatch):
     first, later, folder, clock, token, db = work
-    monkeypatch.setattr(downloader, "same_volume", lambda source, destination: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     real_copy = downloader._copy_staged_media
     newer = []
 

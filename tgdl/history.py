@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sqlite3
@@ -17,6 +18,26 @@ from pathlib import Path
 from tgdl.paths import prepare_data_dir
 from tgdl.publication_marker import defer_marker_removal, marker_identity
 from tgdl.temp_cleanup import _lock as lock_file, _unlock as unlock_file
+
+# Windows may deny new opens during a delete or while a reader denies sharing.
+# Finite delays: a real ACL denial is not proof that a publisher has gone away.
+MARKER_OPEN_DELAYS = (0.01, 0.03, 0.07, 0.14)
+
+
+class MarkerOpenDeferred(Exception):
+    """A single open was inconclusive. The async caller owns the bounded retry."""
+
+    def __init__(self, error: OSError):
+        super().__init__(str(error))
+        self.error = error
+
+
+def _can_retry_marker_open(exc: OSError) -> bool:
+    code = getattr(exc, "winerror", None)
+    # Path.open uses the Windows CRT, which may report just EACCES.
+    return (code in (5, 32, 33, 303)
+            or (code is None and os.name == "nt" and exc.errno == errno.EACCES))
+
 
 _DEFAULT_BUSY_TIMEOUT_MS = 30_000
 _REALTIME_BUSY_TIMEOUT_MS = 25
@@ -1181,21 +1202,34 @@ class DownloadHistory:
         except OSError:
             return None  # Unknown identity: retain the released marker.
 
-    def publication_active(self, intent, *, reap=True, defer_reap=False) -> bool:
+    def publication_active(self, intent, *, reap=True, defer_reap=False, defer_open_retry=False) -> bool:
         if intent is None:
             return False
         try:
             marker = self._publisher_marker(intent[0])
         except ValueError:
             return False
-        try:
-            with marker.open("r+b") as probe:
-                if not lock_file(probe):
-                    return True
-                unlock_file(probe)
-                identity = self._marker_identity(probe) if reap and defer_reap else None
-        except FileNotFoundError:
-            return False
+        for delay in (*MARKER_OPEN_DELAYS, None):
+            try:
+                probe = marker.open("r+b")
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                if not _can_retry_marker_open(exc):
+                    raise
+                if defer_open_retry:
+                    raise MarkerOpenDeferred(exc) from exc
+                if delay is None:
+                    raise
+                # Synchronous callers probe before opening a SQLite transaction.
+                time.sleep(delay)
+            else:
+                break
+        with probe:
+            if not lock_file(probe):
+                return True
+            unlock_file(probe)
+            identity = self._marker_identity(probe) if reap and defer_reap else None
         if not reap:
             return False
         # Reap a marker left by a crashed process. Tokens are never reused.

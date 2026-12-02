@@ -91,8 +91,8 @@ def test_two_stalled_recoveries_dont_block_published_fresh_push(tmp_path, monkey
 
 def test_canceled_recoveries_keep_their_budget_and_can_be_rejoined(monkeypatch):
     # Tiny total keeps the test small. Three unrelated stalled volumes fill
-    # all recovery capacity (seven reserved seats remain for media/owner/ledger/claim).
-    monkeypatch.setattr(disk_probe, "_TOTAL", 10)
+    # all recovery capacity; eight reserved seats remain for media/SSD/owner/ledger/claim.
+    monkeypatch.setattr(disk_probe, "_TOTAL", 11)
     monkeypatch.setattr(disk_probe, "_volume", lambda path: path)
     release = threading.Event()
     entered = [threading.Event() for _ in range(4)]
@@ -117,7 +117,7 @@ def test_canceled_recoveries_keep_their_budget_and_can_be_rejoined(monkeypatch):
             extra = asyncio.create_task(read(3))
             # Other classes can still start on the *same* volume. Neither
             # canceling all waiters nor a recovery restart frees physical slots.
-            for read_live in (disk_probe.read_disk, disk_probe.read_ledger):
+            for read_live in (disk_probe.read_disk, disk_probe.read_ssd, disk_probe.read_ledger):
                 assert await asyncio.wait_for(read_live(str, 0), 2) == "0"
             assert not entered[3].is_set()
             extra.cancel()
@@ -225,7 +225,7 @@ def test_claimed_recovery_has_space_when_background_volumes_exhaust_budget(tmp_p
             recovery = LocalPublicationRecovery()
             try:
                 recovery.kick(history, lambda line: None)
-                await asyncio.wait_for(wait_until(lambda: sum(e.is_set() for e in started.values()) >= 9), 2)
+                await asyncio.wait_for(wait_until(lambda: sum(e.is_set() for e in started.values()) >= 8), 2)
                 # Let the final queued old entry run its first admission check.
                 await asyncio.sleep(0)
                 # Introduced only after the sweep filled its workers. The

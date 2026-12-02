@@ -1,4 +1,5 @@
 """Offline tests for byte-range assembly without a Telegram login."""
+from unittest.mock import AsyncMock
 import asyncio
 import pytest
 from tgdl.chunked import (
@@ -159,7 +160,7 @@ def test_ssd_staging_then_atomic_publish_to_other_volume(tmp_path, monkeypatch):
     )
     output = tmp_path / "hdd" / "videos"
     staging = tmp_path / "ssd" / "staging"
-    monkeypatch.setattr(downloader, "same_volume", lambda src, dst: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     monkeypatch.setattr(cache_budget.shutil, "disk_usage",
                         lambda path: SimpleNamespace(free=40 * cache_budget.GIB))
     from tgdl.temp_cleanup import temporary_root

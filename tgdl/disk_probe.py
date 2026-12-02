@@ -12,8 +12,11 @@ _LOCK = Lock()
 # common capacity, but never the seats reserved for another class. Sweeping
 # old publications must not consume the last seat for a real download claim.
 _MEDIA, _RECOVERY, _OWNER, _LEDGER = ({}, 2), ({}, 2), ({}, 2), ({}, 2)
+# A slow configured cache must not take both target seats, even when a
+# Windows folder mount and the cache have the same lexical drive key.
+_SSD = {}, 1
 _CLAIM_RECOVERY = {}, 1
-_POOLS = (_MEDIA, _RECOVERY, _OWNER, _LEDGER, _CLAIM_RECOVERY)
+_POOLS = (_MEDIA, _SSD, _RECOVERY, _OWNER, _LEDGER, _CLAIM_RECOVERY)
 _PER_VOLUME = 2
 _TOTAL = 16
 
@@ -93,6 +96,11 @@ async def read_disk(read, *args, path=None, dedupe=None):
     return await _run_disk(read, *args, path=path, dedupe=dedupe)
 
 
+async def read_ssd(read, *args, path=None, dedupe=None):
+    """Probe a configured SSD cache without borrowing the seats reserved for destinations."""
+    return await _run_disk(read, *args, path=path, dedupe=dedupe, pool=_SSD)
+
+
 async def read_recovery_disk(read, *args, path, dedupe, claimed=False):
     """Share the same intent probe, but reserve capacity for foreground claims."""
     pool, share = (_CLAIM_RECOVERY, _RECOVERY) if claimed else (_RECOVERY, _CLAIM_RECOVERY)
@@ -109,13 +117,13 @@ async def read_ledger(read, *args):
     return await _run_disk(read, *args, pool=_LEDGER)
 
 
-async def setup_disk_folder(setup, *, root, key):
+async def setup_disk_folder(setup, *, root, key, ssd=False):
     """A canceled waiter may leave an empty folder/binding, never media or download history."""
-    return await _run_disk(setup, path=root, dedupe=("folder-setup", root, key))
+    return await (read_ssd if ssd else read_disk)(setup, path=root, dedupe=("folder-setup", root, key))
 
 
-async def ensure_directory(path):
-    await setup_disk_folder(lambda: path.mkdir(parents=True, exist_ok=True), root=path, key="mkdir")
+async def ensure_directory(path, *, ssd=False):
+    await setup_disk_folder(lambda: path.mkdir(parents=True, exist_ok=True), root=path, key="mkdir", ssd=ssd)
 
 
 class _WriteWaiter(asyncio.Future):

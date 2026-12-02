@@ -1,4 +1,5 @@
 """Volume decisions and the authoritative OS cross-device publication result."""
+from unittest.mock import AsyncMock
 import asyncio
 import errno
 import os
@@ -21,13 +22,13 @@ def test_windows_drive_letter_is_not_a_volume(monkeypatch):
     ids = {src: "volume-a", mounted: "volume-b", alias: "volume-a"}
     monkeypatch.setattr(downloader, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(downloader, "_windows_volume_guid", ids.get, raising=False)
-    assert not downloader.same_volume(src, mounted)
-    assert downloader.same_volume(src, alias)
-    assert downloader.same_volume(src, unknown) is None
-    assert downloader.same_volume(unknown / "independent-cache/file", unknown) is None
+    assert not asyncio.run(downloader.same_volume(src, mounted))
+    assert asyncio.run(downloader.same_volume(src, alias))
+    assert asyncio.run(downloader.same_volume(src, unknown)) is None
+    assert asyncio.run(downloader.same_volume(unknown / "independent-cache/file", unknown)) is None
     # Both identifiers may be unavailable on SMB. This stage is allocated
     # immediately below the target's own controlled cache; don't duplicate it.
-    assert downloader.same_volume(unknown / ".tgdl-cache/task/file", unknown)
+    assert asyncio.run(downloader.same_volume(unknown / ".tgdl-cache/task/file", unknown))
 
 
 @pytest.mark.parametrize("same_hint", [True, None], ids=["stale-hint", "no-volume-id"])
@@ -39,7 +40,7 @@ def test_ssd_volume_publication_reuses_local_bytes(tmp_path, monkeypatch, claime
     occupied.write_bytes(b"other process")
     calls = []
     monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=100 * cache_budget.GIB))
-    monkeypatch.setattr(downloader, "same_volume", lambda src, dst: same_hint)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=same_hint))
     real_link = os.link
 
     def mounted_link(src, dst):
@@ -109,7 +110,7 @@ def test_kernel_cross_device_rejection_copies_once(tmp_path, monkeypatch):
     source = Path(__file__).resolve()
     if source.stat().st_dev == tmp_path.stat().st_dev or os.name == "nt":
         pytest.skip("requires two different POSIX filesystems")
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: True)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=True))
     final = tmp_path / "finished.txt"
     attempts = []
 
@@ -148,7 +149,7 @@ def test_fresh_push_checks_final_folder_and_fences_cross_volume_copy(
     peer = GROUP.id
     job = PendingMedia(peer, mid, TARGET, GROUP.title, "photo", "img")
 
-    def check(source, folder):
+    async def check(source, folder, **kwargs):
         checked.append((source, folder))
         return initial_same
 
@@ -230,7 +231,7 @@ def test_win32_unsupported_hardlink_then_rename_error_17_is_authoritative(tmp_pa
 def test_other_commit_errors_are_not_treated_as_media_cross_device(tmp_path, monkeypatch):
     src = tmp_path / "complete"
     src.write_bytes(COMPLETE)
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: True)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=True))
     def no_copy(*args):
         pytest.fail("must not retry a history/logging failure as a publication")
     monkeypatch.setattr(downloader, "_copy_staged_media", no_copy)
@@ -254,4 +255,4 @@ def test_relative_destination_uses_its_private_stage_on_unknown_volume(tmp_path,
     root = Path("media")
     staged = (root / ".tgdl-cache/task/file").absolute()
     monkeypatch.setattr(downloader, "_windows_volume_guid", lambda _: None)
-    assert downloader.same_volume(staged, root)
+    assert asyncio.run(downloader.same_volume(staged, root))

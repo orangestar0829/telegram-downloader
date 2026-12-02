@@ -63,7 +63,7 @@ from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
-from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, setup_disk_folder
+from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read_ssd, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
@@ -71,7 +71,7 @@ from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_si
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
     CACHE_DIR, PEER_DOWNLOADS_DIR, enqueue_staging_reclamation, is_link_or_reparse_point, own_temporary,
-    remove_staging_tree, run_staging_write, temporary_root,
+    remove_staging_tree, run_staging_write, ssd_staging_scope, temporary_root,
 )
 from tgdl.windows_volume import is_registered_windows_mount, windows_volume_guid as _windows_volume_guid
 
@@ -535,12 +535,6 @@ def unique_path(path: Path) -> Path:
     raise RuntimeError(f"Cannot find a free filename for {path}")
 
 
-def _device_id(path: Path) -> int | None:
-    # st_dev identifies the mounted filesystem (volume serial on Windows).
-    # Drive letters alone miss mount points and aliases.
-    return path.stat().st_dev or None
-
-
 def _in_private_cache(source: Path, parent: Path) -> bool:
     # mkdtemp can return an absolute path for a relative download root.
     if not source.is_absolute():
@@ -550,22 +544,26 @@ def _in_private_cache(source: Path, parent: Path) -> bool:
     return source.parent.parent == parent / CACHE_DIR
 
 
-def same_volume(source: Path, destination_directory: Path) -> bool | None:
+def _volume_identity(path: Path) -> str | int | None:
+    return _windows_volume_guid(path) if os.name == "nt" else path.stat().st_dev
+
+
+async def same_volume(source: Path, destination_directory: Path, *, ssd_source=False) -> bool | None:
     """True for adjacent/known same; None when independent volume IDs are unknown."""
-    if os.name == "nt":
-        # This private stage was created inside the target's own non-reparse
-        # cache. Even on SMB, try no-clobber publication before duplicating it.
-        if _in_private_cache(source, destination_directory):
-            return True
-        src = _windows_volume_guid(source)
-        if src is None:
-            return None
-        dest = _windows_volume_guid(destination_directory)
-        return None if dest is None else src == dest
-    return source.stat().st_dev == destination_directory.stat().st_dev
+    # This private stage was created inside the Windows target's own non-reparse
+    # cache. Even on SMB, try no-clobber publication before duplicating it.
+    if os.name == "nt" and _in_private_cache(source, destination_directory):
+        return True
+    # An SSD can hang indefinitely. Never hold a target probe while querying
+    # the source (or vice versa); two mounts may both be spelled C:\...
+    src = await (read_ssd if ssd_source else read_disk)(_volume_identity, source)
+    if src is None:
+        return None
+    dest = await read_disk(_volume_identity, destination_directory)
+    return None if dest is None else src == dest
 
 
-def _copy_lock(device: int | None) -> asyncio.Lock:
+def _copy_lock(device: str | int | None) -> asyncio.Lock:
     # One loop serves the GUI accounts. Values live only while a copier holds
     # or waits for the lock. Unknown volumes conservatively share one lane.
     key = asyncio.get_running_loop(), device
@@ -1026,12 +1024,13 @@ async def download_channel(
 
 
 @asynccontextmanager
-async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[], bool] | None = None):
+async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[], bool] | None = None,
+                         ssd_stage=False):
     """Keep mkdir, marker locking and cleanup off the shared download loop."""
     # This shared root owns no payload or marker; stop waiting immediately
     # if canceled even if the drive hasn't returned from root setup.
     root = await setup_disk_folder(
-        lambda: temporary_root(parent, create=True), root=parent, key="cache-root",
+        lambda: temporary_root(parent, create=True), root=parent, key="cache-root", ssd=ssd_stage,
     )
     stack = ExitStack()
     started = False
@@ -1065,13 +1064,15 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
                     remove_staging_tree(path)
 
     try:
-        yield await run_staging_write(enter, path=root)
+        owned = await run_staging_write(enter, path=root, ssd_stage=ssd_stage)
+        with ssd_staging_scope(owned) if ssd_stage else nullcontext():
+            yield owned
     finally:
         # An unstarted setup can be dropped. If it started, it has drained
         # and every resource registered by it must now be closed.
         if started:
             try:
-                await run_staging_write(close, path=root, must_run=True)
+                await run_staging_write(close, path=root, must_run=True, ssd_stage=ssd_stage)
             except OSError as exc:
                 # A locked temporary file is a cleanup issue, not a reason
                 # to retry a completed download or mask its primary error.
@@ -1079,10 +1080,10 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
 
 
 async def _publish_on_destination(source, folder, size, suffix, publish, *, require_current,
-                                  committed, fresh_root=None):
+                                  committed, fresh_root=None, ssd_source=False):
     """Publish once from local bytes, staging on the actual destination if needed."""
     require_current()
-    same = await read_disk(same_volume, source, folder, path=folder)
+    same = await same_volume(source, folder, ssd_source=ssd_source)
     # Fresh pushes allocate in the controlled global cache before the channel
     # binding is known. On SMB there may be no volume ID even on the same
     # share. Try an atomic publish only for this verified root/child pair.
@@ -1103,7 +1104,9 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
     # the background after a confirmed commit and after closing its owner.
     async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
         partial = staging / f"data{suffix}"
-        device = await read_disk(_device_id, folder)
+        # A Windows serial can collide (e.g. with a cloned volume); use
+        # the same actual volume identity as the publication decision.
+        device = (await read_disk(_volume_identity, folder)) or None
         async with _copy_lock(device):
             require_current()
             stop = threading.Event()
@@ -1258,7 +1261,8 @@ async def _download_one(
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete) as temporary:
+        async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
+                                  ssd_stage=ssd_parent is not None) as temporary:
             require_claim()
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
@@ -1392,7 +1396,7 @@ async def _download_one(
                 transfer.emit("失败", force=True)
                 return None
             saved_path = Path(saved)
-            size = await read_disk(_regular_media_size, saved_path)
+            size = await (read_ssd if ssd_parent is not None else read_disk)(_regular_media_size, saved_path)
             # When the variant has no exact size metadata, use the actual
             # direct transfer's authoritative callback total if available.
             transfer_size = expected_size if expected_size is not None else transfer.total or None
@@ -1486,6 +1490,7 @@ async def _download_one(
                     history, job, account_id, dest_dir.name, source, size, dest_dir, suffix,
                     current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
                     claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
+                    ssd_source=ssd_parent is not None and source == saved_path,
                 )
                 return final_path if published else None
 
@@ -1497,7 +1502,7 @@ async def _download_one(
                 return final_path if published else None
             return await _publish_on_destination(
                 saved_path, dest_dir, size, suffix, publish_ready,
-                require_current=require_claim, committed=committed,
+                require_current=require_claim, committed=committed, ssd_source=ssd_parent is not None,
             )
 
 

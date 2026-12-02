@@ -12,6 +12,7 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
@@ -26,20 +27,42 @@ PEER_DOWNLOADS_DIR = "tgdl-by-peer"
 CACHE_DIR = ".tgdl-cache"
 
 # Keep staging cleanup independent of a saturated default publication pool.
-_STAGING_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="tgdl-staging")
+_STAGING_WORKERS = 8
+_STAGING_EXECUTOR = ThreadPoolExecutor(max_workers=_STAGING_WORKERS, thread_name_prefix="tgdl-staging")
 _STAGING_LOCK = Lock()
 _STAGING_ACTIVE = {}
 _STAGING_PER_VOLUME = 2
+# Preserve two foreground seats even if SSD staging stalls on several volumes.
+_SSD_STAGING_LIMIT = _STAGING_WORKERS - _STAGING_PER_VOLUME
+_SSD_STAGE = ContextVar("tgdl_ssd_stage", default=None)
 
 
-async def run_staging_write(write, *args, path: Path, must_run=False, **kwargs):
+@contextmanager
+def ssd_staging_scope(path: Path):
+    """Label chunk/stream writes to this owned stage, not its target-side copy."""
+    token = _SSD_STAGE.set(path.absolute())
+    try:
+        yield
+    finally:
+        _SSD_STAGE.reset(token)
+
+
+async def run_staging_write(write, *args, path: Path, must_run=False, ssd_stage=False, **kwargs):
     """Limit work per volume before it can occupy a staging worker."""
-    key = disk_volume_key(path.absolute())
+    path = path.absolute()
+    stage = _SSD_STAGE.get()
+    ssd_stage = ssd_stage or (stage is not None and path.is_relative_to(stage))
+    # Drive letters can conceal a second mounted volume. Separate roles
+    # without touching either disk to decide where to queue the write.
+    key = ssd_stage, disk_volume_key(path)
     interrupted = None
     while True:
         with _STAGING_LOCK:
             active = _STAGING_ACTIVE.get(key, 0)
-            if active < _STAGING_PER_VOLUME:
+            has_capacity = (not ssd_stage or sum(
+                count for (is_ssd, _), count in _STAGING_ACTIVE.items() if is_ssd
+            ) < _SSD_STAGING_LIMIT)
+            if has_capacity and active < _STAGING_PER_VOLUME:
                 _STAGING_ACTIVE[key] = active + 1
                 break
         try:

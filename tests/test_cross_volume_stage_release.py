@@ -1,4 +1,5 @@
 """The target-side copy does not belong to the source SSD reservation."""
+from unittest.mock import AsyncMock
 import asyncio
 import shutil
 import threading
@@ -39,7 +40,7 @@ def test_committed_cross_volume_copy_releases_slot_after_ssd_cleanup(tmp_path, m
     monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: intercept(real_rmtree, *a, **k))
     monkeypatch.setattr(cache_budget, "_budgets", {})
     monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=100 * cache_budget.GIB))
-    monkeypatch.setattr(downloader, "same_volume", lambda src, dst: dst != target)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(side_effect=lambda src, dst, **kw: dst != target))
     monkeypatch.setattr(downloader, "chunkable_document", lambda target, _: target.media.document)
 
     class ChunkClient(Client):
@@ -93,7 +94,8 @@ def test_committed_cross_volume_copy_releases_slot_after_ssd_cleanup(tmp_path, m
     asyncio.run(run())
 
 
-def test_cross_volume_copy_is_serialized_by_destination_device(tmp_path, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True], ids=["posix-device", "windows-guid"])
+def test_cross_volume_copy_is_serialized_by_destination_volume(tmp_path, monkeypatch, windows):
     from contextlib import asynccontextmanager
     import os
 
@@ -105,14 +107,24 @@ def test_cross_volume_copy_is_serialized_by_destination_device(tmp_path, monkeyp
     # Distinct paths may identify the same disk. Only replace the volume
     # metadata; stage setup, copy, validation and publication are real.
     devices = {slow: 10001, same: 10001, other: 10002}
+    if windows:
+        monkeypatch.setattr(downloader, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+        monkeypatch.setattr(downloader, "_windows_volume_guid", lambda path: f"volume:{devices[path]}")
+    else:
+        monkeypatch.setattr(downloader, "os", SimpleNamespace(**(vars(os) | {"name": "posix"})))
+
+    class DeviceStat:
+        def __init__(self, info, device):
+            self.info = info
+            self.st_dev = device
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
 
     def stat(path, *args, **kwargs):
         info = actual_stat(path, *args, **kwargs)
-        if path in devices:
-            fields = list(info)
-            fields[2] = devices[path]  # os.stat_result.st_dev
-            return os.stat_result(fields)
-        return info
+        # Preserve native Windows reparse flags while simulating cloned serials.
+        return DeviceStat(info, 10001 if windows else devices[path]) if path in devices else info
 
     def copy_with_block(source, target, stop):
         destination = target.parents[2]
@@ -131,7 +143,7 @@ def test_cross_volume_copy_is_serialized_by_destination_device(tmp_path, monkeyp
             yield path
 
     monkeypatch.setattr(Path, "stat", stat)
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     monkeypatch.setattr(downloader, "_copy_staged_media", copy_with_block)
     monkeypatch.setattr(downloader, "_owned_staging", observe_staged)
 

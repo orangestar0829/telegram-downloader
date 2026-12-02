@@ -1,3 +1,4 @@
+from unittest.mock import AsyncMock
 import asyncio
 import sqlite3
 import threading
@@ -177,7 +178,7 @@ def test_read_only_probe_releases_global_crossvolume_copy_lock(tmp_path, monkeyp
                 assert release.wait(3)
         return real_existing(folder, *args)
 
-    monkeypatch.setattr(downloader, "same_volume", lambda *_: False)
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
     monkeypatch.setattr(downloader, "_existing_media", slow_if_done)
 
     async def run():

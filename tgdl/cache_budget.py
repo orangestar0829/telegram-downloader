@@ -11,19 +11,25 @@ import os
 import shutil
 from collections import deque
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from tgdl.disk_probe import ensure_directory, read_disk
+from tgdl.disk_probe import ensure_directory, read_ssd
 from tgdl.temp_cleanup import is_link_or_reparse_point, staging_orphan_bytes, temporary_root
+from tgdl.windows_volume import windows_volume_guid
 
 GIB = 1024 ** 3
 MAX_CACHE_BYTES = 20 * GIB
 MIN_FREE_BYTES = 10 * GIB
 SPACE_POLL_SECONDS = 2.0
+_VOLUME_RETRY_DELAYS = (0.05, 0.2)
 
 
 class CacheFileTooLarge(ValueError):
     """An individual file cannot ever fit within the staging allowance."""
+
+
+class CacheVolumeUnknown(OSError):
+    """Windows could not identify the volume of a configured local SSD cache."""
 
 
 class _CacheBudget:
@@ -70,7 +76,7 @@ class _CacheBudget:
                 f"文件大小 {size / GIB:.2f} GiB 超过 SSD 缓存上限 {self.capacity / GIB:.0f} GiB"
             )
         ticket = object()
-        announced = False
+        announced = granted = False
         async with self._condition:
             if directory not in self._roots:
                 self._roots.add(directory)
@@ -85,7 +91,7 @@ class _CacheBudget:
                     revision = self._revision
                 # No locks or live sets go to the disk worker. A stuck share
                 # cannot block cancellation, releases, or a different volume.
-                free, orphan = await read_disk(
+                free, orphan = await read_ssd(
                     self._measure, directory, roots, owned,
                     dedupe=("cache-space", self, directory, revision),
                 )
@@ -100,6 +106,7 @@ class _CacheBudget:
                         and free >= self.reserve + self.active_bytes + size
                     ):
                         self.active_bytes += size
+                        granted = True
                         self._waiters.popleft()
                         self._condition.notify_all()
                         if announced:
@@ -117,10 +124,11 @@ class _CacheBudget:
                     except asyncio.TimeoutError:
                         pass  # Disk space may be freed outside the application.
         finally:
-            async with self._condition:
-                if ticket in self._waiters:
-                    self._waiters.remove(ticket)
-                    self._condition.notify_all()
+            if not granted:
+                async with self._condition:
+                    if ticket in self._waiters:
+                        self._waiters.remove(ticket)
+                        self._condition.notify_all()
 
     async def release(self, size: int) -> None:
         async with self._condition:
@@ -155,10 +163,27 @@ class _Reservation:
 
 
 def _volume_key(directory: Path) -> str:
-    # Canonical paths keep aliases on the same budget. POSIX mount points
-    # share a lexical root but not necessarily a physical volume.
     if os.name == "nt":
-        return directory.anchor.casefold() or str(directory)
+        # A directory mount may share its parent's letter; a volume may also
+        # own multiple letters. A successful GUID identifies the actual disk.
+        guid = windows_volume_guid(directory)
+        if guid is not None:
+            return "win-local:" + guid
+        # Mapped shares normally resolve to UNC above this point. Their native
+        # local-volume GUID is unsupported; keep one budget per canonical share.
+        name = directory.as_posix().casefold()
+        if name.startswith(("//?/unc/", "//./unc/")):
+            name = "//" + name[len("//?/unc/"):]
+        if name.startswith("//") and not name.startswith(("//?/", "//./")):
+            share = PureWindowsPath(name).drive
+            if share:
+                return share
+        # A second budget could miss both active reservations and retained
+        # stages previously recorded under this very disk's native GUID.
+        raise CacheVolumeUnknown(
+            f"无法确认 SSD 缓存目录所在的 Windows 卷：{directory}。"
+            "请检查磁盘已挂载且可访问，或在下载设置中更换或清空分块临时目录。"
+        )
     return f"device:{directory.stat().st_dev}"
 
 
@@ -167,11 +192,20 @@ def _staging_identity(directory: Path) -> tuple[Path, str]:
     return canonical, _volume_key(canonical)
 
 
+async def _read_staging_identity(directory: Path) -> tuple[Path, str]:
+    for delay in _VOLUME_RETRY_DELAYS:
+        try:
+            return await read_ssd(_staging_identity, directory)
+        except CacheVolumeUnknown:
+            await asyncio.sleep(delay)
+    return await read_ssd(_staging_identity, directory)
+
+
 @asynccontextmanager
 async def staging_reservation(directory: Path, size: int):
     directory = Path(os.path.abspath(directory))
-    await ensure_directory(directory)
-    canonical, key = await read_disk(_staging_identity, directory)
+    await ensure_directory(directory, ssd=True)
+    canonical, key = await _read_staging_identity(directory)
     budget = _budgets.setdefault(key, _CacheBudget())
     await budget.acquire(canonical, size)
     lease = _Reservation(budget, directory, canonical)
