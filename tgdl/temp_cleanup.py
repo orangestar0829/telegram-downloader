@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 
 from tgdl.disk_probe import _volume as disk_volume_key, finish_file_write
+from tgdl.windows_volume import is_registered_windows_mount
 
 MARKER = ".tgdl-owner.lock"
 SIGNATURE = "tgdl-owned-v1"
@@ -389,10 +390,10 @@ def temporary_root(parent: Path, *, create: bool = False) -> Path:
     return root
 
 
-def _temporary_parents(download_dir: Path | None) -> set[Path]:
+def _temporary_parents(base: Path | None) -> set[Path]:
+    """Enumerate strictly non-reparse descendants of the admitted download root."""
     parents = set()
-    base = Path(download_dir) if download_dir is not None else None
-    if base is not None and _plain_directory(base):
+    if base is not None:
         # Never treat the downloads root as a staging directory. Its immediate
         # children are channel folders, whose names come from Telegram.
         channels = list(base.iterdir())
@@ -413,10 +414,15 @@ def _temporary_parents(download_dir: Path | None) -> set[Path]:
 
 
 def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_layout: bool):
-    parents = _temporary_parents(download_dir)
+    base = Path(download_dir) if download_dir is not None else None
+    if base is not None and not (_plain_directory(base) or is_registered_windows_mount(base)):
+        base = None
+    parents = _temporary_parents(base)
     roots = {temporary_root(parent) for parent in parents}
-    if download_dir is not None and _plain_directory(Path(download_dir)):
-        roots.add(temporary_root(Path(download_dir).resolve()))
+    # Only the configured download root may itself be a registered mount.
+    # The private cache, its children, and the marker keep strict checks.
+    if base is not None:
+        roots.add(temporary_root(base.resolve()))
     if ssd_dir is not None and _plain_directory(Path(ssd_dir)):
         staging = Path(ssd_dir).resolve()
         roots.add(temporary_root(staging))

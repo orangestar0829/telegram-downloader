@@ -237,7 +237,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     from tgdl.disk_probe import ensure_directory
     from tgdl.downloader import (
-        DownloadLeaseLost, DownloadStats, _download_with_retry, _media_variant,
+        DownloadLeaseLost, DownloadStats, _download_with_retry, _media_variant, _publish_on_destination,
         download_target, monitor_download_folder,
     )
 
@@ -246,16 +246,34 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     async def publish(source, size, suffix, *, on_outcome):
         await asyncio.wait_for(push.durable.wait(), 20)
-        if not slots.matches(account, push.item):
-            raise DownloadLeaseLost("Real-time subscription changed")
+        def require_current():
+            if not slots.matches(account, push.item):
+                raise DownloadLeaseLost("Real-time subscription changed")
+
+        require_current()
         folder = (await monitor_download_folder(root, job.title, push.entity, account_id=account)) / kind_dir
         await ensure_directory(folder)
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
-        try:
+        completed = False
+
+        def finish(result):
+            nonlocal completed
+            completed = True
+            on_outcome(result)
+
+        async def publish_ready(staged):
             return await publish_staged(
-                ledger, job, account, kind_dir, source, size, folder, suffix,
+                ledger, job, account, kind_dir, staged, size, folder, suffix,
                 current=lambda: slots.matches(account, push.item),
-                epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=on_outcome,
+                epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
+            )
+
+        try:
+            # Fresh pushes stage in the global root before the channel binding
+            # is available. Use the bound media folder, not its drive letter.
+            return await _publish_on_destination(
+                source, folder, size, suffix, publish_ready,
+                require_current=require_current, committed=lambda: completed, fresh_root=root,
             )
         finally:
             ledger.close()

@@ -8,6 +8,7 @@ import pytest
 from tgdl import downloader
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.realtime_runtime import publish_staged
+from tests.test_independent_publication_recovery import wait_until
 
 
 @pytest.mark.parametrize("claimed", [True, False], ids=["scheduled", "push"])
@@ -66,7 +67,11 @@ def test_blocked_final_link_allows_other_queue_and_publish(tmp_path, monkeypatch
                 await asyncio.gather(task, return_exceptions=True)
             assert (media / "a.jpg").read_bytes() == b"complete"
             assert h2.contains(123, 1) or h2.recover_local_realtime_publications() == [(123, 1)]
-            assert not list((tmp_path / ".ledger.publishing").iterdir())
+            assert not h2.publication_active(intent, reap=False)
+            # The owner is already unlocked, but deletion runs independently.
+            await asyncio.wait_for(wait_until(
+                lambda: not any((tmp_path / ".ledger.publishing").iterdir())
+            ), 2)
 
     asyncio.run(run())
 

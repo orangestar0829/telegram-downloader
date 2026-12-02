@@ -70,9 +70,11 @@ from tgdl.slots import SlotCoordinator
 from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
-    PEER_DOWNLOADS_DIR, enqueue_staging_reclamation, is_link_or_reparse_point, own_temporary,
+    CACHE_DIR, PEER_DOWNLOADS_DIR, enqueue_staging_reclamation, is_link_or_reparse_point, own_temporary,
     remove_staging_tree, run_staging_write, temporary_root,
 )
+from tgdl.windows_volume import is_registered_windows_mount, windows_volume_guid as _windows_volume_guid
+
 
 PHOTO_TYPES = {"photo"}
 VIDEO_TYPES = {"video", "animation"}
@@ -244,6 +246,15 @@ _NO_HARDLINK = {getattr(errno, name, errno.ENOSYS)
                 for name in ("EXDEV", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")}
 
 
+class _CrossVolumePublication(OSError):
+    """Only a final, not-yet-committed link/rename may request a local recopy."""
+
+
+def _check_cross_volume(exc: OSError) -> None:
+    if exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+        raise _CrossVolumePublication(*exc.args) from exc
+
+
 def _publish_noclobber(source: Path, destination: Path) -> None:
     """Publish a complete adjacent file without replacing occupied paths."""
     try:
@@ -251,6 +262,8 @@ def _publish_noclobber(source: Path, destination: Path) -> None:
     except FileExistsError:
         raise
     except (NotImplementedError, OSError) as exc:
+        if isinstance(exc, OSError):
+            _check_cross_volume(exc)
         if (isinstance(exc, OSError) and exc.errno not in _NO_HARDLINK
                 and getattr(exc, "winerror", None) not in {1, 50, 1314}):
             raise
@@ -258,7 +271,11 @@ def _publish_noclobber(source: Path, destination: Path) -> None:
             raise OSError("This destination does not support safe media publication "
                           "without overwriting existing files") from exc
         # Windows rename refuses to replace an existing destination.
-        source.rename(destination)
+        try:
+            source.rename(destination)
+        except OSError as exc:
+            _check_cross_volume(exc)
+            raise
 
 
 def _copy_staged_media(source: Path, destination: Path, stop: threading.Event) -> None:
@@ -411,8 +428,14 @@ def _select_peer_folder(root: Path, key: str, label: str, owned: set[str], peer:
     raise OSError(f"Cannot find a free download folder for {key}")
 
 
+def _unsafe_download_root(root: Path) -> bool:
+    # Permit a native mounted folder only at the exact configured root.
+    # Channel, media, index and cache paths remain strict non-reparse paths.
+    return is_link_or_reparse_point(root) and not is_registered_windows_mount(root)
+
+
 def _check_download_folder(root: Path, folder: Path) -> None:
-    if is_link_or_reparse_point(root) or (
+    if _unsafe_download_root(root) or (
         folder.parent != root and is_link_or_reparse_point(folder.parent)
     ) or any(is_link_or_reparse_point(path) for path in (
         folder, folder / "photos", folder / "videos", folder / "parsed",
@@ -430,7 +453,7 @@ def peer_download_folder(download_dir: Path, title: str, entity: object, *,
     peer = getattr(entity, "id", getattr(entity, "channel_id", None))
     ledger_peer = int(peer) if peer is not None else 0
     index = root / _FOLDER_INDEX
-    if is_link_or_reparse_point(root) or is_link_or_reparse_point(index):
+    if _unsafe_download_root(root) or is_link_or_reparse_point(index):
         raise OSError(f"Refusing to use linked download directory or index: {root}")
     if not create and not index.is_file():
         if bound_only:
@@ -518,10 +541,27 @@ def _device_id(path: Path) -> int | None:
     return path.stat().st_dev or None
 
 
-def same_volume(source: Path, destination_directory: Path) -> bool:
-    """Decide whether publishing can be an atomic rename."""
+def _in_private_cache(source: Path, parent: Path) -> bool:
+    # mkdtemp can return an absolute path for a relative download root.
+    if not source.is_absolute():
+        source = source.absolute()
+    if not parent.is_absolute():
+        parent = parent.absolute()
+    return source.parent.parent == parent / CACHE_DIR
+
+
+def same_volume(source: Path, destination_directory: Path) -> bool | None:
+    """True for adjacent/known same; None when independent volume IDs are unknown."""
     if os.name == "nt":
-        return source.anchor.casefold() == destination_directory.anchor.casefold()
+        # This private stage was created inside the target's own non-reparse
+        # cache. Even on SMB, try no-clobber publication before duplicating it.
+        if _in_private_cache(source, destination_directory):
+            return True
+        src = _windows_volume_guid(source)
+        if src is None:
+            return None
+        dest = _windows_volume_guid(destination_directory)
+        return None if dest is None else src == dest
     return source.stat().st_dev == destination_directory.stat().st_dev
 
 
@@ -1038,6 +1078,42 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
                 print(f"[缓存清理] 暂存目录清理失败：{exc}")
 
 
+async def _publish_on_destination(source, folder, size, suffix, publish, *, require_current,
+                                  committed, fresh_root=None):
+    """Publish once from local bytes, staging on the actual destination if needed."""
+    require_current()
+    same = await read_disk(same_volume, source, folder, path=folder)
+    # Fresh pushes allocate in the controlled global cache before the channel
+    # binding is known. On SMB there may be no volume ID even on the same
+    # share. Try an atomic publish only for this verified root/child pair.
+    # DFS or a stale mount can still reject it; independent SSDs never opt in.
+    root = Path(fresh_root).absolute() if fresh_root is not None else None
+    if same is True or (same is None and root is not None and _in_private_cache(source, root)
+                        and folder.absolute().is_relative_to(root)):
+        require_current()
+        try:
+            return await publish(source)
+        except _CrossVolumePublication:
+            # A mount can change after our probe; the OS is authoritative.
+            # Only the atomic publication operation raises this exception.
+            if committed():
+                raise
+    require_current()
+    # This second stage has no source SSD reservation. Only reclaim it in
+    # the background after a confirmed commit and after closing its owner.
+    async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
+        partial = staging / f"data{suffix}"
+        device = await read_disk(_device_id, folder)
+        async with _copy_lock(device):
+            require_current()
+            stop = threading.Event()
+            await finish_file_write(_copy_staged_media, source, partial, stop, on_cancel=stop.set)
+        if await read_disk(_regular_media_size, partial) != size:
+            raise IOError("Staged media copy size mismatch")
+        require_current()
+        return await publish(partial)
+
+
 async def _download_one(
     client: TelegramClient,
     message: Message,
@@ -1137,7 +1213,8 @@ async def _download_one(
                 return None
     if realtime_publish is None:
         await ensure_directory(dest_dir)
-    elif await read_disk(is_link_or_reparse_point, dest_dir.parent):
+    # Fresh push supplies configured root/kind here, before binding a channel.
+    elif await read_disk(_unsafe_download_root, dest_dir.parent):
         raise OSError(f"Refusing to stage in a linked download directory: {dest_dir.parent}")
     started = time.monotonic()
     flood_snapshot = getattr(client, "flood_snapshot", None)
@@ -1418,28 +1495,10 @@ async def _download_one(
             if realtime_publish is not None:
                 final_path, published = await realtime_publish(saved_path, size, suffix, on_outcome=finish)
                 return final_path if published else None
-            elif not await read_disk(same_volume, saved_path, dest_dir, path=dest_dir):
-                # On cross-volume moves, first copy sequentially to a hidden
-                # incomplete destination, and publish only after full verification.
-                # Serialize writes to this target volume, not unrelated disks.
-                require_claim()
-                # This target-side copy has no SSD lease. After a confirmed
-                # publication and owner close, reclaim it independently.
-                async with _owned_staging(dest_dir, "tgdl-publish-", defer_delete=committed) as publishing:
-                    partial = publishing / f"data{suffix}"
-                    device = await read_disk(_device_id, dest_dir)
-                    async with _copy_lock(device):
-                        require_claim()
-                        stop_copy = threading.Event()
-                        await finish_file_write(
-                            _copy_staged_media, saved_path, partial, stop_copy,
-                            on_cancel=stop_copy.set,
-                        )
-                    if await read_disk(_regular_media_size, partial) != size:
-                        raise IOError("Staged media copy size mismatch")
-                    return await publish_ready(partial)
-            else:
-                return await publish_ready(saved_path)
+            return await _publish_on_destination(
+                saved_path, dest_dir, size, suffix, publish_ready,
+                require_current=require_claim, committed=committed,
+            )
 
 
 async def _download_with_retry(
