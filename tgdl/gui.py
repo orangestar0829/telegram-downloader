@@ -1864,6 +1864,7 @@ class _App:
                             if key not in retiring and key not in active_slots and ctl.suspended
                             and active_target[key] == item["target"]
                             and (not manual_busy or key in burst.preempted)
+                            and slots.file_available(key)
                         ]
                         pending.extend((item, suspended) for suspended in suspended_jobs)
                         if suspended_jobs:
@@ -1886,7 +1887,10 @@ class _App:
                                 kinds=enabled_kinds,
                             )
                         for job in eligible_jobs:
-                            if job.peer_id not in reserved and (job.peer_id, job.message_id) not in active:
+                            key = (job.peer_id, job.message_id)
+                            # A push from another account can still own this file
+                            # after the realtime reservation has been removed.
+                            if job.peer_id not in reserved and key not in active and slots.file_available(key):
                                 pending.append((item, job))
                                 break
                     # Staged transfers may hold the SSD reservation for the

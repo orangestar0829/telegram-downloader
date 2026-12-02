@@ -15,6 +15,13 @@ class SlotPlan:
     streams: dict[str, tuple[dict, ...]]
     extras: dict[str, int]
     paused: dict[str, tuple[dict, ...]] = field(default_factory=dict)
+    # No admission rights: only identify mode changes for already-running media.
+    scheduled: frozenset[tuple] = frozenset()
+
+
+def _media_key(account, item):
+    kinds = frozenset(k.strip() for k in item.get("types", "photo,video").split(",") if k.strip())
+    return account, item.get("peer_id"), item.get("target"), kinds
 
 
 def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
@@ -27,9 +34,15 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
     limits: dict[str, int] = {}
     streams: dict[str, tuple[dict, ...]] = {}
     paused: dict[str, tuple[dict, ...]] = {}
+    scheduled = set()
     for account, limit, rows in accounts:
         limits[account] = limit
-        realtime = [dict(row) for row in rows if row.get("mode") == "realtime"]
+        realtime = []
+        for row in rows:
+            if row.get("mode") == "realtime":
+                realtime.append(dict(row))
+            elif row.get("mode") == "scheduled" and type(row.get("peer_id")) is int:
+                scheduled.add(_media_key(account, row))
         streams[account] = tuple(row for row in realtime if row.get("enabled", True))
         paused[account] = tuple(row for row in realtime if not row.get("enabled", True))
         seen = set()
@@ -49,7 +62,7 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
         if reserved > limit and (validate_all or account == validate_account):
             raise ValueError(f"实时频道需要 {reserved} 个固定名额，但账号 {account} 的文件并发是 {limit}。"
                              "请先减少实时频道或手动调高该账号并发；未保存更改。")
-    return SlotPlan(owners, limits, streams, dict(extras or {}), paused)
+    return SlotPlan(owners, limits, streams, dict(extras or {}), paused, frozenset(scheduled))
 
 
 def _subscription_key(item):
@@ -62,7 +75,10 @@ def _subscription_key(item):
 class _SubscriptionWatch:
     account: str
     key: tuple
-    paused: threading.Event = field(default_factory=threading.Event)
+    media_key: tuple
+    started: bool = False  # Mutated only under the coordinator lock.
+    switched: bool = False
+    draining: threading.Event = field(default_factory=threading.Event)
     revoked: threading.Event = field(default_factory=threading.Event)
 
     def current(self):
@@ -94,22 +110,44 @@ class SlotCoordinator:
 
     def configure(self, plan: SlotPlan):
         with self._lock:
-            self._plan = plan
+            previous, self._plan = self._plan, plan
             for watch in self._pushes:
-                if not any(_subscription_key(r) == watch.key for r in plan.streams.get(watch.account, ())):
-                    if any(_subscription_key(r) == watch.key for r in plan.paused.get(watch.account, ())):
-                        watch.paused.set()
-                    else:
-                        # Restoring an identical-looking row must not revive the old attempt.
-                        watch.revoked.set()
+                if not watch.current():
+                    continue
+                if watch.switched:
+                    # A change back to live is a new enrollment, not the old epoch.
+                    if watch.media_key in plan.scheduled:
+                        continue
+                elif any(_subscription_key(r) == watch.key for r in plan.streams.get(watch.account, ())):
+                    continue
+                elif any(_subscription_key(r) == watch.key for r in plan.paused.get(watch.account, ())):
+                    watch.draining.set()
+                    continue
+                elif (watch.started and watch.media_key in plan.scheduled
+                      and watch.media_key not in previous.scheduled):
+                    # The same row changed mode. A pre-existing scheduled duplicate
+                    # cannot authorize the removal of a separate live subscription.
+                    watch.switched = True
+                    watch.draining.set()
+                    continue
+                watch.revoked.set()
 
     def watch_push(self, account_id, item):
         with self._lock:
             if not self.matches(account_id, item):
                 return None
-            watch = _SubscriptionWatch(account_id, _subscription_key(item))
+            watch = _SubscriptionWatch(account_id, _subscription_key(item), _media_key(account_id, item))
             self._pushes.add(watch)
             return watch
+
+    def begin_push_transport(self, watch) -> bool:
+        # Cache preparation can outlive a config edit. Linearize the first
+        # media request with that edit, not merely admission to a file slot.
+        with self._lock:
+            if not watch.current() or watch.draining.is_set():
+                return False
+            watch.started = True
+            return True
 
     def finish_push(self, watch):
         with self._lock:

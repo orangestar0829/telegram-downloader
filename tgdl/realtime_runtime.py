@@ -245,7 +245,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
 
 
 async def _await_push_durable(push, slots, watch, account, path):
-    """Drain an already-started push even when pausing stops its flusher."""
+    """Drain an already-started push even when a configuration edit stops its flusher."""
     from tgdl.downloader import DownloadLeaseLost
 
     def persist_one():
@@ -266,7 +266,7 @@ async def _await_push_durable(push, slots, watch, account, path):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Real-time push could not be persisted")
-        if watch.paused.is_set():
+        if watch.draining.is_set():
             try:
                 cursor = await finish_file_write(persist_one)
             except sqlite3.OperationalError as exc:
@@ -367,7 +367,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         except (OSError, sqlite3.Error):
             # Don't start network work if the persisted cooldown cannot be read.
             return
-        if (not eligible or not watch.current() or watch.paused.is_set()
+        if (not eligible or not watch.current() or watch.draining.is_set()
                 or not ready.valid(push) or not slots.matches(account, push.item)):
             return
         stats = DownloadStats()
@@ -375,6 +375,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             client, push.message, Path(root) / kind_dir, job.base, stats,
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
+            realtime_begin=lambda: slots.begin_push_transport(watch),
         )
         if stats.media_timeout:
             if watch.current():

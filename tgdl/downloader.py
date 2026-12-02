@@ -1145,6 +1145,7 @@ async def _download_one(
     on_claim_committed: Callable[[], None] | None = None,
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
+    realtime_begin: Callable[[], bool] | None = None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1189,11 +1190,15 @@ async def _download_one(
 
     def begin_transport() -> None:
         nonlocal transfer_started
-        if has_claim and not transfer_started:
+        if transfer_started:
+            return
+        if realtime_begin is not None and not realtime_begin():
+            raise DownloadLeaseLost("Real-time subscription changed before the first media request")
+        if has_claim:
             assert history is not None and peer_id is not None and account_id and claim_token
             if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
-            transfer_started = True
+        transfer_started = True
 
     require_claim()
     if skip_existing and history is not None and peer_id is not None:
@@ -1308,6 +1313,9 @@ async def _download_one(
                     last_monitored_bytes = 0
 
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
+                    # MediaIdle starts this coroutine in its own task. A live
+                    # mode change can still land after the caller queued it.
+                    begin_transport()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
@@ -1341,7 +1349,6 @@ async def _download_one(
                     try:
                         if monitor_flow is not None:
                             await monitor_flow.pause.checkpoint()
-                        begin_transport()
                         if idle is not None:
                             transfer.emit("等待媒体数据", done=0, force=True)
                             return await idle.run(direct_transfer(file, monitored_progress))
@@ -1535,6 +1542,7 @@ async def _download_with_retry(
     on_claim_committed: Callable[[], None] | None = None,
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
+    realtime_begin: Callable[[], bool] | None = None,
 ) -> Path | None:
     finalized = False
 
@@ -1567,7 +1575,7 @@ async def _download_with_retry(
                 account_id=account_id,
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
-                realtime_account=realtime_account,
+                realtime_account=realtime_account, realtime_begin=realtime_begin,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             if on_progress is not None and not finalized:

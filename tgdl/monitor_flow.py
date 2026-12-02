@@ -221,6 +221,24 @@ async def monitor_download_document(
                     if position >= end:
                         break
                     stream = None
+                    iterator = None
+
+                    async def next_block():
+                        nonlocal stream, iterator
+                        # wait_for may schedule a separate task. Check there,
+                        # immediately before creating or advancing the stream.
+                        if before_request is not None:
+                            before_request()
+                        if stream is None:
+                            stream = client.iter_download(
+                                document, offset=position,
+                                limit=math.ceil((end - position) / REQUEST_BYTES),
+                                chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
+                                file_size=size,
+                            )
+                            iterator = aiter(stream)
+                        return await anext(iterator)
+
                     try:
                         while position < end:
                             await flow.pause.checkpoint()
@@ -228,22 +246,8 @@ async def monitor_download_document(
                                 returned_ranges.appendleft((position, end))
                                 handed_off = True
                                 break
-                            if before_request is not None:
-                                before_request()
-                            if stream is None:
-                                # Admission, lane changes and local setup can
-                                # all stop this attempt before its first fetch.
-                                stream = client.iter_download(
-                                    document, offset=position,
-                                    limit=math.ceil((end - position) / REQUEST_BYTES),
-                                    chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
-                                    file_size=size,
-                                )
-                                iterator = aiter(stream)
                             try:
-                                block = await asyncio.wait_for(
-                                    anext(iterator), timeout=CHUNK_IDLE_TIMEOUT,
-                                )
+                                block = await asyncio.wait_for(next_block(), timeout=CHUNK_IDLE_TIMEOUT)
                             except StopAsyncIteration as exc:
                                 raise ChunkDownloadStalled(
                                     f"Monitor window {start}:{end} ended at {position}"
