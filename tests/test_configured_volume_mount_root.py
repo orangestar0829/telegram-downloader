@@ -29,6 +29,7 @@ _SYMLINK = 0xA000000C
 def simulate_mounts(monkeypatch, *, tags, registered, has_guid=True):
     """Give callers real local directories and inject just the Windows metadata."""
     lstat = Path.lstat
+    native_mount_paths = windows_volume._mount_paths_api
     activity = []
 
     def tagged(path, *args, **kwargs):
@@ -50,7 +51,10 @@ def simulate_mounts(monkeypatch, *, tags, registered, has_guid=True):
         return True
 
     def paths_for(guid, buf, capacity, returned):
-        assert guid == _GUID and capacity > 0
+        # The background Windows lane cache can query unrelated real GUIDs.
+        if guid != _GUID:
+            return native_mount_paths()(guid, buf, capacity, returned)
+        assert capacity > 0
         paths = "".join(str(path).replace("/", "\\").upper().rstrip("\\") + "\\\0" for path in registered) + "\0"
         buf[:len(paths)] = paths
         ctypes.cast(returned, ctypes.POINTER(windows_volume.wintypes.DWORD))[0] = len(paths)
@@ -61,6 +65,25 @@ def simulate_mounts(monkeypatch, *, tags, registered, has_guid=True):
     monkeypatch.setattr(windows_volume, "_volume_api", lambda: (per_path_not_allowed, name_for))
     monkeypatch.setattr(windows_volume, "_mount_paths_api", lambda: paths_for, raising=False)
     return activity
+
+
+def test_mount_fixture_leaves_unrelated_guids_to_the_native_enumerator(tmp_path, monkeypatch):
+    observed = []
+    native_mount_paths = windows_volume._mount_paths_api
+    unrelated = "unrelated-volume-guid"
+
+    def native_paths(guid, *args):
+        if guid == unrelated:
+            observed.append(guid)
+            return True
+        return native_mount_paths()(guid, *args)
+
+    monkeypatch.setattr(windows_volume, "_mount_paths_api", lambda: native_paths)
+    simulate_mounts(monkeypatch, tags={tmp_path: _MOUNT}, registered=[tmp_path])
+    assert windows_volume.is_registered_windows_mount(tmp_path)
+    assert not observed
+    assert windows_volume._mount_paths_api()(unrelated, None, 0, None)
+    assert observed == [unrelated]
 
 
 def test_registered_config_root_can_bind_and_reopen(tmp_path, monkeypatch):

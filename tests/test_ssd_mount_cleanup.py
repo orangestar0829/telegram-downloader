@@ -48,7 +48,11 @@ def test_no_ssd_cleanup_through_junction_or_nested_cache_mount(tmp_path, monkeyp
         {ssd: _MOUNT, cache: _MOUNT}, [ssd, cache])
     simulate_mounts(monkeypatch, tags=tags, registered=registered)
     result = temp_cleanup.inspect_cleanup(ssd, None)
-    assert (result.deleted, result.failed) == (0, [])
+    assert result.deleted == 0
+    if untrusted == "ssd":
+        assert len(result.failed) == 1 and "真实目录" in result.failed[0]
+    else:
+        assert not result.failed
     assert (stage / "data.mp4").read_bytes() == b"staged data"
 
 

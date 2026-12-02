@@ -70,8 +70,9 @@ from tgdl.slots import SlotCoordinator
 from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
-    CACHE_DIR, PEER_DOWNLOADS_DIR, enqueue_staging_reclamation, is_link_or_reparse_point, own_temporary,
-    remove_staging_tree, run_staging_write, ssd_staging_scope, temporary_root,
+    CACHE_DIR, PEER_DOWNLOADS_DIR, UnsafeStagingRoot, check_private_cache, enqueue_staging_reclamation,
+    is_link_or_reparse_point, own_temporary, remove_staging_tree, run_staging_write, ssd_staging_scope,
+    staging_root_includes_legacy, temporary_root,
 )
 from tgdl.windows_volume import is_registered_windows_mount, windows_volume_guid as _windows_volume_guid
 
@@ -1025,12 +1026,15 @@ async def download_channel(
 
 @asynccontextmanager
 async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[], bool] | None = None,
-                         ssd_stage=False):
+                         cache_lease=None):
     """Keep mkdir, marker locking and cleanup off the shared download loop."""
     # This shared root owns no payload or marker; stop waiting immediately
     # if canceled even if the drive hasn't returned from root setup.
+    ssd_stage = cache_lease is not None
     root = await setup_disk_folder(
-        lambda: temporary_root(parent, create=True), root=parent, key="cache-root", ssd=ssd_stage,
+        cache_lease.prepare_cache if ssd_stage else lambda: temporary_root(parent, create=True),
+        root=parent, key=("ssd-cache-root", cache_lease.identity) if ssd_stage else "cache-root",
+        ssd=ssd_stage,
     )
     stack = ExitStack()
     started = False
@@ -1038,6 +1042,10 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
 
     def enter():
         nonlocal started, path
+        if ssd_stage:
+            # The staging writer may have waited after the setup check.
+            staging_root_includes_legacy(cache_lease.root)
+            check_private_cache(root)
         started = True
         if defer_delete is None:
             path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=root)))
@@ -1262,7 +1270,7 @@ async def _download_one(
     ) as cache_lease:
         transfer.emit("准备文件")
         async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
-                                  ssd_stage=ssd_parent is not None) as temporary:
+                                  cache_lease=cache_lease) as temporary:
             require_claim()
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
@@ -1581,7 +1589,7 @@ async def _download_with_retry(
                                 f"{dest_dir.parent.name} / {base}", 0, 0, "限流等待")
                 raise
             # Do not keep a slot through multiple long local idle deadlines.
-            if attempt >= retries or isinstance(exc, MediaIdleTimeout):
+            if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
                 stats.failed += 1
                 if on_progress is not None:

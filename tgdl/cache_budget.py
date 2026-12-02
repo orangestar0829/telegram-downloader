@@ -13,8 +13,11 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 
-from tgdl.disk_probe import ensure_directory, read_ssd
-from tgdl.temp_cleanup import is_link_or_reparse_point, staging_orphan_bytes, temporary_root
+from tgdl.disk_probe import read_ssd
+from tgdl.temp_cleanup import (
+    UnsafeStagingRoot, check_private_cache, is_link_or_reparse_point, staging_orphan_bytes,
+    staging_root_includes_legacy, temporary_root,
+)
 from tgdl.windows_volume import windows_volume_guid
 
 GIB = 1024 ** 3
@@ -67,7 +70,7 @@ class _CacheBudget:
     def _measure(directory, roots, owned):
         return shutil.disk_usage(directory).free, _CacheBudget._orphan_bytes(roots, owned)
 
-    async def acquire(self, directory: Path, size: int, *, include_legacy=True) -> None:
+    async def acquire(self, directory: Path, size: int) -> None:
         """Reserve against the already canonical staging root, in FIFO order."""
         if size > self.capacity:
             raise CacheFileTooLarge(
@@ -75,12 +78,12 @@ class _CacheBudget:
             )
         ticket = object()
         announced = granted = False
-        scan_roots = {temporary_root(directory)}
-        if include_legacy:
-            scan_roots.add(directory)
+        # Unmanaged legacy files still reduce actual free space, but
+        # must not exhaust the app quota for the private cache directory.
+        scan_root = temporary_root(directory)
         async with self._condition:
-            if not scan_roots <= self._scan_roots:
-                self._scan_roots.update(scan_roots)
+            if scan_root not in self._scan_roots:
+                self._scan_roots.add(scan_root)
                 self._revision += 1
             self._waiters.append(ticket)
         try:
@@ -143,18 +146,26 @@ _budgets: dict[str, _CacheBudget] = {}
 class _Reservation:
     """Track only this file's staging directory, not other active files."""
 
-    def __init__(self, budget: _CacheBudget, root: Path, canonical: Path):
+    def __init__(self, budget: _CacheBudget, root: Path, canonical: Path, key: str):
         self.budget = budget
         self.root = root
-        self.canonical = canonical
+        self.identity = canonical, key
         self.owned: set[Path] = set()
 
+    def prepare_cache(self) -> Path:
+        # A FIFO wait may outlive a mount change. Don't charge one volume
+        # while creating another volume's cache, or follow a replacement link.
+        staging_root_includes_legacy(self.root)
+        current = self.root.resolve(strict=True)
+        if (current, _volume_key(current)) != self.identity:
+            raise UnsafeStagingRoot(f"SSD 分块临时目录已变更：{self.root}。请检查目录设置后重试。")
+        check_private_cache(temporary_root(current))
+        return temporary_root(current, create=True)
+
     def track(self, path: Path) -> None:
-        # The cache root was checked and the per-file directory just created.
-        # Keep the canonical key without an extra filesystem call on the loop.
-        resolved = self.canonical / Path(os.path.abspath(path)).relative_to(self.root)
-        self.owned.add(resolved)
-        self.budget._owned_directories.add(resolved)
+        # prepare_cache creates the stage below its canonical root.
+        self.owned.add(path)
+        self.budget._owned_directories.add(path)
         self.budget._revision += 1
 
     def untrack(self) -> None:
@@ -188,15 +199,16 @@ def _volume_key(directory: Path) -> str:
     return f"device:{directory.stat().st_dev}"
 
 
-def _staging_identity(directory: Path) -> tuple[Path, str, bool]:
-    # Preserve the configured root's scan policy before resolving a mount
-    # alias to an ordinary drive path. Cleanup only enters its private cache.
-    include_legacy = not is_link_or_reparse_point(directory)
-    canonical = directory.resolve()
-    return canonical, _volume_key(canonical), include_legacy
+def _staging_identity(directory: Path) -> tuple[Path, str]:
+    # Check the configured spelling before resolving or creating directories.
+    staging_root_includes_legacy(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    canonical = directory.resolve(strict=True)
+    check_private_cache(temporary_root(canonical))
+    return canonical, _volume_key(canonical)
 
 
-async def _read_staging_identity(directory: Path) -> tuple[Path, str, bool]:
+async def _read_staging_identity(directory: Path) -> tuple[Path, str]:
     for delay in _VOLUME_RETRY_DELAYS:
         try:
             return await read_ssd(_staging_identity, directory)
@@ -208,11 +220,10 @@ async def _read_staging_identity(directory: Path) -> tuple[Path, str, bool]:
 @asynccontextmanager
 async def staging_reservation(directory: Path, size: int):
     directory = Path(os.path.abspath(directory))
-    await ensure_directory(directory, ssd=True)
-    canonical, key, include_legacy = await _read_staging_identity(directory)
+    canonical, key = await _read_staging_identity(directory)
     budget = _budgets.setdefault(key, _CacheBudget())
-    await budget.acquire(canonical, size, include_legacy=include_legacy)
-    lease = _Reservation(budget, directory, canonical)
+    await budget.acquire(canonical, size)
+    lease = _Reservation(budget, directory, canonical, key)
     try:
         yield lease
     finally:

@@ -416,6 +416,46 @@ def is_link_or_reparse_point(path: Path) -> bool:
     )
 
 
+class UnsafeStagingRoot(OSError):
+    """A configured SSD path cannot be used by both staging and cleanup."""
+
+
+def staging_root_includes_legacy(path: Path) -> bool:
+    """Admit the configured spelling, before resolve/mkdir can hide a junction.
+
+    On Windows a missing child of a junction must not be created through it
+    either. Registered volume mounts may be ancestors, but a mount used as
+    the root itself owns only its private .tgdl-cache, not legacy siblings.
+    """
+    components = (*reversed(path.parents), path) if os.name == "nt" else (path,)
+    for component in components:
+        if is_link_or_reparse_point(component):
+            if not is_registered_windows_mount(component):
+                raise UnsafeStagingRoot(
+                    f"SSD 分块临时目录 {path} 包含未确认的目录联接或链接：{component}。"
+                    "请在账号设置中改用真实目录，或选择已注册的卷挂载点。"
+                )
+            if component == path:
+                return False
+    return True
+
+
+def check_private_cache(root: Path) -> None:
+    """Admit an absent or plain app-managed cache directory without following links."""
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return
+    # Don't wait for capacity when the managed cache cannot be opened safely.
+    if not stat.S_ISDIR(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise UnsafeStagingRoot(
+            f"SSD 专用缓存目录不可用：{root}。请改用真实目录作为分块临时目录，"
+            "不要让程序管理的 .tgdl-cache 指向链接或普通文件。"
+        )
+
+
 def _plain_directory(path: Path) -> bool:
     return not is_link_or_reparse_point(path) and path.is_dir()
 
@@ -453,7 +493,7 @@ def _temporary_parents(base: Path | None) -> set[Path]:
     return parents
 
 
-def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_layout: bool):
+def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_layout: bool, errors):
     base = Path(download_dir) if download_dir is not None else None
     if base is not None and not (_plain_directory(base) or is_registered_windows_mount(base)):
         base = None
@@ -463,9 +503,14 @@ def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_
     if base is not None:
         roots.add(temporary_root(base.resolve()))
     if ssd_dir is not None:
-        configured = Path(ssd_dir)
-        plain = _plain_directory(configured)
-        if plain or is_registered_windows_mount(configured):
+        configured = Path(os.path.abspath(ssd_dir))
+        try:
+            plain = staging_root_includes_legacy(configured)
+        except OSError as exc:
+            # Still scan the independent download directory.
+            errors.append(str(exc))
+            plain = None
+        if plain is not None and configured.is_dir():
             staging = configured.resolve()
             roots.add(temporary_root(staging))
             # A mounted volume is not a legacy staging area: inspect only its
@@ -567,7 +612,8 @@ def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
     """Remove abandoned owned work and only explicitly approved legacy paths."""
     result = CleanupResult()
     try:
-        candidates = list(_candidates(ssd_dir, download_dir, include_old_layout=include_old_layout))
+        candidates = list(_candidates(ssd_dir, download_dir, include_old_layout=include_old_layout,
+                                      errors=result.failed))
     except OSError as exc:
         result.failed.append(f"扫描目录失败: {exc}")
         return result

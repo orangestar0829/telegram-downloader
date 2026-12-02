@@ -67,22 +67,15 @@ def test_resolved_ssd_mount_does_not_charge_unmanaged_volume_root_siblings(tmp_p
     legacy = volume / "tgdl-abcdefgh"
     legacy.mkdir()
     (legacy / "data.mp4").write_bytes(b"x" * 5000)
-    measured = threading.Event()
     real_resolve = Path.resolve
-    real_link_check = cache_budget.is_link_or_reparse_point
 
     class SmallBudget(cache_budget._CacheBudget):
         def __init__(self):
             super().__init__(capacity=4096, reserve=0)
 
-        @staticmethod
-        def _measure(directory, roots, owned):
-            if volume in roots:
-                measured.set()
-            return shutil.disk_usage(directory).free, SmallBudget._orphan_bytes(roots, owned)
-
     monkeypatch.setattr(Path, "resolve", lambda p, *a, **kw: volume if p == mount else real_resolve(p, *a, **kw))
-    monkeypatch.setattr(cache_budget, "is_link_or_reparse_point", lambda p: p == mount or real_link_check(p))
+    from tests.test_configured_volume_mount_root import _MOUNT, simulate_mounts
+    simulate_mounts(monkeypatch, tags={mount: _MOUNT}, registered=[mount])
     monkeypatch.setattr(cache_budget, "_volume_key", lambda _: "local-volume")
     monkeypatch.setattr(cache_budget, "_CacheBudget", SmallBudget)
     monkeypatch.setattr(cache_budget, "_budgets", {})
@@ -90,23 +83,17 @@ def test_resolved_ssd_mount_does_not_charge_unmanaged_volume_root_siblings(tmp_p
 
     async def reserve(path):
         async with cache_budget.staging_reservation(path, 100) as lease:
-            return lease.budget.active_bytes
+            assert lease.budget.active_bytes == 100
+            assert lease.budget._scan_roots == {temp_cleanup.temporary_root(volume)}
 
     async def run():
-        assert await asyncio.wait_for(reserve(mount), 2) == 100
+        for path in (mount, volume):
+            await asyncio.wait_for(reserve(path), 2)
         assert (legacy / "data.mp4").stat().st_size == 5000
-        # Explicitly selecting the plain directory continues to count the
-        # recognized, manually cleanable legacy layout as before.
-        plain = asyncio.create_task(reserve(volume))
-        try:
-            await wait(measured)
-            assert not plain.done()
-        finally:
-            plain.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await plain
 
     asyncio.run(run())
+    assert not temp_cleanup.inspect_cleanup(mount, None).legacy
+    assert temp_cleanup.inspect_cleanup(volume, None).legacy == [legacy]
 
 
 @pytest.fixture

@@ -94,7 +94,7 @@ def test_reservation_releases_after_exception(tmp_path, monkeypatch):
 
 def test_orphaned_temp_file_counts_against_capacity(tmp_path, monkeypatch):
     budget = cache_budget._CacheBudget(capacity=10, reserve=0)
-    orphan = tmp_path / "tgdl-abc123_a"
+    orphan = cache_budget.temporary_root(tmp_path, create=True) / "tgdl-abc123_a"
     orphan.mkdir()
     (orphan / "data.mp4").write_bytes(b"x" * 9)
     monkeypatch.setattr(cache_budget.shutil, "disk_usage", lambda _: SimpleNamespace(free=100))
@@ -226,7 +226,7 @@ def test_budget_rechecks_orphans_if_ownership_changes_during_probe(tmp_path, mon
     monkeypatch.setattr(budget, "_measure", measure)
 
     async def run():
-        lease = cache_budget._Reservation(budget, tmp_path, tmp_path)
+        lease = cache_budget._Reservation(budget, tmp_path, tmp_path, "volume")
         lease.track(orphan)
         task = asyncio.create_task(budget.acquire(tmp_path, 2))
         try:
