@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import stat
 import time
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tgdl.paths import prepare_data_dir
+from tgdl.publication_marker import defer_marker_removal, marker_identity
 from tgdl.temp_cleanup import _lock as lock_file, _unlock as unlock_file
 
 _DEFAULT_BUSY_TIMEOUT_MS = 30_000
@@ -1008,7 +1010,7 @@ class DownloadHistory:
     def _probe_inactive_publication(self, intent) -> Path | None:
         """Verify media and its owner off-loop; reap only an inactive marker."""
         verified = self._verify_local_intent(intent)
-        if verified is None or self.publication_active(intent):
+        if verified is None or self.publication_active(intent, defer_reap=True):
             return None
         return verified
 
@@ -1138,7 +1140,7 @@ class DownloadHistory:
         return self.path.parent / ("." + self.path.name + ".publishing") / token
 
     @contextmanager
-    def publication_owner(self, token: str):
+    def publication_owner(self, token: str, *, defer_remove=False):
         """One crash-released OS lock per *active* publication (not per file ever saved).
 
         The unique token is locked BEFORE it can appear in SQLite. A reader
@@ -1148,8 +1150,11 @@ class DownloadHistory:
         marker = self._publisher_marker(token)
         marker.parent.mkdir(exist_ok=True)
         handle = marker.open("xb+")
+        identity = None
         try:
             with handle:
+                if defer_remove:
+                    identity = self._marker_identity(handle)
                 handle.write(b"0")
                 handle.flush()
                 if not lock_file(handle):
@@ -1159,12 +1164,24 @@ class DownloadHistory:
                 finally:
                     unlock_file(handle)
         finally:
-            try:
-                marker.unlink()
-            except (FileNotFoundError, PermissionError):
-                pass
+            # Exclusive creation was successful, and this handle has now
+            # closed; a queued unlink never holds the ownership lease.
+            if defer_remove:
+                defer_marker_removal(marker, identity)
+            else:
+                try:
+                    marker.unlink()
+                except (FileNotFoundError, PermissionError):
+                    pass
 
-    def publication_active(self, intent, *, reap=True) -> bool:
+    @staticmethod
+    def _marker_identity(handle):
+        try:
+            return marker_identity(os.fstat(handle.fileno()))
+        except OSError:
+            return None  # Unknown identity: retain the released marker.
+
+    def publication_active(self, intent, *, reap=True, defer_reap=False) -> bool:
         if intent is None:
             return False
         try:
@@ -1176,11 +1193,15 @@ class DownloadHistory:
                 if not lock_file(probe):
                     return True
                 unlock_file(probe)
+                identity = self._marker_identity(probe) if reap and defer_reap else None
         except FileNotFoundError:
             return False
         if not reap:
             return False
         # Reap a marker left by a crashed process. Tokens are never reused.
+        if defer_reap:
+            defer_marker_removal(marker, identity)
+            return False
         try:
             marker.unlink()
         except OSError:

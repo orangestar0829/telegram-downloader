@@ -124,7 +124,7 @@ async def _owned_publication(ledger, token):
 
     def enter():
         nonlocal entered
-        stack.enter_context(ledger.publication_owner(token))
+        stack.enter_context(ledger.publication_owner(token, defer_remove=True))
         entered = True
 
     try:
@@ -138,8 +138,8 @@ async def _owned_publication(ledger, token):
             try:
                 await finish_file_write(stack.close, executor=_OWNER_RELEASE, must_run=True)
             except OSError:
-                # Closing the handle releases the lock, even if explicit
-                # unlock or deleting the marker failed. Recovery can reap it.
+                # Closing the handle releases the lock even if explicit
+                # unlock failed. Deletion is deferred outside this task.
                 _LOG.warning("Could not clean up the publication owner marker", exc_info=True)
 
 

@@ -269,13 +269,18 @@ def test_recovery_reaps_inactive_marker_without_requiring_unlink(tmp_path, monke
         marker.parent.mkdir()
         marker.write_bytes(b"0")  # A crashed publisher no longer holds its lock.
         attempts = []
+        attempted = threading.Event()
         original = Path.unlink
 
         def unlink(path, *args, **kwargs):
             if path == marker:
                 attempts.append(threading.get_ident())
-                if unlink_fails:
-                    raise OSError("injected cleanup failure")
+                try:
+                    if unlink_fails:
+                        raise OSError("injected cleanup failure")
+                    return original(path, *args, **kwargs)
+                finally:
+                    attempted.set()
             return original(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "unlink", unlink)
@@ -285,6 +290,7 @@ def test_recovery_reaps_inactive_marker_without_requiring_unlink(tmp_path, monke
             try:
                 recovery.kick(history, lambda line: None)
                 await asyncio.wait_for(wait_until(lambda: history.contains(1, 1)), 2)
+                await asyncio.wait_for(wait_until(attempted.is_set), 2)
             finally:
                 recovery.stop()
 

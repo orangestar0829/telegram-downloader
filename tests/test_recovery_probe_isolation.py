@@ -189,7 +189,7 @@ def test_slow_new_owner_marker_open_does_not_hold_event_loop(tmp_path, monkeypat
                 release.set()
                 await asyncio.wait_for(task, 2)
                 assert history.contains(17, 1)
-                assert not marker.exists()
+                await asyncio.wait_for(wait_until(lambda: not marker.exists()), 2)
             finally:
                 release.set()
                 await asyncio.gather(task, return_exceptions=True)
@@ -252,8 +252,9 @@ def test_publication_owner_releases_marker_after_double_cancel(tmp_path, monkeyp
     token = "1" * 32
     entered, release = threading.Event(), threading.Event()
     main_thread = threading.get_ident()
-    open_path, unlink = Path.open, Path.unlink
+    from tgdl import history as history_module
 
+    open_path, unlock = Path.open, history_module.unlock_file
     with closing(DownloadHistory(db)) as history:
         marker = history._publisher_marker(token)
 
@@ -267,13 +268,13 @@ def test_publication_owner_releases_marker_after_double_cancel(tmp_path, monkeyp
                 wait()
             return open_path(path, *args, **kwargs)
 
-        def unlink_marker(path, *args, **kwargs):
-            if cancel_while == "exit" and path == marker:
+        def unlock_marker(handle):
+            if cancel_while == "exit" and Path(handle.name) == marker:
                 wait()
-            return unlink(path, *args, **kwargs)
+            return unlock(handle)
 
         monkeypatch.setattr(Path, "open", open_marker)
-        monkeypatch.setattr(Path, "unlink", unlink_marker)
+        monkeypatch.setattr(history_module, "unlock_file", unlock_marker)
 
         async def own_marker():
             async with realtime_runtime._owned_publication(history, token):
@@ -292,7 +293,7 @@ def test_publication_owner_releases_marker_after_double_cancel(tmp_path, monkeyp
                 release.set()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, 2)
-                assert not marker.exists()
+                await asyncio.wait_for(wait_until(lambda: not marker.exists()), 2)
             finally:
                 release.set()
                 await asyncio.gather(task, return_exceptions=True)
@@ -332,7 +333,9 @@ def test_publication_owner_cleanup_error_does_not_replace_success_or_primary(tmp
             assert all(marker.exists() for marker in markers[:2])
             assert not any(history.publication_active((token,), reap=False) for token in tokens[:2])
             assert not markers[2].exists()
-            assert caplog.text.count("Could not clean up the publication owner marker") == 2
+            await asyncio.wait_for(wait_until(
+                lambda: caplog.text.count("Could not clean up the publication owner marker") == 2
+            ), 2)
 
         asyncio.run(run())
 
@@ -429,7 +432,8 @@ def test_saturated_new_marker_opens_cannot_hold_existing_marker_open(tmp_path, m
                 owner.cancel()
                 done, _ = await asyncio.wait([owner], timeout=2)
                 assert owner in done and owner.cancelled()
-                assert not history._publisher_marker(active).exists()
+                assert not history.publication_active((active,), reap=False)
+                await asyncio.wait_for(wait_until(lambda: not history._publisher_marker(active).exists()), 2)
                 assert not any(task.done() for task in others) and not release.is_set()
             finally:
                 release.set()

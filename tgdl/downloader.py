@@ -53,6 +53,7 @@ from telethon.tl.types import (
 )
 from tqdm import tqdm
 
+from tgdl.client import DiagnosticTelegramClient
 from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
@@ -66,8 +67,10 @@ from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
 from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
+from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
-    PEER_DOWNLOADS_DIR, is_link_or_reparse_point, own_temporary, run_staging_write, temporary_root,
+    PEER_DOWNLOADS_DIR, enqueue_staging_reclamation, is_link_or_reparse_point, own_temporary,
+    remove_staging_tree, run_staging_write, temporary_root,
 )
 
 PHOTO_TYPES = {"photo"}
@@ -175,6 +178,12 @@ def download_target(message: Message):
     return message
 
 
+def _selected_photo_size(photo: Photo):
+    # Use the same selector as Telethon's download_media(thumb=None). An
+    # attached VideoSize takes precedence over any JPEG and is served as MP4.
+    return TelegramClient._get_thumb(photo.sizes + (photo.video_sizes or []), None)
+
+
 def _media_variant(target: object) -> tuple[int | None, str | None]:
     """Return exact expected bytes and suffix for the payload Telethon will request."""
     media = getattr(target, "media", target)
@@ -186,10 +195,8 @@ def _media_variant(target: object) -> tuple[int | None, str | None]:
     photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
     if not isinstance(photo, Photo):
         return None, None
-    # Use the same selector as Telethon's download_media(thumb=None). An
-    # attached VideoSize takes precedence over any JPEG and is served as MP4.
     try:
-        selected = TelegramClient._get_thumb(photo.sizes + (photo.video_sizes or []), None)
+        selected = _selected_photo_size(photo)
         if isinstance(selected, VideoSize):
             return (selected.size if selected.size > 0 else None, ".mp4")
         if isinstance(selected, PhotoSizeProgressive):
@@ -962,7 +969,7 @@ async def download_channel(
 
 
 @asynccontextmanager
-async def _owned_staging(parent: Path, prefix: str):
+async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[], bool] | None = None):
     """Keep mkdir, marker locking and cleanup off the shared download loop."""
     # This shared root owns no payload or marker; stop waiting immediately
     # if canceled even if the drive hasn't returned from root setup.
@@ -971,13 +978,33 @@ async def _owned_staging(parent: Path, prefix: str):
     )
     stack = ExitStack()
     started = False
+    path = None
 
     def enter():
-        nonlocal started
+        nonlocal started, path
         started = True
-        path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=root)))
+        if defer_delete is None:
+            path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=root)))
+        else:
+            # No implicit destructor can synchronously delete a deferred stage
+            # if the reclaim queue is full or the event loop is shutting down.
+            path = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
         stack.enter_context(own_temporary(path))
         return path
+
+    def close():
+        if defer_delete is not None and path is not None and defer_delete():
+            # Do not release the slot until the ownership handle really closes.
+            stack.close()
+            # If the bounded reclaimer is full, the verified marker stays for
+            # normal cache cleanup without doing any more I/O in this worker.
+            enqueue_staging_reclamation(path)
+        else:
+            try:
+                stack.close()
+            finally:
+                if defer_delete is not None and path is not None:
+                    remove_staging_tree(path)
 
     try:
         yield await run_staging_write(enter, path=root)
@@ -986,7 +1013,7 @@ async def _owned_staging(parent: Path, prefix: str):
         # and every resource registered by it must now be closed.
         if started:
             try:
-                await run_staging_write(stack.close, path=root, must_run=True)
+                await run_staging_write(close, path=root, must_run=True)
             except OSError as exc:
                 # A locked temporary file is a cleanup issue, not a reason
                 # to retry a completed download or mask its primary error.
@@ -1120,13 +1147,21 @@ async def _download_one(
     if realtime_account is not None:
         from hashlib import sha256
         prefix += "live-" + sha256(realtime_account.encode()).hexdigest()[:12] + "-"
+    # An SSD reservation accounts for staged bytes until deletion. For
+    # unreserved monitored jobs only, release the slot after a known commit.
+    completed = False
+
+    def committed():
+        return completed
+
+    defer_delete = committed if ssd_parent is None and (has_claim or realtime_publish is not None) else None
     # Per-task directories keep failed/cancelled partial files isolated.
     async with optional_staging_reservation(
         ssd_parent,
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        async with _owned_staging(cache_parent, prefix) as temporary:
+        async with _owned_staging(cache_parent, prefix, defer_delete=defer_delete) as temporary:
             require_claim()
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
@@ -1159,6 +1194,38 @@ async def _download_one(
                         last_monitored_bytes = current
                         progress(current, total)
 
+                def reset_monitored_progress() -> None:
+                    nonlocal last_monitored_bytes
+                    last_monitored_bytes = 0
+
+                async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
+                    # Standard Telethon documents and remote photos await a
+                    # stream's write. Optional/custom clients keep the
+                    # path-based protocol, including their returned filenames.
+                    media = getattr(target, "media", target)
+                    document = media if isinstance(media, Document) else getattr(media, "document", None)
+                    photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
+                    if not (isinstance(client, DiagnosticTelegramClient) and expected_suffix is not None
+                            and isinstance(document if document is not None else photo, (Document, Photo))):
+                        return await client.download_media(target, file=file, progress_callback=callback)
+
+                    sink = StreamWriter(Path(file), idle, on_restart=reset_monitored_progress)
+                    if isinstance(photo, Photo) and isinstance(
+                        _selected_photo_size(photo), (PhotoCachedSize, PhotoStrippedSize),
+                    ):
+                        # These variants are already inline with the message,
+                        # and Telethon writes them synchronously. Fetch only
+                        # this bounded inline payload in memory without pacing.
+                        cached = await client.download_media(target, file=bytes)
+                        if not cached:
+                            return None
+                        await sink.write(cached)
+                    else:
+                        result = await client.download_media(target, file=sink, progress_callback=callback)
+                        if result is None:
+                            return None
+                    return sink.path
+
                 async def monitored_direct_download(file: str) -> Path | str | None:
                     if monitor_flow is not None:
                         monitor_flow.pause.register()
@@ -1168,10 +1235,8 @@ async def _download_one(
                         begin_transport()
                         if idle is not None:
                             transfer.emit("等待媒体数据", done=0, force=True)
-                            return await idle.run(client.download_media(
-                                target, file=file, progress_callback=monitored_progress,
-                            ))
-                        return await client.download_media(target, file=file, progress_callback=progress)
+                            return await idle.run(direct_transfer(file, monitored_progress))
+                        return await direct_transfer(file, progress)
                     finally:
                         if monitor_flow is not None:
                             monitor_flow.pause.unregister()
@@ -1244,6 +1309,8 @@ async def _download_one(
             # Log a known outcome before asynchronous staging cleanup. A
             # stop during cleanup must not erase a committed success from logs.
             def finish(outcome: tuple[Path, bool]) -> Path | None:
+                nonlocal completed
+                completed = True
                 final_path, published = outcome
                 publish_seconds = time.monotonic() - publish_started
                 if not published:
@@ -1337,7 +1404,7 @@ async def _download_one(
                 # Never interleave large file copies on a mechanical disk:
                 # one sequential publishing pass at a time.
                 require_claim()
-                async with _owned_staging(dest_dir, "tgdl-publish-") as publishing:
+                async with _owned_staging(dest_dir, "tgdl-publish-", defer_delete=defer_delete) as publishing:
                     partial = publishing / f"data{suffix}"
                     async with _STAGED_PUBLISH_LOCK:
                         require_claim()

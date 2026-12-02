@@ -16,6 +16,7 @@ from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.monitor_rpc import (MediaFetchTimeout, MediaRequest, capture_request, in_monitor_media_transfer)
 from tgdl.config import SESSION_PATH, Settings
 from tgdl.errors import TGDLInputError
+from tgdl.stream_writer import StreamWriter
 
 
 @dataclass
@@ -177,6 +178,13 @@ class DiagnosticTelegramClient(TelegramClient):
 
         if captured is not None and (governor := captured.current_governor()) is not None:
             governor.on_wait(captured.sent_at, exc.seconds, kind=kind)
+
+    async def _download_file(self, input_location, file=None, **kwargs):
+        # Telethon 1.46 restarts at byte zero on a CDN redirect. With a path
+        # it recursively opens "wb"; it instead reuses caller-owned streams.
+        if isinstance(file, StreamWriter) and kwargs.get("cdn_redirect") is not None:
+            await file.restart()
+        return await super()._download_file(input_location, file, **kwargs)
 
     async def _get_cdn_client(self, cdn_redirect):
         client = await super()._get_cdn_client(cdn_redirect)

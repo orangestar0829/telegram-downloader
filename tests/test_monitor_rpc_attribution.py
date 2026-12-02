@@ -1,6 +1,5 @@
 """Real DiagnosticTelegramClient sender hooks, no MTProto connection or credentials."""
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -147,7 +146,9 @@ def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, m
                 await rpc(sender, FloodPremiumWaitError(req, capture=13))
                 await rpc(sender, b"manual")
                 manual_done.set()
-            Path(file).write_bytes(b"xxxx")
+            # Diagnostic clients receive the same awaitable output stream
+            # that Telethon 1.46 awaits after each response.
+            await file.write(b"xxxx")
             return file
 
         def iter_download(*args, **kwargs):
