@@ -16,6 +16,7 @@ from pathlib import Path
 from collections.abc import Callable
 
 from tgdl.auto_throttle import MonitorAutoThrottle
+from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
 )
@@ -182,6 +183,7 @@ async def monitor_download_document(
         raise ValueError("Document size must be positive")
     output = Path(output)
     await run_staging_write(prepare_staging_file, output, size, path=output)
+    writer = ChunkWriter(output, retries=CHUNK_RETRIES)
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
@@ -220,42 +222,42 @@ async def monitor_download_document(
                         break
                     stream = None
                     try:
-                        with output.open("r+b") as handle:
-                            handle.seek(position)
-                            while position < end:
-                                await flow.pause.checkpoint()
-                                if lane >= flow.chunks():
-                                    returned_ranges.appendleft((position, end))
-                                    handed_off = True
-                                    break
-                                if before_request is not None:
-                                    before_request()
-                                if stream is None:
-                                    # Admission, lane changes and local setup can
-                                    # all stop this attempt before its first fetch.
-                                    stream = client.iter_download(
-                                        document, offset=position,
-                                        limit=math.ceil((end - position) / REQUEST_BYTES),
-                                        chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
-                                        file_size=size,
-                                    )
-                                    iterator = aiter(stream)
-                                try:
-                                    block = await asyncio.wait_for(
-                                        anext(iterator), timeout=CHUNK_IDLE_TIMEOUT,
-                                    )
-                                except StopAsyncIteration as exc:
-                                    raise ChunkDownloadStalled(
-                                        f"Monitor window {start}:{end} ended at {position}"
-                                    ) from exc
-                                count = min(len(block), end - position)
-                                if count <= 0:
-                                    raise ChunkDownloadStalled("Telegram returned empty monitor block")
-                                handle.write(memoryview(block)[:count])
-                                position += count
-                                await flow.limiter.consume(count, pause=flow.pause)
-                                if on_bytes:
-                                    on_bytes(count)
+                        while position < end:
+                            await flow.pause.checkpoint()
+                            if lane >= flow.chunks():
+                                returned_ranges.appendleft((position, end))
+                                handed_off = True
+                                break
+                            if before_request is not None:
+                                before_request()
+                            if stream is None:
+                                # Admission, lane changes and local setup can
+                                # all stop this attempt before its first fetch.
+                                stream = client.iter_download(
+                                    document, offset=position,
+                                    limit=math.ceil((end - position) / REQUEST_BYTES),
+                                    chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
+                                    file_size=size,
+                                )
+                                iterator = aiter(stream)
+                            try:
+                                block = await asyncio.wait_for(
+                                    anext(iterator), timeout=CHUNK_IDLE_TIMEOUT,
+                                )
+                            except StopAsyncIteration as exc:
+                                raise ChunkDownloadStalled(
+                                    f"Monitor window {start}:{end} ended at {position}"
+                                ) from exc
+                            count = min(len(block), end - position)
+                            if count <= 0:
+                                raise ChunkDownloadStalled("Telegram returned empty monitor block")
+                            await writer.commit(position, memoryview(block)[:count])
+                            position += count
+                            await flow.limiter.consume(count, pause=flow.pause)
+                            if on_bytes:
+                                on_bytes(count)
+                    except ChunkWriteError:
+                        raise
                     except (TimeoutError, OSError, ChunkDownloadStalled) as exc:
                         if attempt >= CHUNK_RETRIES:
                             raise ChunkDownloadStalled(
@@ -291,6 +293,6 @@ async def monitor_download_document(
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    if output.stat().st_size != size:
+    if (await run_staging_write(output.stat, path=output)).st_size != size:
         raise IOError("Monitor document file size mismatch")
     return output

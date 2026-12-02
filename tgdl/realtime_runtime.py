@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager
 from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field
 
 from tgdl.disk_probe import _volume as disk_volume_key
-from tgdl.disk_probe import finish_file_write, read_disk
+from tgdl.disk_probe import finish_file_write, read_disk, read_ledger, read_owner_marker, read_recovery_disk
 from tgdl.history import DownloadHistory, PendingMedia
 
 
@@ -89,6 +92,11 @@ def _free_path(folder, base, suffix):
 
 
 _PUBLICATION_LOCKS = WeakValueDictionary()
+_OWNER_IO = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tgdl-publication-owner")
+# A failed drive may hold every open worker indefinitely. Releasing an
+# already-acquired marker must never wait for those new operations.
+_OWNER_RELEASE = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tgdl-publication-release")
+_LOG = logging.getLogger(__name__)
 
 
 def _publication_lock(path, peer, mid):
@@ -102,10 +110,37 @@ def _publication_lock(path, peer, mid):
 
 
 async def publication_is_active(ledger, intent):
-    return await read_disk(
+    return await read_owner_marker(
         lambda: ledger.publication_active(intent, reap=False), path=ledger.path,
         dedupe=("publication-owner", ledger.path, intent),
     )
+
+
+@asynccontextmanager
+async def _owned_publication(ledger, token):
+    """Hold the same open marker and OS lock across publication, off-loop."""
+    stack = ExitStack()
+    entered = False
+
+    def enter():
+        nonlocal entered
+        stack.enter_context(ledger.publication_owner(token))
+        entered = True
+
+    try:
+        await finish_file_write(enter, executor=_OWNER_IO)
+        yield
+    finally:
+        # Admission can be canceled before it runs. If it ran, finish_file_write
+        # drains it before we get here, so the handle is closed even after a
+        # second cancellation. The OS lock is tied to the file, not the thread.
+        if entered:
+            try:
+                await finish_file_write(stack.close, executor=_OWNER_RELEASE, must_run=True)
+            except OSError:
+                # Closing the handle releases the lock, even if explicit
+                # unlock or deleting the marker failed. Recovery can reap it.
+                _LOG.warning("Could not clean up the publication owner marker", exc_info=True)
 
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
@@ -124,7 +159,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
     async with _publication_lock(ledger.path, job.peer_id, job.message_id):
         token = uuid.uuid4().hex
         pending = None
-        with ledger.publication_owner(token):
+        async with _owned_publication(ledger, token):
             while True:
                 if not current():
                     raise DownloadLeaseLost("Publication owner changed")
@@ -244,7 +279,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
-            eligible, saved_path = await read_disk(
+            eligible, saved_path = await read_ledger(
                 DownloadHistory.realtime_push_status, path, account, job.peer_id, job.message_id,
             )
             if eligible and saved_path:
@@ -431,16 +466,18 @@ class LocalPublicationRecovery:
         self._volumes.clear()
 
 
-async def _probe_recoverable(history, intent):
-    return await read_disk(history._probe_inactive_publication, intent, path=intent[1],
-                           dedupe=("inactive-intent", history.path, intent))
+async def _probe_recoverable(history, intent, *, claimed=False):
+    return await read_recovery_disk(history._probe_inactive_publication, intent, path=intent[1],
+                                    dedupe=("inactive-intent", history.path, intent), claimed=claimed)
 
 
 async def recover_claimed(history, account, peer, mid, *, token):
     intent = history.publication_intent(peer, mid)
     if intent is None:
         return None
-    verified = await _probe_recoverable(history, intent)
+    # This check holds a live download slot. Share only identical in-flight
+    # verification, not the global sweep's admission quota.
+    verified = await _probe_recoverable(history, intent, claimed=True)
     if verified is not None and history._commit_inactive_verified_intent(
         peer, mid, intent, verified, claim=(account, token),
     ):

@@ -8,7 +8,12 @@ from pathlib import PurePath
 from threading import Lock, Thread
 
 _LOCK = Lock()
-_ACTIVE = {}
+# Keep the original process-wide worker cap. Each class can borrow unused
+# common capacity, but never the seats reserved for another class. Sweeping
+# old publications must not consume the last seat for a real download claim.
+_MEDIA, _RECOVERY, _OWNER, _LEDGER = ({}, 2), ({}, 2), ({}, 2), ({}, 2)
+_CLAIM_RECOVERY = {}, 1
+_POOLS = (_MEDIA, _RECOVERY, _OWNER, _LEDGER, _CLAIM_RECOVERY)
 _PER_VOLUME = 2
 _TOTAL = 16
 
@@ -28,13 +33,13 @@ def _volume(path):
     return path.anchor
 
 
-def _probe(key, future, read, args):
+def _probe(pool, key, future, read, args):
     try:
         value, error = read(*args), None
     except BaseException as exc:
         value, error = None, exc
     with _LOCK:
-        _ACTIVE.pop(key, None)
+        pool.pop(key, None)
     if error is None:
         future.set_result(value)
     else:
@@ -46,28 +51,31 @@ def _observe_result(future):
         future.exception()
 
 
-async def _run_disk(read, *args, path=None, dedupe=None):
+async def _run_disk(read, *args, path=None, dedupe=None, pool=_MEDIA, share=None):
     volume = _volume(args[0] if path is None else path)
     key = (volume, read, args) if dedupe is None else (volume, dedupe)
+    active, reserve = pool
     while True:
         with _LOCK:
-            if future := _ACTIVE.get(key):
+            future = active.get(key)
+            if future is None and share is not None:
+                future = share[0].get(key)
+            if future is not None:
                 break
-            if (
-                len(_ACTIVE) < _TOTAL
-                and sum(k[0] == volume for k in _ACTIVE) < _PER_VOLUME
-            ):
+            capacity = (len(active) < reserve
+                        or sum(max(len(group), seats) for group, seats in _POOLS) < _TOTAL)
+            if capacity and sum(k[0] == volume for k in active) < _PER_VOLUME:
                 future = Future()
-                _ACTIVE[key] = future
+                active[key] = future
                 try:
                     Thread(
                         target=_probe,
-                        args=(key, future, read, args),
+                        args=(active, key, future, read, args),
                         name="tgdl-disk-probe",
                         daemon=True,
                     ).start()
                 except BaseException:
-                    del _ACTIVE[key]
+                    del active[key]
                     raise
                 break
         await asyncio.sleep(0.05)
@@ -83,6 +91,22 @@ async def _run_disk(read, *args, path=None, dedupe=None):
 async def read_disk(read, *args, path=None, dedupe=None):
     """Share duplicate read-only probes and discard canceled results."""
     return await _run_disk(read, *args, path=path, dedupe=dedupe)
+
+
+async def read_recovery_disk(read, *args, path, dedupe, claimed=False):
+    """Share the same intent probe, but reserve capacity for foreground claims."""
+    pool, share = (_CLAIM_RECOVERY, _RECOVERY) if claimed else (_RECOVERY, _CLAIM_RECOVERY)
+    return await _run_disk(read, *args, path=path, dedupe=dedupe, pool=pool, share=share)
+
+
+async def read_owner_marker(read, *, path, dedupe):
+    """Foreground ownership checks use neither media nor recovery seats."""
+    return await _run_disk(read, path=path, dedupe=dedupe, pool=_OWNER)
+
+
+async def read_ledger(read, *args):
+    """Only short local SQLite metadata reads, never media or marker probes."""
+    return await _run_disk(read, *args, pool=_LEDGER)
 
 
 async def setup_disk_folder(setup, *, root, key):

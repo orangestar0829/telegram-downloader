@@ -431,16 +431,29 @@ class RealtimeMonitor:
         scanned = 0
         last = lower
 
+        checkpointed = lower
+
         async def checkpoint(end: int) -> bool:
-            # A pushed post can already have disappeared from the fetched
-            # history while its buffered queue write hasn't run yet. Carry it
-            # into the same transaction rather than advancing past its media.
-            if sub.pushes:
-                found = {entry.message_id for entry in batch}
-                batch.extend(self._pending(sub, mid, media)
-                             for mid, media in sub.pushes.items()
-                             if media is not None and lower < mid <= end and mid not in found)
-            return await self._commit(sub, end, batch)
+            nonlocal checkpointed
+            # The ordered history scan has proven this interval. Merge in
+            # admitted pushes that disappeared from that history, but commit
+            # only a bounded *prefix* and its cursor together. Take a fresh
+            # snapshot after each await: ingress and the flusher can both run.
+            while checkpointed < end:
+                if not self._current(sub) or generation != sub.generation:
+                    return False
+                media_by_id = {entry.message_id: entry for entry in batch
+                               if entry.message_id > checkpointed}
+                for mid, media in sub.pushes.items():
+                    if media is not None and checkpointed < mid <= end and mid not in media_by_id:
+                        media_by_id[mid] = self._pending(sub, mid, media)
+                ids = sorted(media_by_id)
+                prefix = ids[:_CATCH_UP_BATCH]
+                boundary = prefix[-1] if len(ids) > len(prefix) else end
+                if not await self._commit(sub, boundary, [media_by_id[mid] for mid in prefix]):
+                    return False
+                checkpointed = boundary
+            return True
 
         async for message in self.client.iter_messages(
             entity, reverse=True, min_id=lower, max_id=upper + 1,

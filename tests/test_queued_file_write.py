@@ -22,9 +22,12 @@ def test_cancel_queued_publication_does_not_link_or_record(tmp_path, monkeypatch
         submitted = asyncio.Event()
         dispatch = loop.run_in_executor
 
-        def track_submission(*args):
-            future = dispatch(*args)
-            submitted.set()
+        def track_submission(executor, func, *args):
+            future = dispatch(executor, func, *args)
+            # Only media publication uses the saturated default executor;
+            # owner-marker setup and release have their own worker pools.
+            if executor is None:
+                submitted.set()
             return future
 
         monkeypatch.setattr(loop, "run_in_executor", track_submission)
