@@ -1502,22 +1502,19 @@ class _App:
         self._monitor_throttle = governor
 
         ready_dispatch = getattr(self, "_realtime_ready", None)
-        work_ready = (ready_dispatch.queued if isinstance(ready_dispatch, RealtimeDispatch)
-                      else asyncio.Event())
-        self._monitor_worker_wake = (asyncio.get_running_loop(), work_ready)
+        self._monitor_worker_wake = (
+            (asyncio.get_running_loop(), ready_dispatch.queued)
+            if isinstance(ready_dispatch, RealtimeDispatch) else None
+        )
 
         async def wait_for_work(delay):
             if self._monitor_download_stop.is_set():
                 return
-            try:
-                await asyncio.wait_for(work_ready.wait(), delay)
-            except asyncio.TimeoutError:
-                pass
-            finally:
-                work_ready.clear()
-
-        def wake_after_transfer(_task):
-            work_ready.set()
+            live = getattr(self, "_realtime_ready", None)
+            if isinstance(live, RealtimeDispatch):
+                await live.wait(delay)
+            else:
+                await asyncio.sleep(delay)
 
         def release_slot(key):
             slot = active_slots.pop(key, None)
@@ -1669,7 +1666,6 @@ class _App:
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
-                active[key].add_done_callback(wake_after_transfer)
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
@@ -1888,7 +1884,6 @@ class _App:
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
-                    active[key].add_done_callback(wake_after_transfer)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
