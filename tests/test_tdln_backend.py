@@ -1,5 +1,6 @@
 """Offline subprocess fixtures: no tdln install, session keys, or Telegram traffic."""
 import asyncio
+import os
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -63,14 +64,16 @@ def bind_child(monkeypatch, tmp_path, *, wrong_account=False, wrong_receipt=Fals
         uid = USER
     program = tmp_path / "fake tdln.py"
     program.write_text("""
-import json, pathlib, sys
+import json, os, pathlib, sys
 mode = sys.argv[1]
 if mode == "accounts":
     print(json.dumps([{"namespace":"default","user_id":int(sys.argv[2])}]))
 else:
     payload = pathlib.Path(sys.argv[2])
     payload.write_bytes(bytes.fromhex(sys.argv[3]))
-    result = sys.argv[4] or str(payload)
+    result = sys.argv[4] or str(payload.resolve())
+    if os.name == "nt" and not sys.argv[4]:
+        result = chr(92) * 2 + "?" + chr(92) + result
     print(json.dumps({"completed":[{"destination":result,"total_bytes":payload.stat().st_size,
                                     "resumed_bytes":3}],"failed":[]}))
 """, encoding="utf8")
@@ -262,3 +265,13 @@ def test_child_timeout_and_cancel_reap_the_actual_process(tmp_path):
         assert not escaped.exists()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length paths")
+def test_tdln_extended_path_alias_for_expected_file(tmp_path):
+    path = (tmp_path / "clip.mp4").resolve()
+    path.write_bytes(DATA)
+    # Rust's std::fs::canonicalize emits the Win32 extended-length form.
+    absolute = chr(92) * 2 + "?" + chr(92) + str(path)
+    reply = {"completed": [{"destination": absolute, "total_bytes": len(DATA), "resumed_bytes": 0}]}
+    assert tdln._result_path(reply, path, len(DATA)) == 0

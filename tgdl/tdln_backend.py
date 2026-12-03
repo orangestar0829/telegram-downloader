@@ -173,7 +173,8 @@ def _result_path(result: object, expected: Path, size: int) -> int:
     item = items[0]
     path = item.get("destination")
     resumed = item.get("resumed_bytes")
-    if (not isinstance(path, str) or not Path(path).is_absolute() or Path(path) != expected
+    if (not isinstance(path, str) or not Path(path).is_absolute()
+            or Path(path).resolve() != expected.resolve()
             or item.get("total_bytes") != size or type(resumed) is not int or not 0 <= resumed <= size):
         raise TdlnError("tdln 完成记录与预期文件不符")
     return resumed
@@ -318,7 +319,11 @@ class TdlnVideo:
                                            stop=lambda: pause.requested or controlled())
                 if not done:
                     continue
-                resumed = _result_path(summary, self.payload, self.document.size)
+                # Rust canonicalizes the directory, so Windows may report a
+                # volume/extended-length alias for the same destination.
+                resumed = await read_disk(
+                    lambda: _result_path(summary, self.payload, self.document.size), path=self.directory,
+                )
                 # CLI resolves the message itself. If media was edited meanwhile,
                 # do not accept an equally sized replacement as this attempt.
                 latest = await client.get_messages(message.peer_id, ids=self.mid)
