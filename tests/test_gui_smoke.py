@@ -82,6 +82,29 @@ def test_split_prefers_full_log_height_when_space_is_available():
     assert split(540, main_height=405, log_height=365) == 320
 
 
+def _build_gui_with_channels(root, tk, ttk, scrolledtext):
+    app = object.__new__(gui._App)
+    app.root, app.tk, app.ttk, app.scrolledtext = root, tk, ttk, scrolledtext
+    app.creds_available = True
+    app._refresh_main_account_choices = lambda: None
+    app._refresh_log_accounts = lambda: None
+    app._monitor_refresh = lambda: None
+    for name in ("download_dir_var", "manual_var", "status_var", "log_account_filter",
+                 "g_limit", "dl_limit", "media_concurrency_var", "media_retries_var",
+                 "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
+                 "p_limit"):
+        setattr(app, name, tk.StringVar(root))
+    for name in ("type_photo", "type_video", "type_anim", "p_no_previews",
+                 "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
+        setattr(app, name, tk.BooleanVar(root))
+    app._build_ui()
+    root.update()
+    for i in range(30):
+        app.tree.insert("", "end", values=(i, "channel", f"Channel {i}"))
+    root.update()
+    return app
+
+
 def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
     import pytest
     tk = pytest.importorskip("tkinter")
@@ -93,25 +116,7 @@ def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
 
     try:
         root.geometry("1100x900")
-        app = object.__new__(gui._App)
-        app.root, app.tk, app.ttk, app.scrolledtext = root, tk, ttk, scrolledtext
-        app.creds_available = True
-        app._refresh_main_account_choices = lambda: None
-        app._refresh_log_accounts = lambda: None
-        app._monitor_refresh = lambda: None
-        for name in ("download_dir_var", "manual_var", "status_var", "log_account_filter",
-                     "g_limit", "dl_limit", "media_concurrency_var", "media_retries_var",
-                     "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
-                     "p_limit"):
-            setattr(app, name, tk.StringVar(root))
-        for name in ("type_photo", "type_video", "type_anim", "p_no_previews",
-                     "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
-            setattr(app, name, tk.BooleanVar(root))
-        app._build_ui()
-        root.update()
-        for i in range(30):
-            app.tree.insert("", "end", values=(i, "channel", f"Channel {i}"))
-        root.update()
+        app = _build_gui_with_channels(root, tk, ttk, scrolledtext)
         assert int(app.tree.cget("height")) == 10
         assert 0 < app.tree.yview()[1] <= 10 / 30
         # The CI display may shrink the whole window; give the upper pane
@@ -120,7 +125,12 @@ def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
         initial_sash = app.main_split.sashpos(0)
         app.main_split.sashpos(0, panes[0].winfo_reqheight() + 15)
         root.update()
-        assert round(app.tree.yview()[1] * 30) == 10
+        visible = round(app.tree.yview()[1] * 30)
+        assert 1 <= visible <= 10
+        # Some Windows runners clamp the requested window to the display.
+        # If the widget received its ten-row request, verify all ten fit.
+        if app.tree.winfo_height() >= app.tree.winfo_reqheight():
+            assert visible == 10
         app.tree.yview_moveto(1)
         assert app.tree.yview()[1] == 1
         app.main_split.sashpos(0, initial_sash)
@@ -144,6 +154,60 @@ def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
         root.destroy()
 
 
+
+def test_compact_window_preserves_channel_rows_and_scrolls_tab_contents():
+    import pytest
+    tk = pytest.importorskip("tkinter")
+    from tkinter import scrolledtext, ttk
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+
+    try:
+        root.minsize(790, 620)
+        root.geometry("790x620+20+20")
+        app = _build_gui_with_channels(root, tk, ttk, scrolledtext)
+        assert int(app.tree.cget("height")) == 10
+        assert 0 < app.tree.yview()[1] <= 10 / 30
+        app.tree.yview_moveto(1)
+        assert app.tree.yview()[1] == 1
+        tab = app.feature_tabs.nametowidget(app.feature_tabs.select())
+        canvas = next(widget for widget in tab.winfo_children() if isinstance(widget, tk.Canvas))
+        assert canvas.yview()[1] < 1
+        assert app.monitor_tree.xview()[1] < 1
+        app.monitor_tree.xview_moveto(1)
+        assert app.monitor_tree.xview()[1] == 1
+        canvas.yview_moveto(1)
+        root.update()
+        assert canvas.yview()[1] == 1
+        canvas.yview_moveto(0)
+        button = app.monitor_button
+        button.event_generate("<FocusIn>")
+        root.update()
+        button_top = button.winfo_rooty() - canvas.winfo_rooty()
+        assert 0 <= button_top
+        assert button_top + button.winfo_height() <= canvas.winfo_height()
+
+        compact_height = canvas.winfo_height()
+        root.geometry("1100x900+20+20")
+        root.update()
+        assert canvas.winfo_height() > compact_height
+        content_height = int(canvas.cget("height"))
+        if canvas.winfo_height() >= content_height:
+            assert canvas.yview() == (0, 1)
+        else:
+            # Larger fonts can still need scrolling at 900 px. Growing the
+            # window must reveal more content, not retain the compact viewport.
+            first, last = canvas.yview()
+            assert last - first > compact_height / content_height
+        root.geometry("790x620+20+20")
+        root.update()
+        assert 0 < app.tree.yview()[1] - app.tree.yview()[0] <= 10 / 30
+    finally:
+        root.destroy()
+
+
 def test_window_resize_reserves_room_for_active_downloads_and_logs():
     app = object.__new__(gui._App)
     changes = []
@@ -163,25 +227,26 @@ def test_window_resize_reserves_room_for_active_downloads_and_logs():
 
 
 def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
-    resources = {}
+    resources = {"bars": {}}
 
     def widget(*args, **kwargs):
-        return SimpleNamespace(pack=lambda **kw: None, trace_add=lambda *_a: None)
+        return SimpleNamespace(pack=lambda **kw: None, trace_add=lambda *_a: None, columnconfigure=lambda *_a, **_kw: None)
 
     def tree(*args, **kwargs):
         resources["tree_options"] = kwargs
         return SimpleNamespace(
-            pack=lambda **kw: resources.update(tree_pack=kw),
+            grid=lambda **kw: resources.update(tree_grid=kw),
             configure=lambda **kw: resources.update(scroll_config=kw),
             bind=lambda *_: None,
             heading=lambda *_a, **_kw: None,
             column=lambda *_a, **_kw: None,
             yview=lambda *_: None,
+            xview=lambda *_: None,
         )
 
     def scrollbar(*args, **kwargs):
-        resources["bar_options"] = kwargs
-        return SimpleNamespace(pack=lambda **_kw: None, set=lambda *_: None)
+        resources["bars"][kwargs["orient"]] = kwargs
+        return SimpleNamespace(grid=lambda **_kw: None, set=lambda *_: None)
 
     app = object.__new__(gui._App)
     app.root = object()
@@ -193,10 +258,11 @@ def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
     app._monitor_refresh = lambda: None
     app._build_monitor_tab()
     assert resources["tree_options"]["height"] == 5
-    assert resources["bar_options"]["orient"] == "vertical"
-    assert resources["bar_options"]["command"] is app.monitor_tree.yview
+    assert resources["bars"]["vertical"]["command"] is app.monitor_tree.yview
+    assert resources["bars"]["horizontal"]["command"] is app.monitor_tree.xview
     assert resources["scroll_config"]["yscrollcommand"]
-    assert resources["tree_pack"]["fill"] == "x"
+    assert resources["scroll_config"]["xscrollcommand"]
+    assert resources["tree_grid"]["sticky"] == "ew"
 
 
 def test_settings_dialog_is_positioned_before_showing_on_its_parent():

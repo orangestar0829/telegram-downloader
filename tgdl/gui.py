@@ -66,7 +66,7 @@ from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
-from tgdl.window_state import load_window_geometry, save_window_geometry
+from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
 
 from tgdl import downloader as _downloader
 from tgdl import http_fetch as _http_fetch
@@ -248,10 +248,10 @@ class _App:
         self.log_account_filter = tk.StringVar(value="全部账号")
         self._log_filter_options: dict[str, str | None] = {"全部账号": None}
         self.root.title("Telegram 下载器")
-        self.root.geometry(load_window_geometry(
-            self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        ))
-        self.root.minsize(790, 620)
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        self.root.geometry(load_window_geometry(screen_width, screen_height))
+        self.root.minsize(min(MIN_WIDTH, screen_width), min(MIN_HEIGHT, screen_height))
         self._app_icon = None
         try:
             icon = _icon_path()
@@ -546,15 +546,38 @@ class _App:
         nb = ttk.Notebook(tabs_row)
         self.feature_tabs = nb
         nb.pack(side="left", fill="x", expand=True)
-        nb.add(self._build_gallery_tab(), text="浏览媒体(选图/视频)")
-        nb.add(self._build_download_tab(), text="批量下载")
-        monitor_tab = self._build_monitor_tab()
-        nb.add(monitor_tab, text="多频道监控")
-        nb.add(self._build_download_settings_tab(), text="下载设置")
-        nb.add(self._build_parse_tab(), text="解析链接(高级)")
-        nb.select(monitor_tab)
-        # Keep one shared page height. Selecting a shorter tab must not move
-        # the chat list, download path, or log sash.
+        pages = [
+            self._add_feature_page(nb, title, builder)
+            for title, builder in (
+                ("浏览媒体(选图/视频)", self._build_gallery_tab),
+                ("批量下载", self._build_download_tab),
+                ("多频道监控", self._build_monitor_tab),
+                ("下载设置", self._build_download_settings_tab),
+                ("解析链接(高级)", self._build_parse_tab),
+            )
+        ]
+        nb.select(pages[2][0])
+
+        def fit_feature_pages():
+            # Keep a single height across tabs. When the pane is short, scroll
+            # the tab content rather than letting it consume the channel list.
+            if not nb.winfo_exists() or main_panel.winfo_height() <= 1:
+                return
+            natural_height = max(content.winfo_reqheight() for _page, content in pages)
+            configured = int(nb.cget("height"))
+            page_request = max(page.winfo_reqheight() for page, _content in pages)
+            tab_chrome = max(0, nb.winfo_reqheight() - (configured or page_request))
+            tree_height = self.tree.winfo_reqheight()
+            # One third of the ten-row request leaves room for the heading
+            # and at least one complete row across themes/DPI.
+            chat_space = chats.winfo_reqheight() - tree_height + (tree_height + 2) // 3
+            available = main_panel.winfo_height() - folder.winfo_reqheight() - chat_space
+            height = max(1, min(natural_height, available - tab_chrome - 3 * 2 * pad["pady"]))
+            if height != configured:
+                nb.configure(height=height)
+
+        main_panel.bind("<Configure>", lambda _event: fit_feature_pages(), add="+")
+        self.root.after_idle(fit_feature_pages)
 
         logframe = ttk.LabelFrame(log_panel, text="日志和实时进度（拖动上方分隔线调整高度）")
         logframe.pack(fill="both", expand=True, **pad)
@@ -586,14 +609,86 @@ class _App:
             "<<ComboboxSelected>>", lambda _event: self._refresh_log_views()
         )
         self._refresh_log_accounts()
-        self.root.after_idle(self._set_initial_log_split, main_panel, log_panel)
+        automatic_split = True
+        layout_pending = False
 
-        def keep_logs_visible(_event):
-            # When the window shrinks, surrender space from the scrollable
-            # chat list before the progress header hides the entire log.
-            self.root.after_idle(self._reserve_log_space, progress_frame, toolbar)
+        def apply_split_layout():
+            nonlocal layout_pending
+            layout_pending = False
+            if not self.main_split.winfo_exists():
+                return
+            if automatic_split:
+                native_page_height = max(content.winfo_reqheight() for _page, content in pages)
+                configured_page_height = int(nb.cget("height"))
+                main_height = main_panel.winfo_reqheight()
+                if configured_page_height:
+                    main_height += max(0, native_page_height - configured_page_height)
+                self._fit_log_split(main_height, log_panel.winfo_reqheight())
+            self._reserve_log_space(progress_frame, toolbar)
 
-        self.main_split.bind("<Configure>", keep_logs_visible, add="+")
+        def queue_split_layout(_event=None):
+            nonlocal layout_pending
+            if not layout_pending:
+                layout_pending = True
+                self.root.after_idle(apply_split_layout)
+
+        def preserve_user_split(event):
+            nonlocal automatic_split
+            if str(self.main_split.identify(event.x, event.y)) != "":
+                automatic_split = False
+
+        # Recompute the automatic split on window resize, but respect an
+        # explicitly dragged sash. A Configure event also handles first map.
+        self.main_split.bind("<Configure>", queue_split_layout, add="+")
+        self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
+        queue_split_layout()
+
+    def _add_feature_page(self, notebook, title, builder):
+        page = self.ttk.Frame(notebook)
+        canvas = self.tk.Canvas(page, highlightthickness=0, borderwidth=0, height=1)
+        content = builder(canvas)
+        window = canvas.create_window((0, 0), window=content, anchor="nw")
+        scrollbar = self.ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        notebook.add(page, text=title)
+
+        def update_content(_event):
+            height = content.winfo_reqheight()
+            if int(canvas.cget("height")) != height:
+                canvas.configure(height=height)
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
+
+        def fit_width(event):
+            canvas.itemconfigure(window, width=event.width)
+            update_content(event)
+
+        def ensure_focused_control_visible(event):
+            child = event.widget
+            y = 0
+            while child is not content:
+                if child is page or not getattr(child, "master", None):
+                    return
+                y += child.winfo_y()
+                child = child.master
+            top = canvas.canvasy(0)
+            bottom = top + canvas.winfo_height()
+            widget_height = event.widget.winfo_height()
+            if y < top:
+                canvas.yview_moveto(y / max(1, content.winfo_reqheight()))
+            elif y + widget_height > bottom:
+                canvas.yview_moveto(
+                    (y + widget_height - canvas.winfo_height()) / max(1, content.winfo_reqheight())
+                )
+
+        canvas.bind("<Configure>", fit_width)
+        content.bind("<Configure>", update_content)
+        # Use the containing toplevel's FocusIn bindtag so keyboard traversal
+        # reveals settings even when the tab's vertical scrollbar is needed.
+        # The single main window owns these pages for their entire lifetime.
+        self.root.bind("<FocusIn>", ensure_focused_control_visible, add="+")
+        return page, content
 
     def _build_progress_table(self, parent):
         cols = ("file", "progress", "speed", "status")
@@ -627,17 +722,10 @@ class _App:
             return max(180, min(int(height * 0.52), last))
         return max(180, min(last, max(main_height, height - log_height - 5)))
 
-    def _set_initial_log_split(self, main_panel, log_panel) -> None:
-        """Set the sash once; later user adjustments remain untouched."""
-        if not self.main_split.winfo_exists():
-            return
+    def _fit_log_split(self, main_height, log_height) -> None:
         height = self.main_split.winfo_height()
-        if height <= 1:
-            self.root.after(100, self._set_initial_log_split, main_panel, log_panel)
-            return
-        self.main_split.sashpos(0, self._initial_split_position(
-            height, main_panel.winfo_reqheight(), log_panel.winfo_reqheight(),
-        ))
+        if height > 1:
+            self.main_split.sashpos(0, self._initial_split_position(height, main_height, log_height))
 
     def _active_log_widget(self):
         return self.download_log if self.log_tabs.index("current") == 1 else self.log
@@ -651,9 +739,9 @@ class _App:
         else:
             self._open_log_window()
 
-    def _build_monitor_tab(self):
+    def _build_monitor_tab(self, parent=None):
         tk, ttk = self.tk, self.ttk
-        frame = ttk.Frame(self.root)
+        frame = ttk.Frame(self.root if parent is None else parent)
         controls = ttk.Frame(frame)
         controls.pack(fill="x", padx=6, pady=4)
         ttk.Label(controls, text="扫描间隔(分钟)").pack(side="left")
@@ -709,8 +797,11 @@ class _App:
         table.pack(fill="x", padx=6)
         self.monitor_tree = ttk.Treeview(table, columns=columns, show="headings", height=5)
         monitor_scroll = ttk.Scrollbar(table, orient="vertical", command=self.monitor_tree.yview)
-        monitor_scroll.pack(side="right", fill="y")
-        self.monitor_tree.configure(yscrollcommand=monitor_scroll.set)
+        monitor_scroll.grid(row=0, column=1, sticky="ns")
+        monitor_horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.monitor_tree.xview)
+        monitor_horizontal.grid(row=1, column=0, sticky="ew")
+        table.columnconfigure(0, weight=1)
+        self.monitor_tree.configure(yscrollcommand=monitor_scroll.set, xscrollcommand=monitor_horizontal.set)
         for column, label, width in (
             ("name", "群组 / 频道名称", 180),
             ("target", "频道 ID / 用户名", 155),
@@ -724,8 +815,8 @@ class _App:
             ("mode", "监控方式", 80),
         ):
             self.monitor_tree.heading(column, text=label)
-            self.monitor_tree.column(column, width=width)
-        self.monitor_tree.pack(side="left", fill="x", expand=True)
+            self.monitor_tree.column(column, width=width, minwidth=width)
+        self.monitor_tree.grid(row=0, column=0, sticky="ew")
         self.monitor_tree.bind("<<TreeviewSelect>>", self._monitor_selection_changed)
         actions = ttk.Frame(frame)
         actions.pack(fill="x", padx=6, pady=4)
@@ -2058,10 +2149,10 @@ class _App:
                     self._monitor_throttle = None
                 self._monitor_worker_task = None
 
-    def _build_gallery_tab(self):
+    def _build_gallery_tab(self, parent=None):
         tk, ttk = self.tk, self.ttk
         pad = {"padx": 4, "pady": 4}
-        frame = ttk.Frame(self.root)
+        frame = ttk.Frame(self.root if parent is None else parent)
 
         ctrl = ttk.Frame(frame)
         ctrl.pack(fill="x", **pad)
@@ -2234,10 +2325,10 @@ class _App:
 
         future.add_done_callback(finished)
 
-    def _build_download_tab(self):
+    def _build_download_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
-        frame = ttk.Frame(self.root)
+        frame = ttk.Frame(self.root if parent is None else parent)
         types = ttk.Frame(frame)
         types.grid(row=0, column=0, columnspan=4, sticky="w", **pad)
         ttk.Label(types, text="下载类型:").pack(side="left")
@@ -2254,10 +2345,10 @@ class _App:
         frame.columnconfigure(2, weight=1)
         return frame
 
-    def _build_download_settings_tab(self):
+    def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
-        frame = ttk.Frame(self.root)
+        frame = ttk.Frame(self.root if parent is None else parent)
         ttk.Label(frame, text="这些设置只应用于当前账号。", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )
@@ -2289,10 +2380,10 @@ class _App:
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
 
-    def _build_parse_tab(self):
+    def _build_parse_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
-        frame = ttk.Frame(self.root)
+        frame = ttk.Frame(self.root if parent is None else parent)
         ttk.Label(frame, text="扫描消息里的链接:保留链接、下预览、直链、磁力/种子", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )

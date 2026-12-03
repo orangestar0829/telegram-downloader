@@ -8,7 +8,8 @@ from pathlib import Path
 
 from tgdl.paths import data_dir
 
-DEFAULT_GEOMETRY = "1080x820"
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 820
 MIN_WIDTH = 790
 MIN_HEIGHT = 620
 _GEOMETRY = re.compile(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$")
@@ -26,7 +27,7 @@ def safe_geometry(value: object, screen_width: int, screen_height: int) -> str |
     if matched is None:
         return None
     width, height, x, y = map(int, matched.groups())
-    if width < MIN_WIDTH or height < MIN_HEIGHT:
+    if width < min(MIN_WIDTH, screen_width) or height < min(MIN_HEIGHT, screen_height):
         return None
     if width > screen_width or height > screen_height:
         return None
@@ -47,7 +48,9 @@ def load_window_geometry(screen_width: int, screen_height: int) -> str:
             return restored
     except (OSError, ValueError, AttributeError, TypeError):
         pass
-    return DEFAULT_GEOMETRY
+    # A laptop or a smaller replacement display can be below the desktop
+    # default. Do not ask the window manager for an already oversized window.
+    return f"{min(DEFAULT_WIDTH, screen_width)}x{min(DEFAULT_HEIGHT, screen_height)}"
 
 
 def save_window_geometry(geometry: str, screen_width: int, screen_height: int) -> bool:
