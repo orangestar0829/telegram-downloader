@@ -1,11 +1,36 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
+import re
+import time
+
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from telethon import errors
-from telethon.tl.functions.upload import GetFileRequest
+from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
+from telethon.utils import parse_phone
 
+from tgdl.media_idle import current_media_idle, defer_server_wait
+from tgdl.monitor_rpc import (MediaFetchTimeout, MediaRequest, capture_request, in_monitor_media_transfer)
 from tgdl.config import SESSION_PATH, Settings
+from tgdl.errors import TGDLInputError
+from tgdl.stream_writer import StreamWriter
+
+
+@dataclass
+class _MediaCall:
+    sender: object
+    request: object
+    timeout: bool = False
+
+    def observe(self, future) -> None:
+        self.timeout = (not future.cancelled()
+                        and isinstance(future.exception(), (errors.TimedOutError, errors.TimeoutError)))
+
+
+_media_call: ContextVar[_MediaCall | None] = ContextVar("tgdl_media_call", default=None)
 
 
 class DiagnosticTelegramClient(TelegramClient):
@@ -19,13 +44,58 @@ class DiagnosticTelegramClient(TelegramClient):
         super().__init__(*args, **kwargs)
         self._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
         self._tgdl_rpc_counts: dict[str, int] = {}
+        self._tgdl_reconnect_callbacks = set()
         self._tgdl_observe_sender(self._sender)
+
+    def add_reconnect_callback(self, callback) -> None:
+        """Subscribe to successful reconnects of the main Telegram transport."""
+        self._tgdl_reconnect_callbacks.add(callback)
+
+    def remove_reconnect_callback(self, callback) -> None:
+        self._tgdl_reconnect_callbacks.discard(callback)
+
+    async def _handle_auto_reconnect(self):
+        # Telethon 1.46's public is_connected() remains true during automatic
+        # reconnect; it has no public reconnect event. Hook the same callback
+        # it registers with its main sender, preserving its normal handling.
+        for callback in tuple(self._tgdl_reconnect_callbacks):
+            try:
+                callback()
+            except Exception:
+                self._log[__name__].exception("Telegram reconnect observer failed")
+        await super()._handle_auto_reconnect()
 
     def flood_snapshot(self) -> dict[str, tuple[int, int]]:
         return {name: tuple(values) for name, values in self._tgdl_flood_counts.items()}
 
     def rpc_snapshot(self) -> dict[str, int]:
         return dict(self._tgdl_rpc_counts)
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        # Telethon 1.46 normally replaces the last RPC exception with a
+        # generic ValueError. Keep its retries and all other calls unchanged.
+        owner = getattr(self, "_tgdl_cdn_parent", self)
+        idle = current_media_idle(owner)
+        if idle is not None:
+            # Telethon can sleep before sending due to a cached flood wait.
+            waited = getattr(self, "_flood_waited_requests", {})
+            for req in request if isinstance(request, (tuple, list)) else (request,):
+                due = waited.get(getattr(req, "CONSTRUCTOR_ID", None), 0)
+                idle.server_wait(max(0, round(due - time.time())))
+            self._tgdl_observe_sender(sender)
+        if (not isinstance(request, (GetFileRequest, GetCdnFileRequest))
+                or not in_monitor_media_transfer(owner)):
+            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        call = _MediaCall(sender, request)
+        token = _media_call.set(call)
+        try:
+            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except ValueError as exc:
+            if call.timeout and re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
+                raise MediaFetchTimeout("Telegram 取文件请求超时") from exc
+            raise
+        finally:
+            _media_call.reset(token)
 
     def _tgdl_observe_sender(self, sender) -> None:
         if getattr(sender, "_tgdl_observed", False):
@@ -36,18 +106,55 @@ class DiagnosticTelegramClient(TelegramClient):
             result = send_original(request, ordered=ordered)
             requests = list(request) if isinstance(request, (tuple, list)) else [request]
             futures = result if isinstance(result, list) else [result]
+            owner = getattr(self, "_tgdl_cdn_parent", self)
+            idle = current_media_idle(owner)
             for req, future in zip(requests, futures):
+                if idle is not None:
+                    future.add_done_callback(partial(defer_server_wait, idle))
+                call = _media_call.get()
+                if call is not None and call.sender is sender:
+                    # receive_updates=False may wrap the original object.
+                    if getattr(req, "query", req) is call.request:
+                        future.add_done_callback(call.observe)
                 if isinstance(req, GetFileRequest):
-                    future.add_done_callback(self._tgdl_record_getfile_result)
+                    captured = capture_request(self, sender)
+                    callback = self._tgdl_record_getfile_result
+                    if captured is not None:
+                        callback = partial(callback, captured=captured)
+                    future.add_done_callback(callback)
+                elif isinstance(req, GetCdnFileRequest):
+                    # Successful CDN media also proves healthy downloading.
+                    # Its errors are NOT GetFile incidents or diagnostic counts.
+                    owner = getattr(self, "_tgdl_cdn_parent", self)
+                    captured = capture_request(owner, sender)
+                    if captured is not None:
+                        future.add_done_callback(partial(self._tgdl_record_cdn_bytes, captured))
             return result
 
         sender.send = observing_send
         sender._tgdl_observed = True
 
-    def _tgdl_record_getfile_result(self, future) -> None:
+    @staticmethod
+    def _tgdl_record_cdn_bytes(captured: MediaRequest, future) -> None:
+        if not future.cancelled() and future.exception() is None:
+            DiagnosticTelegramClient._tgdl_record_media_bytes(captured, future)
+
+    @staticmethod
+    def _tgdl_record_media_bytes(captured: MediaRequest, future) -> None:
+        governor = captured.current_governor()
+        if governor is not None and captured.uninterrupted():
+            payload = getattr(future.result(), "bytes", None)
+            if isinstance(payload, bytes) and payload:
+                governor.on_success(captured.sent_at, len(payload))
+
+    def _tgdl_record_getfile_result(self, future, *, captured: MediaRequest | None = None) -> None:
         if future.cancelled():
             return
         exc = future.exception()
+        if exc is None:
+            if captured is not None:
+                self._tgdl_record_media_bytes(captured, future)
+            return
         if isinstance(exc, (
             errors.ServerError, errors.RpcCallFailError,
             errors.RpcMcgetFailError, errors.InterdcCallErrorError,
@@ -69,6 +176,23 @@ class DiagnosticTelegramClient(TelegramClient):
         print(f"[网络诊断] 服务端原始响应 {kind} {exc.seconds}s (GetFileRequest) | "
               f"累计{count + 1}次，要求等待累计{seconds + max(0, exc.seconds)}s")
 
+        if captured is not None and (governor := captured.current_governor()) is not None:
+            governor.on_wait(captured.sent_at, exc.seconds, kind=kind)
+
+    async def _download_file(self, input_location, file=None, **kwargs):
+        # Telethon 1.46 restarts at byte zero on a CDN redirect. With a path
+        # it recursively opens "wb"; it instead reuses caller-owned streams.
+        if isinstance(file, StreamWriter) and kwargs.get("cdn_redirect") is not None:
+            await file.restart()
+        return await super()._download_file(input_location, file, **kwargs)
+
+    async def _get_cdn_client(self, cdn_redirect):
+        client = await super()._get_cdn_client(cdn_redirect)
+        # Telethon may delegate the file to a child with a separate sender.
+        # Only its successful CDN bytes may belong to this account's scope.
+        client._tgdl_cdn_parent = self
+        return client
+
     async def _borrow_exported_sender(self, dc_id):
         sender = await super()._borrow_exported_sender(dc_id)
         self._tgdl_observe_sender(sender)
@@ -88,7 +212,7 @@ def build_client(settings: Settings) -> TelegramClient:
             settings.proxy_password,
         )
     return DiagnosticTelegramClient(
-        str(SESSION_PATH),
+        str(settings.session_path or SESSION_PATH),
         settings.api_id,
         settings.api_hash,
         proxy=proxy,
@@ -98,11 +222,22 @@ def build_client(settings: Settings) -> TelegramClient:
     )
 
 
+def validate_login_phone(raw: str) -> str:
+    """Validate before Telethon retries an invalid callable phone forever."""
+    digits = parse_phone(raw)
+    if not digits or not digits.isascii() or not digits.isdigit():
+        raise TGDLInputError("手机号格式无效，请使用带国际区号的号码，例如 +8613800138000。")
+    return "+" + digits
+
+
 async def ensure_login(client: TelegramClient, phone: str | None) -> None:
-    await client.start(phone=phone)
+    if phone:
+        await client.start(phone=validate_login_phone(phone))
+    else:
+        await client.start()  # Keep Telethon's interactive default phone prompt.
     me = await client.get_me()
     if me is None:
-        raise SystemExit("Login failed.")
+        raise TGDLInputError("Login failed.")
     name = " ".join(part for part in (me.first_name, me.last_name) if part)
     username = f"@{me.username}" if me.username else ""
     print(f"Logged in as {name} {username} (id={me.id})".strip())

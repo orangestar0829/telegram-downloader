@@ -58,7 +58,10 @@ def test_existing_file_backfills_history(tmp_path):
     path = folder / "20261119_8.mp4"
     path.write_bytes(b"existing file")
     client = FakeClient()
-    assert run(client, message(8), folder, history) is None
+    known = SimpleNamespace(id=8, media=SimpleNamespace(
+        document=SimpleNamespace(size=len(b"existing file"), mime_type="video/mp4"),
+    ))
+    assert run(client, known, folder, history) is None
     assert history.contains(1234, 8)
     path.unlink()
     assert run(client, message(8), folder, history) is None
@@ -84,3 +87,26 @@ def test_failed_media_is_not_recorded(tmp_path):
         raise AssertionError("expected download failure")
     assert not history.contains(1234, 12)
     history.close()
+
+
+def test_release_of_consumed_lease_does_not_wait_for_next_sqlite_writer(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from tgdl.history import PendingMedia
+
+    db = tmp_path / "history.sqlite3"
+    with closing(DownloadHistory(db, busy_timeout_ms=25)) as history:
+        history.enqueue_media([PendingMedia(100, 1, "@channel", "channel", "video", "1")])
+        token = history.try_claim("default", 100, 1)
+        assert token is not None
+        assert history.mark_claim_saved("default", 100, 1, "video", tmp_path / "1.mp4", token=token)
+
+        with closing(sqlite3.connect(db, timeout=0.025)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            # The committed token no longer exists. Cleanup should not join
+            # the queue for a lock owned by an unrelated writer.
+            assert not history.release_claim("default", 100, 1, token=token, cooldown=60)
+            writer.rollback()
+        assert history.contains(100, 1)
+        assert not history.active_claims()

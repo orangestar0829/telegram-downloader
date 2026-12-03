@@ -1,0 +1,653 @@
+"""Bind push ingestion to the existing GUI account/monitor lifecycle."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+import time
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager
+from weakref import WeakValueDictionary
+from pathlib import Path
+from dataclasses import dataclass, field
+
+from tgdl.disk_probe import _volume as disk_volume_key
+from tgdl.disk_probe import (
+    disk_volume_view, finish_file_write, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
+    read_recovery_disk, read_ssd,
+)
+from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
+
+
+@dataclass(frozen=True)
+class FreshPush:
+    item: dict
+    job: PendingMedia
+    message: object
+    entity: object
+    generation: int
+    received: float
+    durable: asyncio.Event
+    service: object | None = None
+
+
+class RealtimeDispatch:
+    """Loop-local readiness and wake-up signal, not a copy of readiness.
+
+    A reconnect, permission failure or mode edit must gate the very next claim,
+    even before the supervisor next checks its local configuration snapshot.
+    """
+    def __init__(self):
+        self.service = None
+        self.queued = asyncio.Event()
+        self.fresh: dict[tuple[int, int], FreshPush] = {}
+        self.recent: dict[tuple[int, int], float] = {}
+
+    def push(self, item, job, message, entity, generation, durable):
+        key = job.peer_id, job.message_id
+        now = time.monotonic()
+        if now - self.recent.get(key, -float("inf")) <= 30:
+            return
+        self.recent.pop(key, None)
+        self.recent[key] = now
+        while len(self.recent) > 256:
+            self.recent.pop(next(iter(self.recent)))
+        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, now, durable, self.service)
+        while len(self.fresh) > 64:
+            self.fresh.pop(next(iter(self.fresh)))
+        self.queued.set()
+
+    def valid(self, push):
+        return (self.service is not None and self.service is push.service
+                and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
+
+    def candidates(self):
+        now = time.monotonic()
+        for key, push in tuple(self.fresh.items()):
+            if now - push.received > 30 or not self.valid(push):
+                self.fresh.pop(key, None)
+        return sorted(self.fresh.values(), key=lambda p: (p.job.kind != "photo", p.received))
+
+    def __contains__(self, peer):
+        return self.service is not None and peer in self.service.ready_peers
+
+    async def wait(self, delay):
+        try:
+            await asyncio.wait_for(self.queued.wait(), delay)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self.queued.clear()
+
+
+def _free_path(folder, base, suffix):
+    from os.path import lexists
+
+    for number in range(10_000):
+        stem = f"{base}_{number}" if number else base
+        path = folder / f"{stem}{suffix}"
+        if not lexists(path):
+            return path
+    raise OSError(f"Cannot find a free media filename in {folder} for {base}")
+
+
+_PUBLICATION_LOCKS = WeakValueDictionary()
+_OWNER_IO = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tgdl-publication-owner")
+# A failed drive may hold every open worker indefinitely. Releasing an
+# already-acquired marker must never wait for those new operations.
+_OWNER_RELEASE = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tgdl-publication-release")
+_LOG = logging.getLogger(__name__)
+
+
+def _publication_lock(path, peer, mid):
+    # All account runtimes share one loop; other messages never share this lock.
+    key = id(asyncio.get_running_loop()), os.path.normcase(os.path.abspath(path)), peer, mid
+    lock = _PUBLICATION_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PUBLICATION_LOCKS[key] = lock
+    return lock
+
+
+async def publication_is_active(ledger, intent):
+    for delay in (*MARKER_OPEN_DELAYS, None):
+        try:
+            return await read_owner_marker(
+                lambda: ledger.publication_active(intent, reap=False, defer_open_retry=True),
+                path=ledger.path, dedupe=("publication-owner", ledger.path, intent),
+            )
+        except MarkerOpenDeferred as exc:
+            if delay is None:
+                raise exc.error from None
+        # Back off outside the event loop's worker pools and outside SQLite.
+        await asyncio.sleep(delay)
+
+
+@asynccontextmanager
+async def _owned_publication(ledger, token):
+    """Hold the same open marker and OS lock across publication, off-loop."""
+    stack = ExitStack()
+    entered = False
+
+    def enter():
+        nonlocal entered
+        stack.enter_context(ledger.publication_owner(token, defer_remove=True))
+        entered = True
+
+    try:
+        await finish_file_write(enter, executor=_OWNER_IO)
+        yield
+    finally:
+        # Admission can be canceled before it runs. If it ran, finish_file_write
+        # drains it before we get here, so the handle is closed even after a
+        # second cancellation. The OS lock is tied to the file, not the thread.
+        if entered:
+            try:
+                await finish_file_write(stack.close, executor=_OWNER_RELEASE, must_run=True)
+            except OSError:
+                # Closing the handle releases the lock even if explicit
+                # unlock failed. Deletion is deferred outside this task.
+                _LOG.warning("Could not clean up the publication owner marker", exc_info=True)
+
+
+async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
+                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None, ssd_source=False):
+    """Serialize same-message finalization, never Telegram transfers or other DB writers."""
+    from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
+
+    def report(outcome):
+        phase, result = outcome
+        if phase == "finished" and result is not None and on_outcome is not None:
+            on_outcome(result)
+        return outcome
+
+    source = source.absolute()
+    identity = await (read_ssd if ssd_source else read_disk)(ledger.publication_source_identity, source, size)
+    async with _publication_lock(ledger.path, job.peer_id, job.message_id):
+        token = uuid.uuid4().hex
+        pending = None
+        async with _owned_publication(ledger, token):
+            while True:
+                if not current():
+                    raise DownloadLeaseLost("Publication owner changed")
+                snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
+                intent, completed = snapshot
+                inactive_intent = None
+                if intent is not None and intent[0] != token:
+                    if await publication_is_active(ledger, intent):
+                        # A different loop/process owns this exact intent.
+                        await asyncio.sleep(0.1)
+                        continue
+                    inactive_intent = intent
+                recovered = (await read_disk(ledger._verify_local_intent, intent, path=intent[1],
+                                             dedupe=("intent", intent))
+                             if intent is not None and intent[0] != token else None)
+                existing = (await read_disk(ledger._completed_path, completed[0], size)
+                            if completed is not None and recovered is None else None)
+                candidate = None
+                if pending is None and recovered is None and existing is None:
+                    candidate = (await read_disk(_free_path, folder, job.base, suffix)).absolute()
+
+                def publish_current(staged, target):
+                    # SQLite may have waited for its transaction in the worker.
+                    # Check before issuing the no-clobber operation, not after it.
+                    if not current():
+                        raise DownloadLeaseLost("Publication owner changed")
+                    _publish_noclobber(staged, target)
+
+                def step():
+                    if not current():
+                        return "finished", None
+                    return ledger.finish_realtime_publication_step(
+                        job, account, epoch, kind, token, source, identity, snapshot,
+                        pending_path=pending, candidate=candidate, recovered=recovered,
+                        existing=existing, publish=publish_current, claim_token=claim_token,
+                        defer_commit=True, inactive_intent=inactive_intent,
+                    )
+
+                if pending is None:
+                    # Only local ledger metadata, no media-volume lookup or write.
+                    phase, result = step()
+                else:
+                    # Only an issued link/rename needs draining: never delete its
+                    # TemporaryDirectory early, even when stopping the monitor.
+                    def commit(outcome):
+                        if outcome[0] == "linked":
+                            outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
+                                                              pending, claim_token)
+                            if outcome[1] is not None and on_commit:
+                                on_commit()
+                        return report(outcome)
+
+                    try:
+                        phase, result = await finish_file_write(step, on_result=commit)
+                    except FileExistsError:
+                        # Someone took the candidate after the probe. No overwrite;
+                        # the next iteration selects a new path and updates the intent.
+                        pending = None
+                        continue
+                if phase == "finished":
+                    if result is None:
+                        raise DownloadLeaseLost("Publication owner changed")
+                    if pending is None:
+                        if on_commit:
+                            on_commit()
+                        report((phase, result))
+                    return result
+                if phase == "busy":
+                    # Different loop/process owns the final write. Recheck on
+                    # release, cancel immediately if no longer wanted.
+                    await asyncio.sleep(0.1)
+                pending = candidate if phase == "prepared" else None
+
+
+async def _await_push_durable(push, slots, watch, account, path):
+    """Drain an already-started push even when a configuration edit stops its flusher."""
+    from tgdl.downloader import DownloadLeaseLost
+
+    def persist_one():
+        ledger = DownloadHistory(path, busy_timeout_ms=25)
+        try:
+            return ledger.commit_realtime(
+                account, push.job.peer_id, str(push.item.get("realtime_epoch") or ""),
+                push.job.message_id, [push.job], observed={push.job.message_id},
+                current=watch.current, guard=slots.realtime_write_guard,
+            )[1]
+        finally:
+            ledger.close()
+
+    deadline = time.monotonic() + 20
+    while not push.durable.is_set():
+        if not watch.current():
+            raise DownloadLeaseLost("Real-time subscription changed")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Real-time push could not be persisted")
+        if watch.draining.is_set():
+            try:
+                cursor = await finish_file_write(persist_one)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if not ((code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+                        or "locked" in str(exc).lower()):
+                    raise
+            else:
+                if cursor is None:
+                    raise DownloadLeaseLost("Real-time subscription changed")
+                push.durable.set()
+                return
+        try:
+            await asyncio.wait_for(push.durable.wait(), min(0.1, remaining))
+        except asyncio.TimeoutError:
+            pass
+
+
+async def transfer_push(push, *, ready, slots, client, account, path, root, flow,
+                        on_saved, on_progress, log):
+    """Use the shared transport, validation and timeouts, deferring publication."""
+    from telethon.errors import (
+        FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+        FloodWaitError, FloodPremiumWaitError,
+    )
+
+    from tgdl.disk_probe import ensure_directory
+    from tgdl.downloader import (
+        DownloadLeaseLost, DownloadStats, _download_with_retry, _media_variant, _publish_on_destination,
+        download_target, monitor_download_folder,
+    )
+
+    job = push.job
+    kind_dir = "photos" if job.kind == "photo" else "videos"
+    if not ready.valid(push):
+        return
+    watch = slots.watch_push(account, push.item)
+    if watch is None:
+        return
+
+    async def publish(source, size, suffix, *, on_outcome):
+        await _await_push_durable(push, slots, watch, account, path)
+
+        def require_current():
+            if not watch.current():
+                raise DownloadLeaseLost("Real-time subscription changed")
+
+        require_current()
+        folder = (await monitor_download_folder(root, job.title, push.entity, account_id=account)) / kind_dir
+        await ensure_directory(folder)
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
+        completed = False
+
+        def finish(result):
+            nonlocal completed
+            completed = True
+            on_outcome(result)
+
+        async def publish_ready(staged):
+            return await publish_staged(
+                ledger, job, account, kind_dir, staged, size, folder, suffix,
+                current=watch.current,
+                epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
+            )
+
+        try:
+            # Fresh pushes stage in the global root before the channel binding
+            # is available. Use the bound media folder, not its drive letter.
+            return await _publish_on_destination(
+                source, folder, size, suffix, publish_ready,
+                require_current=require_current, committed=lambda: completed, fresh_root=root,
+            )
+        finally:
+            ledger.close()
+
+    first_byte = None
+    # Fresh transfers start in a shared staging directory before channel
+    # folder binding. Its physical path must never be shown as the source.
+    progress_label = f"{job.title} / {job.base}"
+
+    def saved(detail):
+        elapsed = time.monotonic() - push.received
+        first = f"｜推送至首字节 {first_byte:.2f}秒" if first_byte is not None else ""
+        on_saved(f"[实时下载] [{job.title}] {detail}{first}｜推送至成品 {elapsed:.2f}秒")
+
+    def progress(key, _staging_label, done, total, state):
+        nonlocal first_byte
+        if done and first_byte is None:
+            first_byte = time.monotonic() - push.received
+        on_progress(key, progress_label, done, total, state)
+
+    try:
+        started = time.time()
+        expected_size, _ = _media_variant(download_target(push.message))
+        try:
+            eligible, saved_path = await read_ledger(
+                DownloadHistory.realtime_push_status, path, account, job.peer_id, job.message_id,
+            )
+            if eligible and saved_path:
+                eligible = not await read_disk(DownloadHistory._completed_path, saved_path, expected_size)
+        except (OSError, sqlite3.Error):
+            # Don't start network work if the persisted cooldown cannot be read.
+            return
+        if (not eligible or not watch.current() or watch.draining.is_set()
+                or not ready.valid(push) or not slots.matches(account, push.item)):
+            return
+        stats = DownloadStats()
+        await _download_with_retry(
+            client, push.message, Path(root) / kind_dir, job.base, stats,
+            skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
+            on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
+            realtime_begin=lambda: slots.begin_push_transport(watch),
+        )
+        if stats.media_timeout:
+            if watch.current():
+                await finish_push_timeout(
+                    push, slots, client, account, path, started, log, current=watch.current,
+                    wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
+                )
+        elif stats.failed and watch.current():
+            await record_push_backoff(path, account, job, 60, current=watch.current)
+    except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
+        # Durable queue owns the retry; it refreshes the message/file reference.
+        ready.queued.set()
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        await record_push_backoff(path, account, job, max(60, int(exc.seconds)), current=watch.current)
+        log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {exc.seconds} 秒")
+    except DownloadLeaseLost:
+        return
+    finally:
+        slots.finish_push(watch)
+
+
+async def finish_push_timeout(push, slots, client, account, path, started, log, *,
+                              current=lambda: True, wait_durable=None):
+    """Use the durable retry rules only after a speculative transfer stalls."""
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError
+    from tgdl.downloader import recheck_missing_media
+
+    job = push.job
+    key = job.peer_id, job.message_id
+    if wait_durable is None:
+        wait_durable = lambda: asyncio.wait_for(push.durable.wait(), 20)
+        eligible = lambda: slots.matches(account, push.item)
+    else:
+        eligible = current  # An admitted transfer may finish accounting while paused.
+    try:
+        await wait_durable()
+    except (TimeoutError, asyncio.TimeoutError):
+        return  # No confirmed queue entry to retry.
+    if not eligible():
+        return
+
+    def write():
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
+        try:
+            if not eligible():
+                return None
+            return ledger.record_realtime_failure(
+                account, *key, epoch=str(push.item.get("realtime_epoch") or ""),
+                started=started, missing=missing, cooldown=wait,
+            )
+        finally:
+            ledger.close()
+
+    missing = False
+    wait = 0
+    try:
+        # Pausing blocks new RPCs. The transport timeout already happened,
+        # so record it without an optional metadata reread while disabled.
+        if slots.matches(account, push.item):
+            missing = await recheck_missing_media(client, push.entity, job.message_id, log=log)
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        wait = max(60, int(exc.seconds))
+        log(f"[账号限流] {job.peer_id}/{job.message_id}；等待 {wait} 秒")
+    finally:
+        if eligible():
+            commit = asyncio.create_task(asyncio.to_thread(write))
+            try:
+                retry = await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await asyncio.gather(commit, return_exceptions=True)
+                raise
+            if retry is not None:
+                if missing:
+                    suffix = ("不再自动重试" if retry.delay_seconds is None
+                              else f"{retry.delay_seconds // 3600} 小时后可重试")
+                    log(f"[实时下载·消息不可读取] {job.title}/{job.message_id}｜第{retry.misses}次｜{suffix}")
+                else:
+                    log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+
+
+async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True):
+    def write():
+        ledger = DownloadHistory(path, busy_timeout_ms=1000)
+        try:
+            if current():
+                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
+        finally:
+            ledger.close()
+    await asyncio.to_thread(write)
+
+
+def start_fresh(ready, slots, account, workers, active):
+    """Reserve an existing base lane first, then a configured realtime-only lane."""
+    if not isinstance(ready, RealtimeDispatch):
+        return None
+    waiting = ready.candidates()
+    for extra in (False, True):
+        for push in waiting:
+            key = push.job.peer_id, push.job.message_id
+            if key in active:
+                continue
+            slot = slots.acquire(account, workers, key[0], file_key=key,
+                                 realtime_item=push.item, extra=extra)
+            if slot is not None:
+                ready.fresh.pop(key, None)
+                return key, slot, push
+    return None
+
+
+@dataclass
+class _RecoveryVolume:
+    pending: deque = field(default_factory=deque)
+    active: set = field(default_factory=set)
+    workers: set[asyncio.Task] = field(default_factory=set)
+
+
+class LocalPublicationRecovery:
+    """Refresh the recovery snapshot independently of slow per-volume workers."""
+    _WORKERS_PER_VOLUME = 2
+
+    def __init__(self):
+        self._next_check = 0.0
+        self._task = None
+        self._volumes: dict[object, _RecoveryVolume] = {}
+        self._stopped = False
+
+    def kick(self, history, log):
+        now = time.monotonic()
+        if (self._stopped or now < self._next_check
+                or (self._task is not None and not self._task.done())):
+            return
+        self._next_check = now + 15
+        self._task = asyncio.create_task(self._check(history, log))
+
+    async def _check(self, history, log):
+        try:
+            rows = history.publication_intents()
+        except (OSError, sqlite3.Error) as exc:
+            log(f"[实时下载] 本地成品恢复暂未完成：{exc}")
+            return
+
+        if rows:
+            await prime_disk_volume(history.path)
+        in_flight = set()
+        for state in self._volumes.values():
+            state.pending.clear()
+            in_flight.update(state.active)
+        with disk_volume_view(history.path):
+            for peer, mid, *fields in rows:
+                intent = tuple(fields)
+                entry = peer, mid, intent
+                # A refreshed mount map can reclassify this path while the
+                # previous recovery is still running. Do not start it twice.
+                if entry in in_flight:
+                    continue
+                try:
+                    volume = disk_volume_key(intent[1])
+                except (ValueError, TypeError) as exc:
+                    log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
+                    continue
+                state = self._volumes.setdefault(volume, _RecoveryVolume())
+                state.pending.append(entry)
+        for volume, state in tuple(self._volumes.items()):
+            state.workers.difference_update(task for task in tuple(state.workers) if task.done())
+            available = min(len(state.pending), self._WORKERS_PER_VOLUME - len(state.workers))
+            for _ in range(available):
+                state.workers.add(asyncio.create_task(self._recover_volume(history, state, log)))
+            if not state.workers:
+                del self._volumes[volume]
+
+    async def _recover_volume(self, history, state, log):
+        while not self._stopped and state.pending:
+            entry = state.pending.popleft()
+            peer, mid, intent = entry
+            state.active.add(entry)
+            try:
+                verified = await _probe_recoverable(history, intent)
+                if (not self._stopped and verified is not None
+                        and history._commit_inactive_verified_intent(peer, mid, intent, verified)):
+                    log(f"[实时下载] 已补记 {peer}/{mid} 的已落盘成品，无需重新下载。")
+            except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:
+                # An unavailable volume or a transient item-specific failure
+                # is not evidence to discard its intent, nor to skip others.
+                log(f"[实时下载] 本地成品 {peer}/{mid} 恢复暂未完成：{exc}")
+            finally:
+                state.active.remove(entry)
+
+    def stop(self):
+        self._stopped = True
+        if self._task is not None:
+            self._task.cancel()
+        for state in self._volumes.values():
+            state.pending.clear()
+            for task in state.workers:
+                task.cancel()
+        self._volumes.clear()
+
+
+async def _probe_recoverable(history, intent, *, claimed=False):
+    return await read_recovery_disk(history._probe_inactive_publication, intent, path=intent[1],
+                                    dedupe=("inactive-intent", history.path, intent), claimed=claimed)
+
+
+async def recover_claimed(history, account, peer, mid, *, token):
+    intent = history.publication_intent(peer, mid)
+    if intent is None:
+        return None
+    # This check holds a live download slot. Share only identical in-flight
+    # verification, not the global sweep's admission quota.
+    verified = await _probe_recoverable(history, intent, claimed=True)
+    if verified is not None and history._commit_inactive_verified_intent(
+        peer, mid, intent, verified, claim=(account, token),
+    ):
+        return verified
+    return None
+
+
+async def supervise(*, account_id, slots, ready, get_client, active, finished,
+                    path, log, generation=lambda: None, draining=lambda: False):
+    # This interval checks only local lifecycle/config; no Telegram polling.
+    from tgdl.realtime import RealtimeMonitor
+
+    service = history = client = previous_generation = None
+
+    async def close():
+        nonlocal service, history
+        ready.service = None
+        ready.fresh.clear()
+        ready.recent.clear()
+        try:
+            if service is not None:
+                await service.close()
+        finally:
+            service = None
+            if history is not None:
+                history.close()
+                history = None
+
+    try:
+        while not finished():
+            try:
+                current_generation = generation()
+                current_client = get_client()
+                rows = slots.streams(account_id) if active() else ()
+                keep_draining = not active() and draining()
+                if (service is not None and ((not rows and not keep_draining) or current_client is not client
+                                             or current_generation is not previous_generation)):
+                    await close()
+                if service is not None and keep_draining:
+                    service.drain()
+                if rows and current_client is not None:
+                    if service is None:
+                        history = DownloadHistory(path, busy_timeout_ms=25)
+                        client, previous_generation = current_client, current_generation
+
+                        def current(item, owner_generation=current_generation, owner_client=client):
+                            return ((active() or draining()) and generation() is owner_generation and
+                                    get_client() is owner_client and slots.matches(account_id, item))
+
+                        service = RealtimeMonitor(client, history, account_id, log=log,
+                                                  is_current=current, on_queued=ready.queued.set,
+                                                  on_push=ready.push, accepting=active,
+                                                  write_guard=slots.realtime_write_guard)
+                        ready.service = service
+                    service.update(rows)  # idempotent; also detects manual reconnect of this client
+                await asyncio.sleep(0.2)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                await close()
+                log(f"[实时监控] 监听暂不可用：{type(exc).__name__}；5 秒后重试")
+                await asyncio.sleep(5)
+    finally:
+        await close()

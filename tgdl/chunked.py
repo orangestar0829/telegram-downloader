@@ -14,11 +14,13 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from tgdl.chunk_io import ChunkWriteError, ChunkWriter
+from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
+
 REQUEST_BYTES = 512 * 1024
 MIN_CHUNKED_BYTES = 16 * 1024 * 1024
 CHUNK_IDLE_TIMEOUT = 45
 CHUNK_RETRIES = 2
-RANGE_FILE_BUFFER_BYTES = 1024 * 1024
 
 
 class ChunkDownloadStalled(IOError):
@@ -95,9 +97,8 @@ async def download_chunked(
     ranges = byte_ranges(size, parts)
     output = Path(output)
     prepare_started = time.perf_counter()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("wb") as handle:
-        handle.truncate(size)
+    await run_staging_write(prepare_staging_file, output, size, path=output)
+    writer = ChunkWriter(output, retries=retries)
     if timings is not None:
         timings["prepare_s"] = time.perf_counter() - prepare_started
 
@@ -125,39 +126,40 @@ async def download_chunked(
                 file_size=size,
             )
             try:
-                # Each range has an independent buffered file handle and seeks
-                # only within its own non-overlapping byte range. Keep the
-                # original single-file layout; no expensive part merging.
-                with output.open("r+b", buffering=RANGE_FILE_BUFFER_BYTES) as handle:
-                    handle.seek(offset)
-                    iterator = aiter(stream)
-                    while offset < end:
-                        try:
-                            chunk = await asyncio.wait_for(
-                                anext(iterator), timeout=idle_timeout
-                            )
-                        except StopAsyncIteration as exc:
-                            raise ChunkDownloadStalled(
-                                f"Range {start}:{end} ended at {offset}"
-                            ) from exc
-                        take = min(len(chunk), end - offset)
-                        if take == 0:
-                            raise ChunkDownloadStalled("Telegram returned an empty chunk")
-                        handle.write(memoryview(chunk)[:take])
-                        offset += take
-                        now = time.monotonic()
-                        if state["warned"]:
-                            print(
-                                f"[分块诊断] {diagnostic_label} 路{index + 1} 数据恢复，"
-                                f"此前等待{now - state['last']:.1f}s"
-                            )
-                        state["last"] = now
-                        state["bytes"] += take
-                        state["warned"] = False
-                        state["next_log"] = 0.0
-                        report_progress(take)
+                iterator = aiter(stream)
+                while offset < end:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            anext(iterator), timeout=idle_timeout
+                        )
+                    except StopAsyncIteration as exc:
+                        raise ChunkDownloadStalled(
+                            f"Range {start}:{end} ended at {offset}"
+                        ) from exc
+                    take = min(len(chunk), end - offset)
+                    if take == 0:
+                        raise ChunkDownloadStalled("Telegram returned an empty chunk")
+                    now = time.monotonic()
+                    if state["warned"]:
+                        print(
+                            f"[分块诊断] {diagnostic_label} 路{index + 1} 数据恢复，"
+                            f"此前等待{now - state['last']:.1f}s"
+                        )
+                    state["writing"] = True
+                    try:
+                        await writer.commit(offset, memoryview(chunk)[:take])
+                    finally:
+                        state["writing"] = False
+                    offset += take
+                    state["last"] = time.monotonic()
+                    state["bytes"] += take
+                    state["warned"] = False
+                    state["next_log"] = 0.0
+                    report_progress(take)
                 state["done"] = True
                 return
+            except ChunkWriteError:
+                raise
             except (TimeoutError, OSError) as exc:
                 print(
                     f"[分块诊断] {diagnostic_label} 路{index + 1} 请求异常："
@@ -188,7 +190,7 @@ async def download_chunked(
             await asyncio.sleep(min(1.0, diagnostic_idle_seconds / 2))
             now = time.monotonic()
             for index, state in enumerate(states):
-                if state["done"]:
+                if state["done"] or state.get("writing"):
                     continue
                 idle = now - state["last"]
                 if idle < diagnostic_idle_seconds or now < state["next_log"]:
@@ -215,8 +217,9 @@ async def download_chunked(
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
 
-    if output.stat().st_size != size:
-        raise IOError(f"File size mismatch: {output.stat().st_size} != {size}")
+    actual_size = (await run_staging_write(output.stat, path=output)).st_size
+    if actual_size != size:
+        raise IOError(f"File size mismatch: {actual_size} != {size}")
     if timings is not None:
         timings["transfer_s"] = time.perf_counter() - transfer_started
     return output

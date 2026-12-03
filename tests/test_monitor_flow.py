@@ -215,3 +215,155 @@ def test_window_timeout_retries_from_last_committed_offset(tmp_path, monkeypatch
         assert content[-8:] == b"B" * 8
 
     asyncio.run(scenario())
+
+
+def test_last_ineligible_lane_can_return_work_after_fast_lane_finishes(tmp_path, monkeypatch):
+    block = monitor_flow.REQUEST_BYTES
+    monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", block * 2)
+    slow_offset = monitor_flow.WINDOW_BYTES
+
+    async def scenario():
+        allow_slow = asyncio.Event()
+        slow_started = asyncio.Event()
+        fast_finished = asyncio.Event()
+        lane_count = 2
+        total = 0
+        starts = []
+
+        class Client:
+            def iter_download(self, document, *, offset, limit, **kwargs):
+                starts.append(offset)
+
+                async def blocks():
+                    if offset == 0:
+                        await slow_started.wait()
+                    if offset == slow_offset:
+                        slow_started.set()
+                        await allow_slow.wait()
+                    for i in range(limit):
+                        yield bytes([offset // block + i]) * block
+                return blocks()
+
+        def received(count):
+            nonlocal total
+            total += count
+            if total == slow_offset:
+                fast_finished.set()
+
+        document = SimpleNamespace(size=4 * block)
+        flow = monitor_flow.MonitorFlow(
+            monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(0), lambda: lane_count,
+        )
+        task = asyncio.create_task(monitor_flow.monitor_download_document(
+            Client(), document, tmp_path / "dynamic.bin", flow, on_bytes=received,
+        ))
+        try:
+            await asyncio.wait_for(fast_finished.wait(), timeout=2)
+            await asyncio.sleep(0.02)  # Allow the fast lane to try exiting its loop.
+            lane_count = 1
+            allow_slow.set()
+            output = await asyncio.wait_for(task, timeout=2)
+            assert starts == [0, slow_offset, slow_offset + block]
+            assert total == document.size
+            assert output.read_bytes() == b"".join(bytes([i]) * block for i in range(4))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_expired_backup_window_does_not_create_telethon_iter_or_retry(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    import pytest
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import Document
+
+    from tgdl.downloader import DownloadLeaseLost, DownloadStats, _download_with_retry
+    from tgdl.history import DownloadHistory, PendingMedia
+
+    async def scenario():
+        client = TelegramClient(MemorySession(), 1, "offline")
+        original = client.iter_download
+        streams = []
+        checks = []
+
+        def observe(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            streams.append(stream)
+            return stream
+
+        monkeypatch.setattr(client, "iter_download", observe)
+        document = Document(
+            id=9, access_hash=2, file_reference=b"test", date=datetime.now(timezone.utc),
+            mime_type="video/mp4", size=32 * 1024 * 1024, dc_id=2, attributes=[],
+        )
+        msg = SimpleNamespace(id=7, media=SimpleNamespace(document=document))
+        history = DownloadHistory(tmp_path / "test.sqlite3")
+        try:
+            history.enqueue_media([PendingMedia(101, 7, "@x", "x", "video", "7")])
+            token = history.try_claim("a", 101, 7)
+            assert token
+
+            def expired(*args, **kwargs):
+                checks.append(True)
+                return False
+
+            monkeypatch.setattr(history, "begin_media_transfer", expired)
+            stats = DownloadStats()
+            with pytest.raises(DownloadLeaseLost, match="cannot start media transfer"):
+                await _download_with_retry(
+                    client, msg, tmp_path / "download", "7", stats, skip_existing=False,
+                    retries=1, history=history, peer_id=101, account_id="a", claim_token=token,
+                    monitor_flow=monitor_flow.MonitorFlow(
+                        monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(), lambda: 1,
+                    ),
+                )
+            assert checks == [True] and streams == []
+            assert stats.failed == 0 and not stats.media_timeout
+        finally:
+            history.close()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_real_telethon_sender_initialization_preserves_cancel(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    import pytest
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import Document
+
+    async def scenario():
+        client = TelegramClient(MemorySession(), 1, "offline")
+        entered = asyncio.Event()
+
+        async def borrow(_dc):
+            entered.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(client, "_borrow_exported_sender", borrow)
+        document = Document(
+            id=9, access_hash=2, file_reference=b"test", date=datetime.now(timezone.utc),
+            mime_type="video/mp4", size=4096, dc_id=2, attributes=[],
+        )
+        flow = monitor_flow.MonitorFlow(
+            monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(), lambda: 1,
+        )
+        task = asyncio.create_task(
+            monitor_flow.monitor_download_document(client, document, tmp_path / "partial.mp4", flow)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())

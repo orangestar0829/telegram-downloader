@@ -1,0 +1,3 @@
+# Local evidence and isolated SQLite/test data from the regression-test step.
+step1-red.txt
+step1-red-*/

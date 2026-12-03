@@ -24,7 +24,7 @@ def make_app():
 def result(*, matched, queued, skipped=0, scanned=20, more_pending=False):
     return SimpleNamespace(
         matched=matched, queued=queued, skipped=skipped,
-        scanned_messages=scanned, more_pending=more_pending,
+        scanned_messages=scanned, more_pending=more_pending, scan_paused=False,
     )
 
 
