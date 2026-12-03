@@ -34,6 +34,7 @@ _ENV_KEYS = {
     "MEDIA_SPEED_KIB": "media_speed_kib",
     "REALTIME_EXTRA_SLOTS": "realtime_extra_slots",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
+    "TGDL_TDLN_EXE": "tdln_executable",
 }
 
 
@@ -69,6 +70,7 @@ class Settings:
     temp_download_dir: Path | None = None
     session_path: Path | None = None
     monitor_auto_throttle: bool = False
+    tdln_executable: Path | None = None
 
 
 def default_download_dir() -> Path:
@@ -297,6 +299,11 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         raise TGDLInputError("SOCKS5_PORT requires SOCKS5_HOST.")
     proxy_port = _bounded_int(raw_port or "1080", "SOCKS5_PORT", 1, 65535) if host else None
 
+    tdln_raw = raw("TGDL_TDLN_EXE", "")
+    tdln_executable = Path(tdln_raw).expanduser() if tdln_raw else None
+    if tdln_executable is not None and not tdln_executable.is_absolute():
+        raise TGDLInputError("TGDL_TDLN_EXE 必须是 tdln 可执行文件的绝对路径。")
+
     return Settings(
         api_id=api_id,
         api_hash=api_hash,
@@ -321,6 +328,7 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         temp_download_dir=staging_dir,
         session_path=session_path if session_path is not None else SESSION_PATH,
         monitor_auto_throttle=parse_monitor_auto_throttle(raw("MONITOR_AUTO_THROTTLE")),
+        tdln_executable=tdln_executable,
     )
 
 

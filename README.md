@@ -497,3 +497,7 @@ RPC 请求错误不再统一记为笼统的「Telegram RPC 内部错误」。
 CHUNK_CONCURRENCY 默认 1，设置为 2/4/8 后对不小于 16 MiB 的 Telegram Document 启用 Telethon iter_download 的并行字节区间读取。每段有严格长度校验，只有全部区间下载成功才将临时文件移动为最终文件。纯字节拼接，不需 FFmpeg，不重新编码；较小文件及普通相册图片仍由标准下载流程处理。文件并发与分块并发独立，但会叠加网络请求；不保证速度提升。
 
 命令行：python -m tgdl download -c GROUP_ID --concurrency 3 --chunk-concurrency 4 --retries 2
+
+### 可选：定时视频 tdln 后端（实验）
+
+默认仍用 Telethon。若要试验使用独立安装的 tdln 下载定时队列中的视频，见 [开启和验收说明](docs/tdln-backend.md)。实时下载不会切换。

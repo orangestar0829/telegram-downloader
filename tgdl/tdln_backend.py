@@ -1,0 +1,349 @@
+"""Opt-in external tdln process for scheduled videos; never owns final publication."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from urllib.parse import quote
+
+from telethon.tl.types import Document, MessageMediaDocument, PeerChannel
+
+from tgdl.disk_probe import read_disk
+from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
+
+_STATUS_LIMIT = 64 * 1024
+
+
+class TdlnError(RuntimeError):
+    """Safe to report without exposing child output, credentials or arguments."""
+
+
+class TdlnControlsChanged(TdlnError):
+    """The running account requires the native speed controller."""
+
+
+def _proxy(settings) -> str:
+    host = settings.proxy_host
+    if not host:
+        return "direct"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    auth = ""
+    if settings.proxy_username is not None or settings.proxy_password is not None:
+        auth = f"{quote(settings.proxy_username or '', safe='')}:{quote(settings.proxy_password or '', safe='')}@"
+    return f"socks5://{auth}{host}:{settings.proxy_port}"
+
+
+def _environment(settings, state: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("TDLN_") and key.upper() not in {
+               "ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+           }}
+    if getattr(sys, "frozen", False) and os.name != "nt":
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = original
+    env.update(TDLN_DATA_DIR=str(state), TDLN_PROXY=_proxy(settings),
+               TDLN_NO_SYSTEM_PROXY="1", NO_COLOR="1")
+    return env
+
+
+def _check_dir(path: Path) -> None:
+    if not path.is_dir() or is_link_or_reparse_point(path):
+        raise TdlnError("tdln 暂存或会话目录不能是链接")
+
+
+def _plain_stamp(path: Path, size: int) -> list[int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+async def _drain(task: asyncio.Task) -> bool:
+    # Reap a child before the queue releases its claim, even on repeated cancel.
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+    return interrupted
+
+
+async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
+               timeout: float, stop=None) -> tuple[bool, object]:
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        str(exe), *args, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env,
+        **({"creationflags": 0x08000000} if os.name == "nt" else {}),
+    ))
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        await _drain(spawn)
+        if not spawn.cancelled() and spawn.exception() is None:
+            proc = spawn.result()
+
+            async def reap_spawned():
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+
+            reap_task = asyncio.create_task(reap_spawned())
+            await _drain(reap_task)
+            # Preserve cancellation rather than a teardown error.
+            if not reap_task.cancelled():
+                reap_task.exception()
+        raise
+    except OSError:
+        raise TdlnError("无法启动配置的 tdln 可执行文件") from None
+
+    async def collect():
+        assert proc.stdout is not None
+        output = bytearray()
+        while block := await proc.stdout.read(8192):
+            output.extend(block)
+            if len(output) > _STATUS_LIMIT:
+                raise TdlnError("tdln 状态输出超过限制")
+        return await proc.wait(), output
+
+    reader = asyncio.create_task(collect())
+    deadline = asyncio.get_running_loop().time() + timeout
+    try:
+        while not reader.done():
+            if stop is not None and stop():
+                return False, None
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TdlnError("tdln 执行超时")
+            await asyncio.wait({reader}, timeout=min(remaining, 0.1))
+        returncode, output = reader.result()
+        if returncode:
+            raise TdlnError(f"tdln 未完成下载或登录检查（退出码 {returncode}）")
+        try:
+            return True, json.loads(output)
+        except (ValueError, UnicodeError, RecursionError):
+            raise TdlnError("tdln 没有返回有效的 JSON 结果") from None
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        # If collect failed before EOF, drain the pipe as well as waiting on exit.
+        async def reap():
+            if not reader.done():
+                await asyncio.gather(reader, return_exceptions=True)
+            assert proc.stdout is not None
+            while await proc.stdout.read(8192):
+                pass
+            await proc.wait()
+
+        reap_task = asyncio.create_task(reap())
+        interrupted = await _drain(reap_task)
+        reap_task.result()
+        if interrupted:
+            raise asyncio.CancelledError
+
+
+def _result_path(result: object, expected: Path, size: int) -> int:
+    if not isinstance(result, dict) or any(result.get(k) for k in (
+        "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids",
+    )):
+        raise TdlnError("tdln 未完成指定的视频")
+    items = result.get("completed")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise TdlnError("tdln 没有返回唯一的完成记录")
+    item = items[0]
+    path = item.get("destination")
+    resumed = item.get("resumed_bytes")
+    if (not isinstance(path, str) or not Path(path).is_absolute() or Path(path) != expected
+            or item.get("total_bytes") != size or type(resumed) is not int or not 0 <= resumed <= size):
+        raise TdlnError("tdln 完成记录与预期文件不符")
+    return resumed
+
+
+def _document(message):
+    media = getattr(message, "media", None)
+    document = media.document if isinstance(media, MessageMediaDocument) else None
+    return document if isinstance(document, Document) else None
+
+
+def _media_identity(document: Document) -> tuple[int, int, int, str]:
+    return document.id, document.dc_id, document.size, document.mime_type
+
+
+@dataclass(frozen=True)
+class TdlnVideo:
+    settings: object
+    peer: int
+    mid: int
+    document: Document
+    dest: Path
+    suffix: str
+    account: str
+
+    @property
+    def directory(self) -> Path:
+        key = (self.account, self.peer, self.mid, _media_identity(self.document), self.suffix)
+        return self.dest / ".tgdl-tdln" / sha256(repr(key).encode()).hexdigest()[:32]
+
+    @property
+    def payload(self) -> Path:
+        return self.directory / ("payload" + self.suffix)
+
+    @property
+    def receipt(self) -> Path:
+        return self.directory / "complete.json"
+
+    def _prepare(self) -> None:
+        _check_dir(self.dest.parent)
+        _check_dir(self.dest)
+        for directory in (self.directory.parent, self.directory):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _check_dir(directory)
+        _check_dir(self.state.parent)
+        _check_dir(self.state)
+        # Never let tdln attach to replacement files inside our managed stage.
+        for file in self.directory.iterdir():
+            if is_link_or_reparse_point(file) or not stat.S_ISREG(file.lstat().st_mode):
+                raise TdlnError("tdln 暂存目录含链接或非普通文件")
+
+    @property
+    def state(self) -> Path:
+        return self.settings.session_path.parent / "tdln"
+
+    def _read_receipt(self) -> bool:
+        if not self.receipt.exists():
+            return False
+        try:
+            with self.receipt.open("rb") as stream:
+                stamp = json.loads(stream.read(1024))
+        except (ValueError, UnicodeError, RecursionError):
+            return False
+        current = _plain_stamp(self.payload, self.document.size)
+        return current is not None and stamp == current
+
+    def _write_receipt(self) -> None:
+        stamp = _plain_stamp(self.payload, self.document.size)
+        if stamp is None:
+            raise TdlnError("tdln 暂存文件不是预期大小的普通文件")
+        temp = self.receipt.with_suffix(".tmp")
+        temp.unlink(missing_ok=True)
+        with temp.open("x", encoding="ascii") as stream:
+            json.dump(stamp, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(self.receipt)
+
+    @asynccontextmanager
+    async def staging(self, committed):
+        await run_staging_write(self._prepare, path=self.dest)
+        try:
+            yield self.directory
+        finally:
+            if committed():
+                def cleanup():
+                    for path in (self.directory.parent, self.directory):
+                        _check_dir(path)
+                    self.receipt.unlink(missing_ok=True)
+                    self.payload.unlink(missing_ok=True)
+                    self.directory.rmdir()
+
+                try:
+                    await run_staging_write(cleanup, path=self.dest, must_run=True)
+                except (OSError, TdlnError):
+                    print("[tdln] 成品已保存，暂存清理留待手动处理")
+
+    async def download(self, client, message, flow, before_request, progress) -> tuple[Path, int]:
+        exe = self.settings.tdln_executable
+        env = _environment(self.settings, self.state)
+        pause = flow.pause
+
+        def controlled():
+            return flow.limiter.bytes_per_second > 0 or bool(
+                flow.limiter.auto_throttle and flow.limiter.auto_throttle.enabled
+            )
+
+        pause.register()
+        try:
+            await pause.checkpoint()
+            if controlled():
+                raise TdlnControlsChanged("账号启用了原生限速")
+            # Use the Telethon account's numeric identity, not an editable alias.
+            me = await client.get_me()
+            _, accounts = await _run(exe, ("--json", "account", "ls"), env, timeout=20)
+            if not getattr(me, "id", None) or not isinstance(accounts, list) or not any(
+                isinstance(item, dict) and item.get("namespace") == "default"
+                and item.get("user_id") == me.id for item in accounts
+            ):
+                raise TdlnError("tdln 的 default 会话未登录同一 Telegram 账号")
+            await pause.checkpoint()
+            if controlled():
+                raise TdlnControlsChanged("账号启用了原生限速")
+            if await read_disk(self._read_receipt, path=self.directory):
+                await pause.checkpoint()
+                progress(self.document.size, self.document.size)
+                return self.payload, self.document.size
+
+            workers = str(max(1, min(8, int(flow.chunks()))))
+            args = ("--json", "-n", "default", "-t", workers, "--pool", workers, "-l", "1",
+                    "dl", "-u", f"https://t.me/c/{self.peer}/{self.mid}",
+                    "-d", str(self.directory), "--template", self.payload.name,
+                    "--continue", "--overwrite",
+                    "--min-size", str(self.document.size), "--max-size", str(self.document.size),
+                    "--mime", self.document.mime_type)
+            while True:
+                await pause.checkpoint()
+                if controlled():
+                    raise TdlnControlsChanged("账号启用了原生限速")
+                before_request()
+                done, summary = await _run(exe, args, env, timeout=6 * 3600,
+                                           stop=lambda: pause.requested or controlled())
+                if not done:
+                    continue
+                resumed = _result_path(summary, self.payload, self.document.size)
+                # CLI resolves the message itself. If media was edited meanwhile,
+                # do not accept an equally sized replacement as this attempt.
+                latest = await client.get_messages(message.peer_id, ids=self.mid)
+                document = _document(latest)
+                if document is None or _media_identity(document) != _media_identity(self.document):
+                    raise TdlnError("消息媒体已经变化，暂存文件不发布")
+                await run_staging_write(self._write_receipt, path=self.directory)
+                print(f"[tdln] 传输完成，续传复用 {resumed} 字节")
+                progress(self.document.size, self.document.size)
+                return self.payload, resumed
+        finally:
+            pause.unregister()
+
+
+def select_tdln_video(settings, message, peer, account, dest, size, suffix, flow):
+    exe = getattr(settings, "tdln_executable", None)
+    chat = getattr(message, "peer_id", None)
+    if (not exe or not getattr(settings, "session_path", None)
+            or settings.temp_download_dir is not None or flow is None or size is None
+            or flow.limiter.bytes_per_second > 0
+            or (flow.limiter.auto_throttle and flow.limiter.auto_throttle.enabled)
+            or not isinstance(chat, PeerChannel) or chat.channel_id != peer or peer <= 0
+            or message.id <= 0 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", suffix or "")):
+        return None
+    document = _document(message)
+    if document is None:
+        return None
+    return TdlnVideo(settings, peer, message.id, document, dest.absolute(), suffix, account)

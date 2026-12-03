@@ -1147,6 +1147,7 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    scheduled_video_settings=None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1248,7 +1249,15 @@ async def _download_one(
     document = chunkable_document(
         target, max(2, chunk_concurrency) if monitor_flow is not None else chunk_concurrency
     )
-    use_chunks = document is not None and callable(getattr(client, "iter_download", None))
+    tdln = None
+    if has_claim and scheduled_video_settings is not None and realtime_publish is None:
+        from tgdl.tdln_backend import select_tdln_video
+
+        tdln = select_tdln_video(
+            scheduled_video_settings, message, peer_id, account_id, dest_dir,
+            expected_size, expected_suffix, monitor_flow,
+        )
+    use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
     transfer = TransferProgress(
         f"{peer_id or 0}:{message.id}:{base}",
         f"{dest_dir.parent.name} / {base}",
@@ -1280,13 +1289,16 @@ async def _download_one(
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
-                                  cache_lease=cache_lease) as temporary:
+        stage = (tdln.staging(committed) if tdln is not None else
+                 _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
+                                cache_lease=cache_lease))
+        async with stage as temporary:
             require_claim()
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
+            tdln_resumed = None
             with (
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
@@ -1363,7 +1375,17 @@ async def _download_one(
                         if monitor_flow is not None:
                             monitor_flow.pause.unregister()
 
-                if use_chunks and monitor_flow is not None:
+                if tdln is not None:
+                    mode = "tdln（定时视频）"
+                    transfer.emit("tdln 下载中", done=0, force=True)
+                    def begin_tdln():
+                        require_claim()
+                        begin_transport()
+
+                    saved, tdln_resumed = await tdln.download(
+                        client, message, monitor_flow, begin_tdln, progress,
+                    )
+                elif use_chunks and monitor_flow is not None:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
                     try:
                         saved = await monitor_download_document(
@@ -1447,7 +1469,11 @@ async def _download_one(
                 detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
                           f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"
                           f" | 传输阶段{media_elapsed:.1f}秒，均速{size_mib / media_elapsed:.2f} MiB/s")
-                if flood_before is not None and callable(flood_snapshot):
+                if tdln_resumed is not None:
+                    # Full size divided by this invocation time is not network throughput.
+                    detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
+                              f"{elapsed:.1f}秒 | {mode} | 已复用 {format_transfer_size(tdln_resumed)}")
+                if tdln_resumed is None and flood_before is not None and callable(flood_snapshot):
                     flood_after = flood_snapshot()
                     changes = []
                     for kind in ("FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"):
@@ -1458,7 +1484,7 @@ async def _download_one(
                             changes.append(f"{kind}={count}次/{seconds}s")
                     if changes:
                         detail += " | 同期全局限流响应：" + "，".join(changes) + "（并发任务可能重叠，非实际总停顿）"
-                if rpc_before is not None and callable(rpc_snapshot):
+                if tdln_resumed is None and rpc_before is not None and callable(rpc_snapshot):
                     rpc_after = rpc_snapshot()
                     changes = {
                         kind: count - rpc_before.get(kind, 0)
@@ -1549,6 +1575,7 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    scheduled_video_settings=None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1598,6 +1625,7 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                scheduled_video_settings=scheduled_video_settings,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)

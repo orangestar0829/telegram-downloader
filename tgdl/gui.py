@@ -1625,6 +1625,9 @@ class _App:
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"scheduled_video_settings": transfer_settings}
+                               if not realtime and not alternate and kind == "video"
+                               and getattr(transfer_settings, "tdln_executable", None) else {}),
                         )
                         if stats.media_timeout:
                             # Keep the observed timeout if metadata recheck raises or is cancelled.
