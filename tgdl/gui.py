@@ -36,6 +36,7 @@ from tgdl.log_store import DailyLogStore
 
 from tgdl.browser import list_media, save_items
 from tgdl.channels import list_media_dialogs
+from tgdl import comment_media
 from tgdl.dialog_filter import filter_dialogs
 from tgdl.client import build_client, validate_login_phone
 from tgdl.config import (
@@ -768,13 +769,16 @@ class _App:
         ttk.Label(monitor_types, text="监控方式").pack(side="left")
         self.monitor_mode_var = tk.StringVar(value=MONITOR_MODE_LABELS[SCHEDULED])
 
+        self.monitor_comments = tk.BooleanVar(value=False)
+
         def update_scan_controls(*_):
             realtime = self._monitor_form_mode() == REALTIME
             for entry in (minutes_entry, priority_entry, batch_entry):
-                entry.configure(state="disabled" if realtime else "normal")
+                entry.configure(state="disabled" if realtime and not self.monitor_comments.get() else "normal")
             direction_choice.configure(state="disabled" if realtime else "readonly")
 
         self.monitor_mode_var.trace_add("write", update_scan_controls)
+        self.monitor_comments.trace_add("write", update_scan_controls)
         ttk.Combobox(
             monitor_types, textvariable=self.monitor_mode_var, state="readonly",
             width=10, values=tuple(MONITOR_MODE_LABELS.values()),
@@ -786,6 +790,8 @@ class _App:
         ttk.Checkbutton(monitor_types, text="图片", variable=self.monitor_type_photo).pack(side="left", padx=4)
         ttk.Checkbutton(monitor_types, text="视频", variable=self.monitor_type_video).pack(side="left", padx=4)
         ttk.Checkbutton(monitor_types, text="GIF", variable=self.monitor_type_anim).pack(side="left", padx=4)
+        ttk.Checkbutton(monitor_types, text="额外下载评论媒体（定时，需普通名额）",
+                        variable=self.monitor_comments).pack(side="left", padx=4)
         edit_actions = ttk.Frame(frame)
         edit_actions.pack(fill="x", padx=6, pady=2)
         ttk.Button(edit_actions, text="添加当前频道", command=self._monitor_add).pack(side="left")
@@ -911,10 +917,11 @@ class _App:
             )
             values = (
                 item.get("name") or "（待获取）", item["target"],
-                self._monitor_types_label(item.get("types", "photo,video")),
-                "-" if realtime else item["minutes"],
-                "-" if realtime else item.get("priority", 0),
-                "-" if realtime else item.get("batch_size", 100),
+                self._monitor_types_label(item.get("types", "photo,video"))
+                + ("（含评论）" if item.get("include_comments") else ""),
+                "-" if realtime and not item.get("include_comments") else item["minutes"],
+                "-" if realtime and not item.get("include_comments") else item.get("priority", 0),
+                "-" if realtime and not item.get("include_comments") else item.get("batch_size", 100),
                 "-" if realtime else ("旧→新" if item.get("direction") == "oldest" else "新→旧"),
                 monitor_enabled_label(item, account_id, slots), next_time, MONITOR_MODE_LABELS[mode],
             )
@@ -956,7 +963,9 @@ class _App:
 
     def _monitor_candidate(self, target: str, old: dict | None, *, name: str = "") -> dict:
         mode = self._monitor_form_mode()
-        if mode == REALTIME:
+        comments_var = getattr(self, "monitor_comments", None)
+        comments = comments_var.get() if comments_var is not None else (old or {}).get("include_comments")
+        if mode == REALTIME and not comments:
             saved = old or {}
             minutes, priority, batch_size = (
                 saved.get("minutes", 15), saved.get("priority", 0), saved.get("batch_size", 100),
@@ -972,6 +981,14 @@ class _App:
             "direction": "oldest" if self.monitor_direction_var.get() == "从旧到新" else "newest",
             "name": (old or {}).get("name") or name, "priority": priority, "batch_size": batch_size,
         }
+        if comments:
+            from uuid import uuid4
+            row["include_comments"] = True
+            if not (old or {}).get("include_comments"):
+                row.update(comments_epoch=uuid4().hex, comments_since=int(time.time()))
+        else:
+            for field in ("include_comments", "comments_epoch", "comments_since"):
+                row.pop(field, None)
         configure_monitor_mode(row, old, mode, getattr(self, "_dialog_rows", ()))
         return row
 
@@ -990,6 +1007,10 @@ class _App:
             rows = self._read_visible_monitor_rows()
             old = next((item for item in rows if item["target"] == target), None)
             item = self._monitor_candidate(target, old, name=selected_name)
+            if (item.get("include_comments") and not (old or {}).get("include_comments")
+                    and not self.messagebox.askyesno(
+                        "确认评论监控", f"为「{selected_name or target}」额外开启评论媒体下载？")):
+                return
             item["enabled"] = True
             rows = [row for row in rows if row["target"] != target] + [item]
             self._save_visible_monitors(rows)
@@ -1018,7 +1039,11 @@ class _App:
             mode_var = getattr(self, "monitor_mode_var", None)
             if mode_var is not None:
                 mode_var.set(MONITOR_MODE_LABELS[item.get("mode", SCHEDULED)])
+            if getattr(self, "monitor_comments", None) is not None:
+                self.monitor_comments.set(bool(item.get("include_comments")))
             self._monitor_set_types(item.get("types", "photo,video"))
+        elif getattr(self, "monitor_comments", None) is not None:
+            self.monitor_comments.set(False)
 
     def _monitor_update(self):
         index = self._monitor_selected_index()
@@ -1198,6 +1223,7 @@ class _App:
         self._monitor_download_stop.clear()
         self._monitor_batch_used.clear()
         self._monitor_totals.clear()
+        self._comment_bindings = {}
         self._monitor_next = {item["target"]: time.time() for item in self._monitored}
         self._log("[监控] 已启动当前账号监控\n")
         self._monitor_tick()
@@ -1314,6 +1340,9 @@ class _App:
             if not loop.is_closed():
                 raise
 
+    def _monitor_rows(self):
+        return comment_media.monitor_rows(self._monitored, getattr(self, "_comment_bindings", None))
+
     def _monitor_tick(self):
         self._monitor_job = None
         if not self._monitor_active:
@@ -1326,7 +1355,7 @@ class _App:
             # channels eligible in this tick.
             gate = self._scheduled_scan_gate
             item, scan_epoch = gate.select(
-                self._monitored, self._monitor_next, now, self._monitor_slice_cursor,
+                self._monitor_rows(), self._monitor_next, now, self._monitor_slice_cursor,
                 ordinary_capacity=self._slots.ordinary_capacity("default", 8),
             )
             if item is not None:
@@ -1347,6 +1376,15 @@ class _App:
                                     self._monitor_set_name(target, title, peer_id))
                 async def scan():
                     await self._ensure_client()
+                    if "comment_parent" in item:
+                        def bind(source, group):
+                            if not scan_stop.is_set():
+                                self._comment_bindings[target] = (source, group)
+                        return await comment_media.scan_comments(
+                            self.client, item=item, bind=bind, types=parse_types(item["types"]),
+                            slice_size=20, match_limit=min(20, remaining), stop_event=scan_stop,
+                            should_pause=lambda: gate.interrupted(scan_epoch),
+                        )
                     return await scan_monitor_slice(
                         self.client, target=target, types=parse_types(item["types"]),
                         monitor_direction=item.get("direction", "newest"),
@@ -1418,7 +1456,7 @@ class _App:
             return
         self._monitor_totals.pop(target, None)
         self._monitor_next[target] = time.time() + 60
-        item = next((x for x in self._monitored if x["target"] == target), None)
+        item = next((x for x in self._monitor_rows() if x["target"] == target), None)
         name = (item.get("name") or target) if item else target
         self._log(f"[扫描异常] {name}：失败｜60秒后重试｜{exc}\n")
 
@@ -1426,7 +1464,7 @@ class _App:
         self._monitor_scan_inflight = False
         if not self._monitor_active:
             return False
-        item = next((x for x in self._monitored if x["target"] == target), None)
+        item = next((x for x in self._monitor_rows() if x["target"] == target), None)
         if item is None:
             return False
         if result.scan_paused:
@@ -1546,7 +1584,7 @@ class _App:
                 token = history.try_claim("default", *key)
                 if token is None or self._monitor_download_stop.is_set():
                     return False
-                label = "实时下载" if realtime else "监控下载"
+                label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
                 pause = MonitorPause()
                 flow = MonitorFlow(
                     pause=pause,
@@ -1575,7 +1613,9 @@ class _App:
                         alternate = history.is_media_alternate(job.peer_id, job.message_id)
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
-                        if realtime or alternate:
+                        if "comment_parent" in item:
+                            entity = await comment_media.transfer_group(self.client, item, job.peer_id)
+                        elif realtime or alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
                                 self.client, target, expected_peer_id=job.peer_id,
@@ -1760,7 +1800,8 @@ class _App:
                 ordinary_capacity = slots.ordinary_capacity("default", file_cap)
                 stopping = self._monitor_download_stop.is_set()
                 reserved = slots.reserved_peers()
-                by_target = {item["target"]: item for item in self._monitored}
+                rows = self._monitor_rows()
+                by_target = {item["target"]: item for item in rows}
                 # Existing scheduled permits keep their files running even
                 # after the same peer's live lane is activated.
                 draining = {key for key in active_slots
@@ -1975,7 +2016,7 @@ class _App:
                 if ordinary_capacity:
                     candidates = sorted(
                         (
-                            item for item in self._monitored
+                            item for item in rows
                             if item.get("mode") != "realtime" and item.get("peer_id") not in reserved
                             and (item["enabled"] or any(
                                 key not in retiring and key not in active_slots and ctl.suspended
@@ -2007,8 +2048,10 @@ class _App:
                         if peer:
                             eligible_jobs = history.pending_for_peer(
                                 peer, account_id="default", limit=16,
-                                kinds=enabled_kinds,
+                                kinds=enabled_kinds, **comment_media.route_filter(item, "default"),
                             )
+                        elif "comment_parent" in item:
+                            continue  # Not yet resolved for this account/enrollment.
                         else:
                             eligible_jobs = history.pending_for_target(
                                 item["target"], limit=16, account_id="default",
@@ -2597,6 +2640,8 @@ class _App:
         mode_var = getattr(self, "monitor_mode_var", None)
         if mode_var is not None:
             mode_var.set(MONITOR_MODE_LABELS[SCHEDULED])
+        if getattr(self, "monitor_comments", None) is not None:
+            self.monitor_comments.set(False)
         self._monitor_set_types("photo,video")
         self._monitor_refresh()
         # Only A's manual download/parse/gallery tasks have an independent
@@ -3680,7 +3725,7 @@ class _App:
             total[key] += getattr(result, key, 0)
         if result.more_pending and not quota_reached:
             return
-        channel = next((item for item in self._monitored if item["target"] == target), None)
+        channel = next((item for item in self._monitor_rows() if item["target"] == target), None)
         name = (channel.get("name") or target) if channel else target
         suffix = ""
         if quota_reached:
