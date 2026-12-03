@@ -162,6 +162,21 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
             raise asyncio.CancelledError
 
 
+def _same_output(path: object, expected: Path) -> bool:
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        return False
+    reported = Path(path)
+    # Check identity when Rust reports a Windows verbatim / mounted-volume
+    # alias. Path.resolve() can preserve a verbatim prefix on only one side.
+    # The published source is always our original exact staging path.
+    if reported == expected:
+        return True
+    try:
+        return reported.name == expected.name and reported.samefile(expected)
+    except (OSError, ValueError):
+        return False
+
+
 def _result_path(result: object, expected: Path, size: int) -> int:
     if not isinstance(result, dict) or any(result.get(k) for k in (
         "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids",
@@ -173,8 +188,7 @@ def _result_path(result: object, expected: Path, size: int) -> int:
     item = items[0]
     path = item.get("destination")
     resumed = item.get("resumed_bytes")
-    if (not isinstance(path, str) or not Path(path).is_absolute()
-            or Path(path).resolve() != expected.resolve()
+    if (not _same_output(path, expected)
             or item.get("total_bytes") != size or type(resumed) is not int or not 0 <= resumed <= size):
         raise TdlnError("tdln 完成记录与预期文件不符")
     return resumed

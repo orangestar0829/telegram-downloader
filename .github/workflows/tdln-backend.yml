@@ -24,4 +24,6 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt pytest
       - run: python -m compileall -q tgdl tests
+      - name: Exercise tdln subprocess and publication paths
+        run: python -m pytest -q tests/test_tdln_backend.py
       - run: python -m pytest -q

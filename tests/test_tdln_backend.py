@@ -275,3 +275,15 @@ def test_tdln_extended_path_alias_for_expected_file(tmp_path):
     absolute = chr(92) * 2 + "?" + chr(92) + str(path)
     reply = {"completed": [{"destination": absolute, "total_bytes": len(DATA), "resumed_bytes": 0}]}
     assert tdln._result_path(reply, path, len(DATA)) == 0
+
+
+def test_result_rejects_different_file_with_same_name_and_size(tmp_path):
+    expected = tmp_path / "payload.mp4"
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other = other_dir / expected.name
+    expected.write_bytes(DATA)
+    other.write_bytes(DATA)
+    output = {"completed": [{"destination": str(other), "total_bytes": len(DATA), "resumed_bytes": 0}]}
+    with pytest.raises(tdln.TdlnError, match="完成记录"):
+        tdln._result_path(output, expected, len(DATA))
