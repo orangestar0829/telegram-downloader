@@ -625,6 +625,13 @@ class DownloadHistory:
                       token: str, cooldown: float = 0, now: float | None = None) -> bool:
         """Only a live attempt can clear its lease and set its account's backoff."""
         with self._lock, self._connection:
+            check_time = time.time() if now is None else now
+            if not self._owns_claim_locked(account_id, peer_id, message_id, token, check_time):
+                # A successful publication consumes this exact token. Do not
+                # wait behind another writer just to perform a no-op cleanup.
+                return False
+            # Still fence the write: another connection can consume or
+            # replace the token after the read-only preflight.
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             owned = self._release_claim_locked(account_id, peer_id, message_id, token, now)

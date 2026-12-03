@@ -1147,10 +1147,17 @@ class _App:
             text = "停止当前账号监控" if self._visible_monitor_running() else "启动当前账号监控"
             button.configure(text=text, state="normal")
 
+    def _request_primary_download_stop(self) -> None:
+        self._monitor_download_stop.set()
+        wake = getattr(self, "_monitor_worker_wake", None)
+        if wake is not None:
+            loop, signal = wake
+            loop.call_soon_threadsafe(signal.set)
+
     def _stop_primary_monitor(self) -> None:
         self._monitor_active = False
         self._monitor_scan_stop.set()
-        self._monitor_download_stop.set()
+        self._request_primary_download_stop()
         if self._monitor_job is not None:
             self.root.after_cancel(self._monitor_job)
             self._monitor_job = None
@@ -1494,12 +1501,23 @@ class _App:
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
 
+        ready_dispatch = getattr(self, "_realtime_ready", None)
+        work_ready = (ready_dispatch.queued if isinstance(ready_dispatch, RealtimeDispatch)
+                      else asyncio.Event())
+        self._monitor_worker_wake = (asyncio.get_running_loop(), work_ready)
+
         async def wait_for_work(delay):
-            live = getattr(self, "_realtime_ready", None)
-            if isinstance(live, RealtimeDispatch) and live.service is not None:
-                await live.wait(delay)
-            else:
-                await asyncio.sleep(delay)
+            if self._monitor_download_stop.is_set():
+                return
+            try:
+                await asyncio.wait_for(work_ready.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                work_ready.clear()
+
+        def wake_after_transfer(_task):
+            work_ready.set()
 
         def release_slot(key):
             slot = active_slots.pop(key, None)
@@ -1651,6 +1669,7 @@ class _App:
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                active[key].add_done_callback(wake_after_transfer)
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
@@ -1791,7 +1810,8 @@ class _App:
                     self._monitor_active_transfers = len(active_slots)
                     self._monitor_total_transfers = len(active)
                     if active:
-                        await asyncio.sleep(0.25)
+                        await asyncio.wait(active.values(), timeout=0.25,
+                                           return_when=asyncio.FIRST_COMPLETED)
                     continue
                 # Paused wall time must not count as occupied transfer time.
                 for key, ctl in pauses.items():
@@ -1868,6 +1888,7 @@ class _App:
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
+                    active[key].add_done_callback(wake_after_transfer)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
@@ -2147,6 +2168,7 @@ class _App:
                 history.close()
                 if self._monitor_throttle is governor:
                     self._monitor_throttle = None
+                self._monitor_worker_wake = None
                 self._monitor_worker_task = None
 
     def _build_gallery_tab(self, parent=None):
@@ -4070,7 +4092,7 @@ class _App:
         if hasattr(self, "_monitor_scan_stop"):
             self._monitor_scan_stop.set()
         if hasattr(self, "_monitor_download_stop"):
-            self._monitor_download_stop.set()
+            self._request_primary_download_stop()
         if busy:
             if not decision:
                 if manual_busy:

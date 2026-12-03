@@ -90,7 +90,7 @@ def setup_workers(account_id, tmp_path, monkeypatch, *, include_live=False):
             app.settings = load_settings(env_path=env_path)
             return asyncio.create_task(app._monitor_download_worker(2, 2, 1))
 
-        return app, app, db_path, env_path, launch, app._monitor_download_stop.set, downloader
+        return app, app, db_path, env_path, launch, app._request_primary_download_stop, downloader
 
     runtime = multi_runtime.AccountMonitorRuntime(
         Account(account_id, "second"), registry, slots=slots, ask=None,
@@ -472,3 +472,16 @@ def test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery(
             assert all(ledger.contains(peer, mid) for peer, mid in ((100, 1), (100, 2), (200, 11), (200, 12)))
 
         asyncio.run(scenario())
+
+
+def test_primary_stop_from_gui_thread_notifies_waiting_dispatcher():
+    async def scenario():
+        app = object.__new__(gui._App)
+        app._monitor_download_stop = threading.Event()
+        signal = asyncio.Event()
+        app._monitor_worker_wake = asyncio.get_running_loop(), signal
+        await asyncio.to_thread(app._request_primary_download_stop)
+        assert app._monitor_download_stop.is_set()
+        await asyncio.wait_for(signal.wait(), 1)
+
+    asyncio.run(scenario())
