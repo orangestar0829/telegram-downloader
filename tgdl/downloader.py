@@ -1139,6 +1139,7 @@ async def _download_one(
     on_saved: Callable[[str], None] | None = None,
     temp_download_dir: Path | None = None,
     on_progress: ProgressCallback | None = None,
+    on_preflight_skip: Callable[[], None] | None = None,
     monitor_flow: MonitorFlow | None = None,
     account_id: str | None = None,
     claim_token: str | None = None,
@@ -1200,10 +1201,15 @@ async def _download_one(
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
         transfer_started = True
 
+    def preflight_skip():
+        stats.skipped += 1
+        if on_preflight_skip is not None:
+            on_preflight_skip()
+
     require_claim()
     if skip_existing and history is not None and peer_id is not None:
         if history.contains(peer_id, message.id):
-            stats.skipped += 1
+            preflight_skip()
             return None
     target = download_target(message)
     expected_size, expected_suffix = _media_variant(target)
@@ -1219,13 +1225,13 @@ async def _download_one(
             if has_claim:
                 # Recheck before the short SQLite commit, never under its lock.
                 if await adopt_existing(existing, expected_size) is not None:
-                    stats.skipped += 1
+                    preflight_skip()
                     return None
                 # Candidate changed; keep the claim and download instead.
             else:
                 if history is not None and peer_id is not None:
                     history.mark_saved(peer_id, message.id, dest_dir.name, existing)
-                stats.skipped += 1
+                preflight_skip()
                 return None
     if realtime_publish is None:
         await ensure_directory(dest_dir)
@@ -1545,15 +1551,30 @@ async def _download_with_retry(
     realtime_begin: Callable[[], bool] | None = None,
 ) -> Path | None:
     finalized = False
+    last_progress = None
 
     def progress(key, label, done, total, state):
-        nonlocal finalized
+        nonlocal finalized, last_progress
+        last_progress = (key, label, done, total)
         if state in ("完成", "已跳过"):
             finalized = True
-        on_progress(key, label, done, total, state)
+        on_progress(*last_progress, state)
 
+    def report(state, *, existing_only=False):
+        if on_progress is None or finalized or (existing_only and last_progress is None):
+            return
+        row = last_progress or (
+            f"{peer_id or 0}:{message.id}:{base}", f"{dest_dir.parent.name} / {base}", 0, 0,
+        )
+        progress(*row, state)
+
+    delay = 0
     for attempt in range(retries + 1):
         try:
+            if delay:
+                # Backoff is part of this file's visible lifetime; cancellation
+                # during the wait must retire its progress just like transfer cancellation.
+                await asyncio.sleep(delay)
             if monitor_flow is not None and monitor_flow.pause.requested:
                 # A pause requested during the last RPC can outlive a failed
                 # media attempt. Register the retry's entry checkpoint so it
@@ -1571,6 +1592,7 @@ async def _download_with_retry(
                 on_saved=on_saved,
                 temp_download_dir=temp_download_dir,
                 on_progress=progress if on_progress is not None else None,
+                on_preflight_skip=lambda: report("已跳过", existing_only=True),
                 monitor_flow=monitor_flow,
                 account_id=account_id,
                 claim_token=claim_token,
@@ -1578,40 +1600,33 @@ async def _download_with_retry(
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
-            if on_progress is not None and not finalized:
-                on_progress(f"{peer_id or 0}:{message.id}:{base}",
-                            f"{dest_dir.parent.name} / {base}", 0, 0, "已取消")
+            report("已取消", existing_only=True)
             raise
         except Exception as exc:
             if realtime_publish is not None and isinstance(
                 exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError),
             ):
+                # A durable retry may deduplicate or find the message deleted.
+                report("等待刷新引用", existing_only=True)
                 raise
             if isinstance(exc, FloodWaitError) or (
                 monitor_flow is not None and isinstance(exc, FloodPremiumWaitError)
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
-                if on_progress is not None:
-                    on_progress(f"{peer_id or 0}:{message.id}:{base}",
-                                f"{dest_dir.parent.name} / {base}", 0, 0, "限流等待")
+                report("限流等待")
                 raise
             # Do not keep a slot through multiple long local idle deadlines.
             if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
                 stats.failed += 1
-                if on_progress is not None:
-                    on_progress(f"{peer_id or 0}:{message.id}:{base}",
-                                f"{dest_dir.parent.name} / {base}", 0, 0, "失败")
+                report("失败")
                 print(f"Failed message {getattr(message, 'id', '?')}: {exc}")
                 return None
             delay = min(2 ** attempt, 8)
-            if on_progress is not None:
-                on_progress(f"{peer_id or 0}:{message.id}:{base}",
-                            f"{dest_dir.parent.name} / {base}", 0, 0, "重试等待")
+            report("重试等待")
             print(f"Retry message {getattr(message, 'id', '?')} "
                   f"({attempt + 1}/{retries}) in {delay}s: {exc}")
-            await asyncio.sleep(delay)
     return None
 
 

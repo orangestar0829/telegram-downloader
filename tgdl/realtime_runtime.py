@@ -343,17 +343,20 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             ledger.close()
 
     first_byte = None
+    # Fresh transfers start in a shared staging directory before channel
+    # folder binding. Its physical path must never be shown as the source.
+    progress_label = f"{job.title} / {job.base}"
 
     def saved(detail):
         elapsed = time.monotonic() - push.received
         first = f"｜推送至首字节 {first_byte:.2f}秒" if first_byte is not None else ""
         on_saved(f"[实时下载] [{job.title}] {detail}{first}｜推送至成品 {elapsed:.2f}秒")
 
-    def progress(key, label, done, total, state):
+    def progress(key, _staging_label, done, total, state):
         nonlocal first_byte
         if done and first_byte is None:
             first_byte = time.monotonic() - push.received
-        on_progress(key, label, done, total, state)
+        on_progress(key, progress_label, done, total, state)
 
     try:
         started = time.time()

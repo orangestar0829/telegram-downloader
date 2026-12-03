@@ -109,12 +109,28 @@ class SlotCoordinator:
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even
         # after the worker gives up its base permit to another download.
-        self._suspended: dict[tuple[int, int], str] = {}
+        self._suspended: dict[tuple[int, int], _Permit] = {}
+        # Why the current plan last lost its final ordinary lane. Keep this
+        # under the configuration lock, so even edits between worker polls count.
+        self._parked_by_resize: dict[str, int] = {}
         self._pushes: set[_SubscriptionWatch] = set()
 
     def configure(self, plan: SlotPlan):
         with self._lock:
             previous, self._plan = self._plan, plan
+            parked = {}
+            for account, ceiling in plan.limits.items():
+                reserved = len(plan.streams.get(account, ()))
+                if ceiling > reserved:
+                    continue
+                # At positive -> zero, use the budget immediately before the cut;
+                # at zero -> zero, retain its reason across unrelated plan edits.
+                old = previous.limits.get(account, 0)
+                if old <= len(previous.streams.get(account, ())):
+                    old = self._parked_by_resize.get(account, 0)
+                if reserved < old:
+                    parked[account] = old  # reservations alone did not remove the lane
+            self._parked_by_resize = parked
             for watch in self._pushes:
                 if not watch.current():
                     continue
@@ -211,7 +227,7 @@ class SlotCoordinator:
     def file_available(self, file_key: tuple[int, int], *, resuming: str | None = None) -> bool:
         with self._lock:
             suspended = self._suspended.get(file_key)
-            return (suspended in (None, resuming)
+            return ((suspended is None or suspended.account == resuming)
                     and not any(slot.key == file_key for slot in self._active.values()))
 
     def available(self, account_id: str, workers: int, peer_id: int | None = None, *,
@@ -220,7 +236,7 @@ class SlotCoordinator:
         with self._lock:
             active = self._active.values()
             suspended = self._suspended.get(file_key)
-            if suspended is not None and not (resuming and suspended == account_id):
+            if suspended is not None and not (resuming and suspended.account == account_id):
                 return False
             if file_key is not None and any(
                 slot.key == file_key and (
@@ -266,8 +282,8 @@ class SlotCoordinator:
             if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow,
                                   extra=extra, resuming=scheduled_monitor):
                 return None
-            if scheduled_monitor and self._suspended.get(file_key) == account_id:
-                self._suspended.pop(file_key)
+            if scheduled_monitor:
+                self._suspended.pop(file_key, None)
             token = object()
             self._active[token] = _Permit(
                 account_id, None if borrow else peer_id, file_key, scheduled_monitor,
@@ -282,13 +298,42 @@ class SlotCoordinator:
             if (slot is None or not slot.scheduled or slot.key is None
                     or slot.key[0] in self._plan.owners):
                 return False
-            self._suspended[slot.key] = slot.account
+            self._suspended[slot.key] = slot
             self._active.pop(token)
             return True
 
+    def scheduled_lane_removed(self, account_id: str, workers: int) -> bool:
+        """A smaller file budget parks a transfer; new reservations can remove its lane."""
+        with self._lock:
+            return (account_id not in self._parked_by_resize
+                    and len(self._plan.streams.get(account_id, ())) >= self._plan.limits.get(account_id, workers))
+
+    def resume_for_stop(self, account_id: str, workers: int, key: tuple[int, int]) -> object | None:
+        """Drain an already-started file, never admit a new one after Stop."""
+        with self._lock:
+            held = self._suspended.get(key)
+            if held is None or held.account != account_id or key[0] in self._plan.owners:
+                return None
+            token = self.acquire(account_id, workers, file_key=key, scheduled_monitor=True)
+            if token is not None:
+                return token
+            # At a zero ordinary budget the stopped listener no longer needs
+            # its idle reservation. Respect actual total occupancy (including
+            # other ongoing base files), the exact file fence and any real
+            # lane removal. Do not bypass ordinary scheduling otherwise.
+            if (self.ordinary_capacity(account_id, workers)
+                    or self.scheduled_lane_removed(account_id, workers)
+                    or self.base_in_use(account_id) >= min(workers, self.account_limit(account_id, workers))
+                    or not self.file_available(key, resuming=account_id)):
+                return None
+            token = object()
+            self._active[token] = self._suspended.pop(key)
+            return token
+
     def finish_suspended(self, account_id: str, file_key: tuple[int, int]) -> None:
         with self._lock:
-            if self._suspended.get(file_key) == account_id:
+            held = self._suspended.get(file_key)
+            if held is not None and held.account == account_id:
                 self._suspended.pop(file_key)
 
     def release(self, token: object | None) -> None:

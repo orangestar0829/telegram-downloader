@@ -4,6 +4,8 @@ import queue
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from tgdl import gui
 from tgdl.downloader import DownloadStats, _download_one, _download_with_retry
 from tgdl.progress import TransferProgress, format_transfer_rate, format_transfer_size
@@ -123,3 +125,29 @@ def test_gui_progress_updates_multiple_files_and_removes_terminal(monkeypatch):
     app._drain_progress()
     assert "a" not in app.progress_tree.rows
     assert "b" in app.progress_tree.rows
+
+
+@pytest.mark.parametrize("status", ["已跳过", "等待刷新引用"])
+def test_gui_finished_attempt_is_terminal_even_with_stale_pause_state(monkeypatch, status):
+    app = object.__new__(gui._App)
+    app.progress_queue = queue.Queue()
+    app._progress_entries = {}
+    app.progress_tree = FakeTree()
+    app.progress_summary = FakeVar()
+    now = [100.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+
+    key = "42:7:video"
+    app._update_download_progress(key, "Channel / video", 32, 64, "下载中")
+    app._drain_progress()
+    assert "正在下载 1 个文件" in app.progress_summary.value
+
+    app._monitor_progress_state(42, 7, "已暂停")
+    app._update_download_progress(key, "Channel / video", 64, 64, status)
+    app._drain_progress()
+    assert app.progress_tree.rows[key][-1] == status
+    assert app.progress_summary.value == "当前没有正在下载的文件"
+
+    now[0] = 106.0
+    app._drain_progress()
+    assert key not in app.progress_tree.rows

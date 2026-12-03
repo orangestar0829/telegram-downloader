@@ -15,6 +15,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 import concurrent.futures
+from dataclasses import replace
 import os
 import queue
 import stat
@@ -76,6 +77,7 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
+_TERMINAL_PROGRESS = frozenset(("完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用"))
 
 class _SavedSessionMissing(TGDLInputError):
     """The stored session file no longer exists."""
@@ -194,6 +196,10 @@ def run_gui() -> None:
 
 
 class _App:
+    # Tk publishes path edits; the asyncio thread publishes authorized settings.
+    # Only immutable snapshots are exchanged under this lock, never file/network I/O.
+    _default_settings_lock = threading.Lock()
+
     def __init__(self) -> None:
         import tkinter as tk
         from tkinter import messagebox, scrolledtext, simpledialog, ttk
@@ -1667,8 +1673,8 @@ class _App:
                             continue
                         active_slots.pop(key)
                     item = by_target.get(active_target[key])
-                    if (saved_ordinary == 0 or item is None
-                            or item.get("mode") == "realtime" or key[0] in reserved):
+                    if (item is None or item.get("mode") == "realtime" or key[0] in reserved
+                            or slots.scheduled_lane_removed("default", configured_workers)):
                         retiring.add(key)
                         active[key].cancel()
                         print(f"[调度] {active_target[key]} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
@@ -1678,15 +1684,13 @@ class _App:
                         burst.preempted.discard(key)
                         capacity_pauses.discard(key)
                 if stopping:
-                    # Drain already-started files and renew their leases; do
-                    # not borrow an idle reservation to resume a paused file.
+                    # With no new work admitted, finish parked files within
+                    # the effective account ceiling even after a budget cut.
                     for key, ctl in pauses.items():
                         if key in retiring or not ctl.requested:
                             continue
                         if key not in active_slots:
-                            if file_cap < configured_workers and slots.base_in_use("default") >= file_cap:
-                                continue
-                            slot = slots.acquire("default", configured_workers, file_key=key, scheduled_monitor=True)
+                            slot = slots.resume_for_stop("default", file_cap, key)
                             if slot is None:
                                 continue
                             active_slots[key] = slot
@@ -2190,16 +2194,17 @@ class _App:
             self._download_task = asyncio.current_task()
             try:
                 await self._ensure_client()
+                settings = self.settings
                 await save_items(
                     self.client,
                     selected,
-                    download_dir=self.settings.download_dir,
+                    download_dir=settings.download_dir,
                     title=title or "gallery",
                     entity=entity,
                     concurrency=concurrency,
                     retries=retries,
                     chunk_concurrency=chunk_concurrency,
-                    temp_download_dir=self.settings.temp_download_dir,
+                    temp_download_dir=settings.temp_download_dir,
                     on_progress=self._update_download_progress,
                     gui_slots=getattr(self, "_slots", None), stop_event=self._stop_download,
                 )
@@ -2696,7 +2701,7 @@ class _App:
                 old["speed"] = 0.0
             old.update(label=label, done=done, total=total, status=status,
                        last_bytes=done, last_time=now)
-            if status in ("完成", "失败", "限流等待", "已取消"):
+            if status in _TERMINAL_PROGRESS:
                 old["expires"] = now + 5
             else:
                 old.pop("expires", None)
@@ -2711,10 +2716,12 @@ class _App:
                 if self.progress_tree.exists(key):
                     self.progress_tree.delete(key)
                 continue
-            display_status = next(
-                (status for prefix, status in states.items() if key.startswith(prefix)),
-                entry["status"],
-            )
+            display_status = entry["status"]
+            if display_status not in _TERMINAL_PROGRESS:
+                display_status = next(
+                    (status for prefix, status in states.items() if key.startswith(prefix)),
+                    display_status,
+                )
             total = entry["total"]
             done = entry["done"]
             ratio = min(1.0, done / total) if total else 0
@@ -2735,7 +2742,7 @@ class _App:
                 self.progress_tree.insert("", "end", iid=key, values=values)
             if display_status == "已暂停":
                 paused.append(entry)
-            elif display_status not in ("完成", "失败", "限流等待", "已取消"):
+            elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
         total_speed = sum(
             entry["speed"] for entry in running
@@ -3058,12 +3065,13 @@ class _App:
         directory = self._cleanup_path(values["download_dir"]) or default_download_dir()
         staging = self._cleanup_path(values["temp_download_dir"])
         if account_id == DEFAULT_ACCOUNT:
-            if self.settings is not None:
-                from dataclasses import replace
-
-                self.settings = replace(
-                    self.settings, download_dir=directory, temp_download_dir=staging,
-                )
+            with self._default_settings_lock:
+                if self.settings is None:
+                    self._pending_default_paths = directory, staging
+                else:
+                    self.settings = replace(
+                        self.settings, download_dir=directory, temp_download_dir=staging,
+                    )
         else:
             runtime = self._extra_runtimes.get(account_id)
             if set_paths := getattr(runtime, "set_download_paths", None):
@@ -3083,6 +3091,10 @@ class _App:
             # entering a code. Only publish a fully authorized client.
             self._client_starting_task = asyncio.current_task()
             try:
+                # Earlier saves are already on disk; retain only edits that race
+                # this settings read or the subsequent login/restore.
+                with self._default_settings_lock:
+                    self._pending_default_paths = None
                 if authenticate is None:
                     try:
                         saved = self._saved_session_file(DEFAULT_ACCOUNT).stat()
@@ -3119,7 +3131,12 @@ class _App:
                     self._client_starting_cleanup = True
                     await client.disconnect()
                     raise
-                self.settings = settings
+                with self._default_settings_lock:
+                    if self._pending_default_paths is not None:
+                        directory, staging = self._pending_default_paths
+                        settings = replace(settings, download_dir=directory, temp_download_dir=staging)
+                    self.settings = settings
+                    self._pending_default_paths = None
                 self.client = client
             finally:
                 self._client_starting_task = None
@@ -3489,11 +3506,12 @@ class _App:
             self._download_task = asyncio.current_task()
             try:
                 await self._ensure_client()
+                settings = self.settings
                 result = await download_channel(
                     self.client,
                     target=target,
-                    download_dir=self.settings.download_dir,
-                    temp_download_dir=self.settings.temp_download_dir,
+                    download_dir=settings.download_dir,
+                    temp_download_dir=settings.temp_download_dir,
                     types=parse_types(types_raw),
                     limit=int(limit) if limit else None,
                     since=None,

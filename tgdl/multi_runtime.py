@@ -481,10 +481,11 @@ class AccountMonitorRuntime:
             if self.on_progress_state is not None:
                 self.on_progress_state(*key, status)
 
-        def resume(key, limit):
+        def resume(key, limit, *, stopping=False):
             task, target, _began, token = active[key]
             if key not in active_slots:
-                slot = slots.acquire(account_id, limit, file_key=key, scheduled_monitor=True)
+                slot = (slots.resume_for_stop(account_id, limit, key) if stopping
+                        else slots.acquire(account_id, limit, file_key=key, scheduled_monitor=True))
                 if slot is None:
                     return False
                 active_slots[key] = slot
@@ -634,7 +635,7 @@ class AccountMonitorRuntime:
                     last_refresh = now
                 try:
                     monitoring = self.monitoring
-                    channels = self._channels() if monitoring else ()
+                    channels = self._channels() if monitoring or burst.preempted or capacity_pauses else ()
                     by_target = {item["target"]: item for item in channels}
                     reserved = slots.reserved_peers()
                     saved_ordinary = slots.ordinary_capacity(account_id, workers)
@@ -661,8 +662,9 @@ class AccountMonitorRuntime:
                             self.log(f"[调度] {target}：暂停定时下载，让出名额给实时任务")
                         task, target, _began, token = active[key]
                         item = by_target.get(target)
-                        if (not saved_ordinary or key[0] in reserved
-                                or (monitoring and (item is None or item.get("mode") == "realtime"))):
+                        if (key[0] in reserved
+                                or item is None or item.get("mode") == "realtime"
+                                or slots.scheduled_lane_removed(account_id, workers)):
                             retiring.add(key)
                             task.cancel()
                             self.log(f"[调度] {target} 的暂停任务已返回队列｜普通下载名额或监控目标已变更")
@@ -675,9 +677,8 @@ class AccountMonitorRuntime:
                     self.running_count = len(active_slots)
                     if not monitoring:
                         for key in burst.preempted | capacity_pauses:
-                            if (key not in retiring and (key in active_slots
-                                    or slots.base_in_use(account_id) < governor.effective_workers)):
-                                resume(key, workers)
+                            if key not in retiring:
+                                resume(key, governor.effective_workers, stopping=True)
                         await asyncio.sleep(0.25)
                         continue
 

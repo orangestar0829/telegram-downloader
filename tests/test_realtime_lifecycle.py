@@ -320,6 +320,7 @@ def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_pa
         both_staged = asyncio.Event()
         release_a, release_b = asyncio.Event(), asyncio.Event()
         staged = []
+        progress = {"a": [], "b": []}
 
         class Held(OfflineTelegram):
             def __init__(self, gate):
@@ -346,7 +347,8 @@ def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_pa
                     push, ready=SimpleNamespace(valid=lambda _: True), slots=slots,
                     client=Held(release), account=account, path=path, root=root,
                     flow=MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1),
-                    on_saved=lambda *_: None, on_progress=lambda *_: None, log=lambda *_: None,
+                    on_saved=lambda *_: None, log=lambda *_: None,
+                    on_progress=lambda *event, owner=account: progress[owner].append(event),
                 )))
             await asyncio.wait_for(both_staged.wait(), 3)
             assert len({p.parent for p in staged}) == 2
@@ -359,6 +361,10 @@ def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_pa
             await asyncio.wait_for(tasks[0], 3)
             files = published_photos(root)
             assert len(files) == 1 and files[0].read_bytes() == payload(99)
+            assert [progress[a][-1][4] for a in ("a", "b")] == ["已跳过", "完成"]
+            for events in progress.values():
+                assert {e[0] for e in events} == {f"{PEER}:99:{job.base}"}
+                assert {e[1] for e in events} == {f"{job.title} / {job.base}"}
             await eventually(lambda: not list((root / CACHE_DIR).rglob("*.jpg")))
         finally:
             release_a.set()
