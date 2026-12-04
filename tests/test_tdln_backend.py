@@ -346,9 +346,10 @@ def test_gui_tdln_config_is_partial_and_scoped_to_selected_account(tmp_path):
     secondary.write_text("# keep\nTELEGRAM_API_ID=1\nTELEGRAM_API_HASH=fake\n", encoding="utf8")
     exe = Path(sys.executable)
     warnings = []
-    app = SimpleNamespace(messagebox=SimpleNamespace(
-        showwarning=lambda *args, **kwargs: warnings.append(args),
-    ))
+    app = SimpleNamespace(
+        messagebox=SimpleNamespace(showwarning=lambda *args, **kwargs: warnings.append(args)),
+        _refresh_tdln_controls=lambda values: None,
+    )
     values = {"tdln_executable": str(exe), "tdln_data_dir": str(tmp_path),
               "tdln_namespace": " account-2 "}
     assert _App._save_tdln_settings(app, secondary, values, None)
@@ -361,3 +362,69 @@ def test_gui_tdln_config_is_partial_and_scoped_to_selected_account(tmp_path):
     old = secondary.read_bytes()
     assert not _App._save_tdln_settings(app, secondary, {**values, "tdln_namespace": "../other"}, None)
     assert warnings and secondary.read_bytes() == old
+
+
+@pytest.mark.parametrize(("key", "value", "label"), [
+    ("media_speed_kib", "4096", "监控总限速"),
+    ("monitor_auto_throttle", "yes", "自动降速降流"),
+    ("temp_download_dir", "other-ssd", "SSD 分块临时目录"),
+])
+def test_enable_gui_refuses_conflicts_without_modifying_account(tmp_path, key, value, label):
+    from tgdl.config import update_env
+    from tgdl.gui import _App
+
+    env = tmp_path / "account.env"
+    update_env({"api_id": "1", "api_hash": "fake", key: value}, env, partial=True)
+    saved = env.read_bytes()
+    warnings = []
+    app = SimpleNamespace(
+        messagebox=SimpleNamespace(showwarning=lambda title, msg, **kwargs: warnings.append(msg)),
+        _refresh_tdln_controls=lambda _: pytest.fail("blocked settings must not be applied"),
+    )
+    draft = {"tdln_enabled": "1", "tdln_executable": sys.executable,
+             "tdln_data_dir": str(tmp_path), "tdln_namespace": "default"}
+    assert not _App._save_tdln_settings(app, env, draft, None)
+    assert env.read_bytes() == saved and label in warnings[0]
+
+
+def test_disable_tdln_keeps_login_and_exe_for_next_enable(tmp_path):
+    from tgdl.config import read_env_values, tdln_controls_locked, update_env
+    from tgdl.gui import _App
+
+    env = tmp_path / "account.env"
+    draft = {"tdln_executable": sys.executable, "tdln_data_dir": str(tmp_path),
+             "tdln_namespace": "existing", "api_id": "1", "api_hash": "fake"}
+    update_env(draft, env, partial=True)
+    assert load_settings(env_path=env).tdln_executable == Path(sys.executable)  # Legacy opt-in.
+    assert tdln_controls_locked(read_env_values(env))
+    states = []
+    app = SimpleNamespace(
+        messagebox=SimpleNamespace(showwarning=lambda *args, **kw: pytest.fail(str(args))),
+        _refresh_tdln_controls=lambda values: states.append(tdln_controls_locked(values)),
+    )
+    assert _App._save_tdln_settings(app, env, {"tdln_enabled": "0", "tdln_executable": sys.executable,
+                                             "tdln_data_dir": str(tmp_path), "tdln_namespace": "existing"}, None)
+    assert states == [False]
+    assert load_settings(env_path=env).tdln_executable is None
+    saved = read_env_values(env)
+    assert saved["tdln_executable"] == sys.executable
+    assert saved["tdln_data_dir"] == str(tmp_path) and saved["tdln_namespace"] == "existing"
+
+
+def test_view_account_refresh_only_locks_incompatible_widgets():
+    from tgdl.gui import _App
+
+    def widget():
+        options = {}
+        return SimpleNamespace(configure=lambda **kw: options.update(kw), options=options)
+
+    speed, throttle, chunks, status = widget(), widget(), widget(), widget()
+    app = SimpleNamespace(_tdln_incompatible_widgets=[speed, throttle], _tdln_status=status)
+    enabled = {"tdln_enabled": "1", "tdln_executable": sys.executable}
+    for account, state in ((enabled, "disabled"), ({"tdln_enabled": "0"}, "normal"),
+                           ({**enabled, "media_speed_kib": "4096"}, "normal"),
+                           (enabled, "disabled")):
+        _App._refresh_tdln_controls(app, account)
+        assert speed.options["state"] == throttle.options["state"] == state
+    assert "仅定时视频" in status.options["text"]
+    assert chunks.options == {}

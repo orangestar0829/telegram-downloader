@@ -6,7 +6,7 @@ from tgdl.accounts import DEFAULT_ACCOUNT
 from tgdl.account_identity import account_identity
 from tgdl.account_view import monitor_enabled_label
 from tgdl.dialog_filter import filter_dialogs
-from tgdl.config import read_env_values, update_env
+from tgdl.config import read_env_values, tdln_control_conflicts, tdln_controls_locked, update_env
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, configure_monitor_mode, load_channels, save_channels,
 )
@@ -42,6 +42,7 @@ class AccountWindow:
         self._channel_rows: list[dict] = []
         self._fields = {key: tk.StringVar() for key, _label in _ACCOUNT_FIELDS}
         self._loaded_fields: dict[str, str] = {}
+        self._tdln_incompatible_entries = []
 
         toolbar = ttk.Frame(self.win)
         toolbar.pack(fill="x", padx=10, pady=8)
@@ -64,10 +65,11 @@ class AccountWindow:
             row = index % 6
             ttk.Label(settings_frame, text=label).grid(row=row, column=column, sticky="w", padx=5, pady=4)
             var = self._fields[key]
-            ttk.Entry(settings_frame, textvariable=var, width=30,
-                      show="*" if key == "proxy_password" else "").grid(
-                          row=row, column=column + 1, sticky="we", padx=5, pady=4
-                      )
+            entry = ttk.Entry(settings_frame, textvariable=var, width=30,
+                              show="*" if key == "proxy_password" else "")
+            entry.grid(row=row, column=column + 1, sticky="we", padx=5, pady=4)
+            if key in ("media_speed_kib", "temp_download_dir"):
+                self._tdln_incompatible_entries.append(entry)
         self.save_settings_btn = ttk.Button(
             settings_frame, text="保存该账号设置", command=self._save_settings
         )
@@ -228,6 +230,7 @@ class AccountWindow:
     def _load_selected(self) -> None:
         account_id = self._selected_id()
         env = read_env_values(self.registry.env_path(account_id))
+        self._refresh_tdln_controls(env)
         self._loaded_fields = {key: env.get(key, "") for key in self._fields}
         for key, value in self._loaded_fields.items():
             self._fields[key].set(value)
@@ -273,6 +276,11 @@ class AccountWindow:
             self.registry.rename(account_id, name)
             self._refresh_choices(account_id)
 
+    def _refresh_tdln_controls(self, values):
+        state = "disabled" if tdln_controls_locked(values) else "normal"
+        for entry in getattr(self, "_tdln_incompatible_entries", ()):
+            entry.configure(state=state)
+
     def _save_settings(self) -> bool:
         account_id = self._selected_id()
         if account_id == DEFAULT_ACCOUNT:
@@ -290,6 +298,8 @@ class AccountWindow:
                 value = var.get()
                 if value != self._loaded_fields.get(key, ""):
                     edits[key] = value if key == "proxy_password" else value.strip()
+            if tdln_controls_locked(values) and tdln_control_conflicts({**values, **edits}):
+                raise ValueError("当前账号已启用 tdln；修改限速或 SSD 缓存前，请先关闭 tdln。")
             values.update(edits)
             host = values["proxy_host"]
             port = values["proxy_port"]
@@ -314,6 +324,7 @@ class AccountWindow:
         except (ValueError, OSError) as exc:
             self.app.messagebox.showwarning("账号设置无效", str(exc), parent=self.win)
             return False
+        self._refresh_tdln_controls(values)
         self._loaded_fields = {key: values[key] for key in self._fields}
         for key, value in self._loaded_fields.items():
             self._fields[key].set(value)

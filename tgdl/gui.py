@@ -45,6 +45,9 @@ from tgdl.config import (
     load_settings,
     parse_monitor_auto_throttle,
     parse_tdln_config,
+    tdln_control_conflicts,
+    tdln_controls_locked,
+    tdln_requested,
     read_env_values,
     resolve_api_credentials,
     update_env,
@@ -355,6 +358,7 @@ class _App:
         self.p_limit = tk.StringVar()
 
         self._build_ui()
+        self._refresh_tdln_controls(env)
         self._set_main_log_account_filter("default")
         # No trace_add on numeric inputs: intermediate text (e.g. 3 -> 30 ->
         # 3096) must never cause a live bandwidth change.
@@ -1239,6 +1243,8 @@ class _App:
                 plan_args["extra_slots"] = extra_slots
             plan = self._slot_plan(account_id, **plan_args) if registry is not None else None
             values = read_env_values(path) if path is not None else read_env_values()
+            if tdln_controls_locked(values) and (speed != 0 or auto_throttle):
+                raise ValueError("当前账号已启用 tdln；修改总限速或自动降速前，请先关闭 tdln。")
             proposed = dict(media_concurrency=workers, media_retries=retries,
                             chunk_concurrency=chunks, media_speed_kib=speed)
             if extra_slots is not None:
@@ -1262,6 +1268,7 @@ class _App:
             return
         if plan is not None:
             self._refresh_slot_plan(plan)
+        self._refresh_tdln_controls({**values, **edits})
         self._publish_monitor_throttle_settings(account_id, auto_throttle, speed)
         auto_label = "开启" if auto_throttle else "关闭"
         if account_id != DEFAULT_ACCOUNT:
@@ -2366,19 +2373,44 @@ class _App:
         frame.columnconfigure(2, weight=1)
         return frame
 
+    def _refresh_tdln_controls(self, values):
+        widgets = getattr(self, "_tdln_incompatible_widgets", ())
+        if not widgets:
+            return
+        enabled = tdln_requested(values.get("tdln_enabled", ""), values.get("tdln_executable", ""))
+        locked = tdln_controls_locked(values)
+        for widget in widgets:
+            widget.configure(state="disabled" if locked else "normal")
+        conflicts = tdln_control_conflicts(values) if enabled else ()
+        label = "tdln：未启用"
+        if locked:
+            label = "tdln：已启用（仅定时视频，切换内核需重启）"
+        elif conflicts:
+            label = "tdln：未启用，设置冲突：" + "、".join(conflicts)
+        self._tdln_status.configure(text=label)
+
     def _save_tdln_settings(self, path, values, parent) -> bool:
         try:
-            exe, data, namespace = parse_tdln_config(
-                values["tdln_executable"], values["tdln_data_dir"], values["tdln_namespace"],
-            )
-            if exe is not None and not exe.is_file():
-                raise ValueError("找不到 tdln 程序，请选择已解压的 tdln.exe。")
-            if exe is not None and data is not None and not data.is_dir():
-                raise ValueError("找不到 tdln 数据目录，请选择已有的目录。")
-            update_env({**values, "tdln_namespace": namespace}, path, partial=True)
+            saved = read_env_values(path)
+            enabled = tdln_requested(values.get("tdln_enabled", ""), values["tdln_executable"])
+            values = {**values, "tdln_enabled": "1" if enabled else "0"}
+            if enabled:
+                conflicts = tdln_control_conflicts(saved)
+                if conflicts:
+                    raise ValueError("请先关闭并保存：" + "、".join(conflicts) + "。当前设置未更改。")
+                exe, data, namespace = parse_tdln_config(
+                    values["tdln_executable"], values["tdln_data_dir"], values["tdln_namespace"],
+                )
+                if exe is None or not exe.is_file():
+                    raise ValueError("找不到 tdln 程序，请选择已解压的 tdln.exe。")
+                if data is not None and not data.is_dir():
+                    raise ValueError("找不到 tdln 数据目录，请选择已有的目录。")
+                values["tdln_namespace"] = namespace
+            update_env(values, path, partial=True)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("tdln 下载内核", f"未保存：{exc}", parent=parent)
             return False
+        self._refresh_tdln_controls({**saved, **values})
         return True
 
     def _open_tdln_settings(self):
@@ -2398,6 +2430,20 @@ class _App:
         ttk = self.ttk
         pad = {"padx": 8, "pady": 6}
         draft = {}
+        engine_widgets = []
+        enabled = self.tk.BooleanVar(master=win, value=tdln_requested(
+            saved["tdln_enabled"], saved["tdln_executable"],
+        ))
+
+        def sync():
+            for widget in engine_widgets:
+                widget.configure(state="normal" if enabled.get() else "disabled")
+            conflicts = tdln_control_conflicts(saved) if enabled.get() else ()
+            save_button.configure(state="disabled" if conflicts else "normal")
+            hint.configure(text=(
+                "暂不能启用。请先关闭并保存：" + "、".join(conflicts) if conflicts else
+                "仅替换定时视频内核。关闭后仍保留路径和账号名，切换内核需重启。"
+            ))
 
         def pick(key):
             if key == "tdln_executable":
@@ -2411,24 +2457,35 @@ class _App:
                 draft[key].set(chosen)
 
         def save():
-            if self._save_tdln_settings(path, {key: var.get().strip() for key, var in draft.items()}, win):
+            values = {key: var.get().strip() for key, var in draft.items()}
+            values["tdln_enabled"] = "1" if enabled.get() else "0"
+            if self._save_tdln_settings(path, values, win):
                 self.messagebox.showinfo("tdln 下载内核", "已保存当前账号设置。请重启应用后使用。", parent=win)
                 win.destroy()
 
         win.columnconfigure(1, weight=1)
+        ttk.Checkbutton(win, text="启用 tdln（仅定时视频）", variable=enabled, command=sync).grid(
+            row=0, column=0, columnspan=3, sticky="w", **pad,
+        )
         for row, key, label in (
-            (0, "tdln_executable", "tdln 程序"),
-            (1, "tdln_data_dir", "已有 tdln 数据目录"),
-            (2, "tdln_namespace", "tdln 账号名"),
+            (1, "tdln_executable", "tdln 程序"),
+            (2, "tdln_data_dir", "已有 tdln 数据目录"),
+            (3, "tdln_namespace", "tdln 账号名"),
         ):
             draft[key] = self.tk.StringVar(master=win, value=saved[key])
             ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
-            ttk.Entry(win, textvariable=draft[key], width=38).grid(row=row, column=1, sticky="ew", **pad)
-            if row < 2:
-                ttk.Button(win, text="选择", command=lambda k=key: pick(k)).grid(row=row, column=2, **pad)
-        ttk.Label(win, text="仅用于定时视频。程序留空，或启用限速、自动降速、SSD 缓存时，使用原内核。",
-                  wraplength=440).grid(row=3, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Button(win, text="保存", command=save).grid(row=4, column=2, sticky="e", **pad)
+            entry = ttk.Entry(win, textvariable=draft[key], width=38)
+            entry.grid(row=row, column=1, sticky="ew", **pad)
+            engine_widgets.append(entry)
+            if row < 3:
+                picker = ttk.Button(win, text="选择", command=lambda k=key: pick(k))
+                picker.grid(row=row, column=2, **pad)
+                engine_widgets.append(picker)
+        hint = ttk.Label(win, wraplength=440)
+        hint.grid(row=4, column=0, columnspan=3, sticky="w", **pad)
+        save_button = ttk.Button(win, text="保存", command=save)
+        save_button.grid(row=5, column=2, sticky="e", **pad)
+        sync()
         self._show_centered_settings(win)
         win.grab_set()
 
@@ -2439,6 +2496,7 @@ class _App:
         ttk.Label(frame, text="这些设置只应用于当前账号。", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )
+        self._tdln_incompatible_widgets = []
         for row, col, title, var in (
             (1, 0, "文件并发数 (1–8)", self.media_concurrency_var),
             (1, 2, "失败重试 (0–5)", self.media_retries_var),
@@ -2447,12 +2505,15 @@ class _App:
             (3, 0, "实时额外槽位 (0–8)", self.realtime_extra_slots_var),
         ):
             ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", **pad)
-            ttk.Entry(frame, textvariable=var, width=10).grid(
-                row=row, column=col + 1, sticky="w", **pad
-            )
-        ttk.Checkbutton(
+            entry = ttk.Entry(frame, textvariable=var, width=10)
+            entry.grid(row=row, column=col + 1, sticky="w", **pad)
+            if var is self.media_speed_kib_var:
+                self._tdln_incompatible_widgets.append(entry)
+        auto = ttk.Checkbutton(
             frame, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        )
+        auto.grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        self._tdln_incompatible_widgets.append(auto)
         ttk.Label(frame, text="仅用于定时 / 实时监控下载", foreground="#555").grid(
             row=4, column=2, columnspan=2, sticky="w", **pad
         )
@@ -2466,6 +2527,8 @@ class _App:
         ttk.Button(frame, text="tdln 内核设置…", command=self._open_tdln_settings).grid(
             row=6, column=0, columnspan=2, sticky="w", **pad,
         )
+        self._tdln_status = ttk.Label(frame, foreground="#555", wraplength=440)
+        self._tdln_status.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
@@ -2646,6 +2709,7 @@ class _App:
         if extra_var is not None:
             extra_var.set(env.get("realtime_extra_slots", "3"))
         self.monitor_auto_throttle_var.set(parse_monitor_auto_throttle(env.get("monitor_auto_throttle")))
+        self._refresh_tdln_controls(env)
         self.manual_var.set("")
         self.dialog_search_var.set("")
         if account_id == "default":
@@ -3856,6 +3920,7 @@ class _App:
         pad = {"padx": 8, "pady": 6}
         path = self._account_registry.env_path(settings_account_id)
         original = read_env_values(path)
+        tdln_locked = tdln_controls_locked(original)
         fields = (
             ("api_id", "api_id", self.api_id_var, False),
             ("api_hash", "api_hash", self.api_hash_var, True),
@@ -3874,12 +3939,15 @@ class _App:
         ttk.Entry(win, textvariable=remark, width=43).grid(row=0, column=1, sticky="we", **pad)
         for row, (key, label, _main_var, secret) in enumerate(fields, start=1):
             ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
-            ttk.Entry(win, textvariable=draft[key], width=43, show="*" if secret else "").grid(
-                row=row, column=1, sticky="we", **pad
-            )
+            entry = ttk.Entry(win, textvariable=draft[key], width=43, show="*" if secret else "")
+            if key == "temp_download_dir" and tdln_locked:
+                entry.configure(state="disabled")
+            entry.grid(row=row, column=1, sticky="we", **pad)
         ttk.Label(
             win,
-            text="SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘",
+            text=("当前账号已启用 tdln；关闭 tdln 后可修改 SSD 缓存。"
+                  if tdln_locked else
+                  "SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘"),
             foreground="#555",
         ).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", **pad)
         ttk.Button(win, text="检查并清理残留缓存", command=lambda: self._manual_cache_cleanup(
@@ -3907,6 +3975,8 @@ class _App:
                         edits[key] = value if key in (
                             "proxy_username", "proxy_password", "download_dir", "temp_download_dir",
                         ) else value.strip()
+                if tdln_controls_locked(values) and edits.get("temp_download_dir"):
+                    raise ValueError("当前账号已启用 tdln；设置 SSD 缓存前，请先关闭 tdln。")
                 values.update(edits)
                 if edits:
                     host, port = values["proxy_host"], values["proxy_port"]
@@ -3924,6 +3994,7 @@ class _App:
                 if main_var is not None:
                     main_var.set(values[key])
             self._apply_storage_paths(settings_account_id, values)
+            self._refresh_tdln_controls(values)
             win.destroy()
             runtime = self._extra_runtimes.get(settings_account_id)
             connected = (self.client is not None if settings_account_id == DEFAULT_ACCOUNT
