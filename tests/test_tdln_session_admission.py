@@ -14,7 +14,7 @@ from tests.test_throttle_workers import ORDINARY_JOB, setup_workers
 
 
 @pytest.mark.parametrize("account", ["default", "secondary"])
-def test_tdln_second_file_waits_without_claiming_the_other_slot(tmp_path, monkeypatch, account):
+def test_tdln_can_reserve_two_files_of_same_channel_inside_one_worker(tmp_path, monkeypatch, account):
     app, owner, db, env, launch, _stop, module = setup_workers(account, tmp_path, monkeypatch)
     state = tmp_path / "tdln"
     state.mkdir()
@@ -44,12 +44,10 @@ def test_tdln_second_file_waits_without_claiming_the_other_slot(tmp_path, monkey
         slots = app._slots if account == "default" else owner._slots
         try:
             assert await asyncio.wait_for(started.get(), 4) == ORDINARY_JOB.message_id
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(started.get(), 0.45)
-            assert slots.base_in_use(account) == 1
-            assert len(ledger.active_claims()) == 1
-            finish.set()
             assert await asyncio.wait_for(started.get(), 4) == second.message_id
+            assert slots.base_in_use(account) == 2
+            assert len(ledger.active_claims()) == 2
+            finish.set()
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)

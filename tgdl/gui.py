@@ -71,6 +71,7 @@ from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, re
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.tdln_backend import scheduled_session, session_key
+from tgdl.tdln_batch import TdlnBatches
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
@@ -1617,6 +1618,7 @@ class _App:
         limiter = SharedSpeedLimiter()
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
+        tdln_batches = TdlnBatches()
 
         ready_dispatch = getattr(self, "_realtime_ready", None)
         self._monitor_worker_wake = (
@@ -1656,7 +1658,8 @@ class _App:
             tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
             slot = slots.acquire("default", workers, job.peer_id if realtime else None,
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
-                                 realtime_item=item if realtime else None, tdln_session=tdln_session)
+                                 realtime_item=item if realtime else None, tdln_session=tdln_session,
+                                 tdln_group=tdln_batches if tdln_session is not None else None)
             if slot is None:
                 return False
             token = None
@@ -1743,7 +1746,7 @@ class _App:
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
-                            **({"scheduled_tdln_settings": transfer_settings}
+                            **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
                                if tdln_session is not None
                                else {}),
                         )
@@ -2144,7 +2147,8 @@ class _App:
                             # after the realtime reservation has been removed.
                             if (job.peer_id not in reserved and key not in active and slots.file_available(key)
                                     and (not slots.available("default", file_cap)
-                                         or slots.tdln_available(scheduled_session(monitor_tdln_session, history, key)))):
+                                         or slots.tdln_available(scheduled_session(monitor_tdln_session, history, key),
+                                                                 group=tdln_batches, peer=key[0]))):
                                 pending.append((item, job))
                                 break
                     # Staged transfers may hold the SSD reservation for the

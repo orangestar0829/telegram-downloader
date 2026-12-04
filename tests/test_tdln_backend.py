@@ -600,16 +600,20 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
     from tgdl import gui, multi_runtime, realtime
     from tgdl.accounts import Account, AccountRegistry
     from tests.test_realtime_lifecycle import GROUP, PEER as CHANNEL, TARGET, OfflineTelegram, make_app, post
+    from tests.test_tdln_batch import batch_paths, task_row
+    from tgdl.tdln_batch import TdlnBatches
 
     async def scenario():
         row = {"target": TARGET, "enabled": True, "peer_id": CHANNEL, "mode": "scheduled", "types": "photo"}
         path = tmp_path / "tgdl_download_history.sqlite3"
         ledger = DownloadHistory(path)
         (tmp_path / "account" / "tdln").mkdir(parents=True)
-        settings = Settings(1, "fake", None, tmp_path / "files", media_concurrency=1, media_retries=0,
+        ids = [2] if retrying else [2, 3]
+        cap = len(ids)
+        settings = Settings(1, "fake", None, tmp_path / "files", media_concurrency=cap, media_retries=0,
                             session_path=tmp_path / "account" / "tgdl_session",
                             tdln_executable=Path(sys.executable))
-        client = OfflineTelegram({2: post(2)})
+        client = OfflineTelegram({mid: post(mid) for mid in ids})
 
         async def get_me():
             return SimpleNamespace(id=USER)
@@ -630,19 +634,27 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
             calls.append(args)
             if "account" in args:
                 return True, [{"namespace": "default", "user_id": USER}]
-            assert f"https://t.me/c/{CHANNEL}/2" in args
-            path = Path(args[args.index("-d") + 1]) / args[args.index("--template") + 1]
-            data = b"test-media-2"
-            path.write_bytes(data)
-            return True, {"completed": [{"destination": str(path), "total_bytes": len(data),
-                                         "resumed_bytes": 0}]}
+            peer, paths = batch_paths(args)
+            assert peer == CHANNEL and set(paths) == set(ids)
+            assert args[args.index("-l") + 1] == str(cap)
+            completed = []
+            for mid, path in paths.items():
+                data = f"test-media-{mid}".encode()
+                path.write_bytes(data)
+                task_row(Path(env["TDLN_DATA_DIR"]), path, peer=peer, mid=mid,
+                         identity=client.server[mid].media.photo.id, size=len(data), thumb="x")
+                completed.append({"destination": str(path), "total_bytes": len(data), "resumed_bytes": 0})
+            return True, {"completed": completed}
 
         monkeypatch.setattr(tdln, "_run", child)
+        monkeypatch.setattr(gui, "TdlnBatches", lambda: TdlnBatches(window=.55))
+        monkeypatch.setattr(multi_runtime, "TdlnBatches", lambda: TdlnBatches(window=.55))
         monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(path))
         monkeypatch.setattr(gui, "resolve_channel", resolve)
         monkeypatch.setattr(multi_runtime, "resolve_channel", resolve)
         monkeypatch.setattr(realtime, "resolve_realtime_peer", resolve)
-        ledger.enqueue_media([PendingMedia(CHANNEL, 2, TARGET, GROUP.title, "photo", "post2")])
+        ledger.enqueue_media([PendingMedia(CHANNEL, mid, TARGET, GROUP.title, "photo", f"post{mid}")
+                              for mid in ids])
         if retrying:
             token = ledger.try_claim("prior", CHANNEL, 2)
             assert token and ledger.finish_media_timeout("prior", CHANNEL, 2, token=token)
@@ -661,18 +673,20 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
         else:
             app = make_app(tmp_path, client, [row])
             app.settings = settings
-            worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+            app._slots.configure(gui.make_plan([("default", cap, [row])]))
+            worker = asyncio.create_task(app._monitor_download_worker(cap, 0, 1))
             def stop():
                 app._monitor_active = False
                 app._monitor_scan_stop.set()
                 app._monitor_download_stop.set()
         try:
             async def saved():
-                while not ledger.contains(CHANNEL, 2):
+                while not all(ledger.contains(CHANNEL, mid) for mid in ids):
                     await asyncio.sleep(.01)
             await asyncio.wait_for(saved(), 5)
             assert len(calls) == 2 and not client.downloads
-            assert next(settings.download_dir.rglob("post2.jpg")).read_bytes() == b"test-media-2"
+            for mid in ids:
+                assert next(settings.download_dir.rglob(f"post{mid}.jpg")).read_bytes() == f"test-media-{mid}".encode()
         finally:
             stop()
             await asyncio.wait_for(worker, 5)

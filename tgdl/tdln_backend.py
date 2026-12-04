@@ -127,7 +127,7 @@ async def _drain(task: asyncio.Task) -> bool:
 
 
 async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
-               timeout: float, stop=None) -> tuple[bool, object]:
+               timeout: float, stop=None, allow_partial=False) -> tuple[bool, object]:
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         str(exe), *args, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env,
@@ -180,7 +180,7 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
             raise TdlnSetupError("tdln 拒绝命令或配置，请确认使用兼容的 tdln 版本（退出码 2）")
         if returncode == 3:
             raise TdlnSetupError("tdln 登录已失效，请重新登录对应账号（退出码 3）")
-        if returncode:
+        if returncode and not (allow_partial and returncode == 1 and output):
             raise TdlnError(f"tdln 未完成下载或登录检查（退出码 {returncode}）")
         try:
             return True, json.loads(output)
@@ -223,12 +223,15 @@ def _same_output(path: object, expected: Path) -> bool:
         return False
 
 
-def _result_path(result: object, expected: Path, size: int) -> int:
-    if not isinstance(result, dict) or any(result.get(k) for k in (
+def _result_path(result: object, expected: Path, size: int, *, partial=False) -> int:
+    if not isinstance(result, dict) or (not partial and any(result.get(k) for k in (
         "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids",
-    )):
+    ))):
         raise TdlnError("tdln 未完成指定的媒体")
     items = result.get("completed")
+    if partial and isinstance(items, list):
+        items = [item for item in items if isinstance(item, dict)
+                 and _same_output(item.get("destination"), expected)]
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         raise TdlnError("tdln 没有返回唯一的完成记录")
     item = items[0]

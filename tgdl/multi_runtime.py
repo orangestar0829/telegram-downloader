@@ -37,6 +37,7 @@ from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
+from tgdl.tdln_batch import TdlnBatches
 
 
 
@@ -309,7 +310,7 @@ class AccountMonitorRuntime:
         settings: Any, limiter: SharedSpeedLimiter, retries: int, chunks: int,
         claim_token: str, *, on_claim_committed: Callable[[], None] | None = None,
         on_unreadable: Callable[[PendingMedia, UnreadableRetry], None] | None = None,
-        pause: MonitorPause | None = None, use_tdln: bool = False,
+        pause: MonitorPause | None = None, tdln_batches: TdlnBatches | None = None,
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
@@ -384,8 +385,8 @@ class AccountMonitorRuntime:
                     done, total, state, *rate
                 ),
                 monitor_flow=flow,
-                **({"scheduled_tdln_settings": settings}
-                   if use_tdln else {}),
+                **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
+                   if tdln_batches is not None else {}),
             )
             if stats.media_timeout:
                 # Keep the observed timeout if metadata recheck raises or is cancelled.
@@ -479,6 +480,7 @@ class AccountMonitorRuntime:
         occupancy: dict[str, float] = {}
         unreadable_log = MonitorUnreadableSummary()
         account_id = self.account.id
+        tdln_batches = TdlnBatches()
 
         def progress_state(key, status):
             if self.on_progress_state is not None:
@@ -514,6 +516,7 @@ class AccountMonitorRuntime:
                 account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
                 realtime_item=item if realtime else None, tdln_session=tdln_session,
+                tdln_group=tdln_batches if tdln_session is not None else None,
             )
             if slot is None:
                 return False
@@ -528,7 +531,8 @@ class AccountMonitorRuntime:
                     task = asyncio.create_task(self._transfer(
                         history, item, job, transfer_settings, limiter, retries, chunks, token,
                         on_claim_committed=lambda: committed.add(token),
-                        on_unreadable=unreadable_log.add, pause=pause, use_tdln=tdln_session is not None,
+                        on_unreadable=unreadable_log.add, pause=pause,
+                        tdln_batches=tdln_batches if tdln_session is not None else None,
                     ))
                     active[key] = (task, item["target"], time.monotonic(), token)
                     slots.file_tasks.track(key, account_id, task)
@@ -815,7 +819,8 @@ class AccountMonitorRuntime:
                                 if key not in active and slots.available(
                                     account_id, file_cap, file_key=key,
                                 ) and slots.tdln_available(
-                                    scheduled_session(monitor_tdln_session, history, key)
+                                    scheduled_session(monitor_tdln_session, history, key),
+                                    group=tdln_batches, peer=key[0],
                                 ):
                                     ordinary_candidates.append((item, job))
                                     break

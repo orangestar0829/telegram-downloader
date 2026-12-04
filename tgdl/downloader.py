@@ -1149,6 +1149,7 @@ async def _download_one(
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
     scheduled_tdln_settings=None,
+    tdln_batches=None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1289,6 +1290,8 @@ async def _download_one(
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
+        if tdln is not None and tdln_batches is not None:
+            tdln = await tdln_batches.select(tdln)
         stage = (tdln.staging(committed) if tdln is not None else
                  _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
                                 cache_lease=cache_lease))
@@ -1386,8 +1389,10 @@ async def _download_one(
                         transfer.emit(TDLN_WAITING if waiting else TDLN_DOWNLOADING,
                                       done=current, total=total, rate=rate)
 
-                    saved, tdln_resumed = await tdln.download(
-                        client, message, monitor_flow, begin_tdln,
+                    download, args = ((tdln.download, ()) if tdln_batches is None
+                                      else (tdln_batches.download, (tdln,)))
+                    saved, tdln_resumed = await download(
+                        *args, client, message, monitor_flow, begin_tdln,
                         lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
                         live_progress=tdln_progress if on_progress is not None else None,
                     )
@@ -1582,6 +1587,7 @@ async def _download_with_retry(
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
     scheduled_tdln_settings=None,
+    tdln_batches=None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1631,7 +1637,7 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
-                scheduled_tdln_settings=scheduled_tdln_settings,
+                scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
