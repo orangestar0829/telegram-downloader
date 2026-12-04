@@ -2414,8 +2414,11 @@ class _App:
         return True
 
     def _open_tdln_settings(self):
-        from tkinter import filedialog
+        from tgdl.tdln_login_dialog import TdlnSetupDialog
 
+        if current := getattr(self, "_tdln_setup_dialog", None):
+            current.win.lift()
+            return
         account = self._selected_view_account()
         path = self._account_registry.env_path(account)
         try:
@@ -2423,71 +2426,7 @@ class _App:
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("tdln 下载内核", f"无法读取当前账号设置：{exc}")
             return
-        win = self.tk.Toplevel(self.root)
-        win.withdraw()
-        win.transient(self.root)
-        win.title(f"tdln 下载内核：{account_identity.label(account)}")
-        ttk = self.ttk
-        pad = {"padx": 8, "pady": 6}
-        draft = {}
-        engine_widgets = []
-        enabled = self.tk.BooleanVar(master=win, value=tdln_requested(
-            saved["tdln_enabled"], saved["tdln_executable"],
-        ))
-
-        def sync():
-            for widget in engine_widgets:
-                widget.configure(state="normal" if enabled.get() else "disabled")
-            conflicts = tdln_control_conflicts(saved) if enabled.get() else ()
-            save_button.configure(state="disabled" if conflicts else "normal")
-            hint.configure(text=(
-                "暂不能启用。请先关闭并保存：" + "、".join(conflicts) if conflicts else
-                "仅替换定时视频内核。关闭后仍保留路径和账号名，切换内核需重启。"
-            ))
-
-        def pick(key):
-            if key == "tdln_executable":
-                chosen = filedialog.askopenfilename(
-                    parent=win, title="选择 tdln 程序",
-                    filetypes=[("tdln.exe", "tdln.exe"), ("所有文件", "*")],
-                )
-            else:
-                chosen = filedialog.askdirectory(parent=win, title="选择已有 tdln 数据目录")
-            if chosen:
-                draft[key].set(chosen)
-
-        def save():
-            values = {key: var.get().strip() for key, var in draft.items()}
-            values["tdln_enabled"] = "1" if enabled.get() else "0"
-            if self._save_tdln_settings(path, values, win):
-                self.messagebox.showinfo("tdln 下载内核", "已保存当前账号设置。请重启应用后使用。", parent=win)
-                win.destroy()
-
-        win.columnconfigure(1, weight=1)
-        ttk.Checkbutton(win, text="启用 tdln（仅定时视频）", variable=enabled, command=sync).grid(
-            row=0, column=0, columnspan=3, sticky="w", **pad,
-        )
-        for row, key, label in (
-            (1, "tdln_executable", "tdln 程序"),
-            (2, "tdln_data_dir", "已有 tdln 数据目录"),
-            (3, "tdln_namespace", "tdln 账号名"),
-        ):
-            draft[key] = self.tk.StringVar(master=win, value=saved[key])
-            ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
-            entry = ttk.Entry(win, textvariable=draft[key], width=38)
-            entry.grid(row=row, column=1, sticky="ew", **pad)
-            engine_widgets.append(entry)
-            if row < 3:
-                picker = ttk.Button(win, text="选择", command=lambda k=key: pick(k))
-                picker.grid(row=row, column=2, **pad)
-                engine_widgets.append(picker)
-        hint = ttk.Label(win, wraplength=440)
-        hint.grid(row=4, column=0, columnspan=3, sticky="w", **pad)
-        save_button = ttk.Button(win, text="保存", command=save)
-        save_button.grid(row=5, column=2, sticky="e", **pad)
-        sync()
-        self._show_centered_settings(win)
-        win.grab_set()
+        self._tdln_setup_dialog = TdlnSetupDialog(self, account, path, saved)
 
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
@@ -4129,6 +4068,9 @@ class _App:
         self._shutdown_started = True
 
         async def disconnect():
+            tdln_dialog = getattr(self, "_tdln_setup_dialog", None)
+            if tdln_dialog and tdln_dialog.future is not None:
+                await asyncio.gather(asyncio.wrap_future(tdln_dialog.future), return_exceptions=True)
             starting = getattr(self, "_client_starting_task", None)
             if starting is not None and not starting.done():
                 # Task.cancelling() was added in Python 3.11. Also track
@@ -4223,6 +4165,8 @@ class _App:
         self._closing = True
         if dialog := getattr(self, "_login_dialog", None):
             dialog.cancel()
+        if tdln_dialog := getattr(self, "_tdln_setup_dialog", None):
+            tdln_dialog.cancel()
         if self._monitor_active:
             self._stop_primary_monitor()
         self._stop_download.set()

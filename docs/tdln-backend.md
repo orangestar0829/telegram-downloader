@@ -4,10 +4,10 @@
 
 ## 开启与关闭
 
-1. 从 [tdl-next 官方发布页](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.6) 安装并核对 v0.1.6。在桌面版选中账号，进入「下载设置 → tdln 下载内核（定时视频）」勾选「启用 tdln」并选择 tdln 程序。
-2. 如果已有 tdln 登录，选择该登录实际使用的 **tdln 数据目录**，并填写 `tdln --json account ls` 显示的 `namespace`（通常为 `default`）。不导入、不复制凭据，也不用再次扫码。目录和账号名可以按桌面账号分别保存；若其他程序仍在使用同一份 tdln 会话，不要同时用它下载同一个文件。
-3. 没有 tdln 登录时，可以把数据目录和账号名留空。在 PowerShell 中设置 `$env:TDLN_DATA_DIR = 'C:\实际数据目录\accounts\default\tdln'`，用 `& 'C:\Tools\tdln.exe' -n default login -T qr` 登录同一个 Telegram 账号。副账号用其实际会话所在目录下的 `tdln` 子目录。TDLN 仍使用自己的登录格式，不把 Telethon 会话转换或复制过去。登录时如需代理，手动使用对应账号代理；传输时桌面版使用该账号自己的代理。
-4. 保存内核设置，重启应用，先在单个受控频道测试。每次传输前，桌面版核对所选命名空间的 Telegram 用户 ID；错账号不会启动传输。配置或登录异常会显示原因，不会立即连试三次。要切回原内核，取消勾选「启用 tdln」、保存并重启；程序位置、账号名和下载历史不变。
+1. 安装 [tdln v0.1.6](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.6)。在桌面版选择已连接的 Telegram 账号，进入「下载设置 → tdln 内核设置」，勾选启用并选择 tdln 程序。
+2. 已通过 CLI 或 Web 登录的话，指定当时使用的数据目录，或留空自动找。留空优先沿用该桌面账号已有的 tdln 数据，再尝试 `TDLN_DATA_DIR` 或 `~/.tdl-next`。点击「匹配并保存」，程序按当前桌面 Telegram 用户 ID 查询本地 tdln 会话。有一个匹配直接使用，多个会让你选择。读不到或结果异常不会当成未登录。
+3. 只有确认没有匹配时才显示 **tdln 自己的登录二维码**，如有两步验证也只交给本机 tdln。扫码后再核对登录结果和已登记账号，两处都匹配才保存。不复用或替换桌面下载器的会话文件，也不覆盖已有 tdln 登录。如果扫错，不绑定；这次 tdln 新会话可在 Telegram「设备」中自行退出。
+4. 保存后重启，先在受控频道试用。每次传输仍核对账号，扫码和下载都用桌面版当前账号的代理。要切回原内核，取消勾选、保存并重启；程序位置、tdln 会话和下载历史保留。
 
 也可以在账号的 `.env` 中设置 `TGDL_TDLN_EXE`、`TGDL_TDLN_DATA`、`TGDL_TDLN_NAMESPACE`。两条路径使用绝对路径。`TGDL_TDLN_ENABLED=0` 可关闭内核但保留路径；不填写此项时兼容以前只填程序路径的配置。
 
