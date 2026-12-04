@@ -45,6 +45,17 @@ _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
 _MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _MEDIA_ALTERNATE_SECONDS = 90
+_EXHAUSTION_DELAYS = (300, 1800)
+_EXHAUSTION_LIMIT = len(_EXHAUSTION_DELAYS) + 1
+_MONITOR_NOT_SKIPPED = """
+    AND NOT EXISTS (SELECT 1 FROM monitor_skipped_media s
+         WHERE s.peer_id={peer} AND s.message_id={message})
+"""
+_ACCOUNT_NOT_EXHAUSTED = f"""
+    AND NOT EXISTS (SELECT 1 FROM account_media_exhaustion e
+         WHERE e.account_id=? AND e.peer_id={{peer}} AND e.message_id={{message}}
+           AND (e.retry_after IS NULL OR e.retry_after > ?))
+"""
 _MEDIA_NOT_READY = """
     AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
          WHERE r.peer_id={peer} AND r.message_id={message}
@@ -80,10 +91,14 @@ class MediaRetry:
     delay_seconds: int | None
     alternate_window: bool = False
 
-    def text(self) -> str:
+    def text(self, *, account_only: bool = False) -> str:
         if self.delay_seconds is None:
-            return "已停止自动重试，可在「下载重试」手动重试"
-        delay = f"{self.delay_seconds // 3600} 小时后重试"
+            prefix = "本账号" if account_only else ""
+            return prefix + "已停止自动重试，可在「下载重试」手动重试"
+        seconds = self.delay_seconds
+        delay = (f"{seconds // 3600} 小时后重试" if seconds >= 3600 and seconds % 3600 == 0
+                 else f"{seconds // 60} 分钟后重试" if seconds % 60 == 0
+                 else f"{seconds} 秒后重试")
         return "允许已配置的备用账号尝试一次，否则 " + delay if self.alternate_window else delay
 
 
@@ -225,6 +240,21 @@ class DownloadHistory:
                     account_id TEXT NOT NULL, peer_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL, retry_after REAL NOT NULL,
                     PRIMARY KEY(account_id,peer_id,message_id))"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS monitor_skipped_media (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    PRIMARY KEY(peer_id,message_id))"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS account_media_exhaustion (
+                    account_id TEXT NOT NULL, peer_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL, rounds INTEGER NOT NULL, retry_after REAL,
+                    PRIMARY KEY(account_id,peer_id,message_id))"""
+            )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS account_media_exhaustion_key "
+                "ON account_media_exhaustion(peer_id,message_id)"
             )
             self._connection.execute(
                 f"""CREATE TABLE IF NOT EXISTS account_unreadable_media (
@@ -522,10 +552,12 @@ class DownloadHistory:
                    AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
+                   {_MONITOR_NOT_SKIPPED.format(peer="p.peer_id", message="p.message_id")}
+                   {_ACCOUNT_NOT_EXHAUSTED.format(peer="p.peer_id", message="p.message_id")}
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (target, realtime, realtime, selected, selected, now, account_id, now,
-                 account_id, now, now, now, account_id, limit),
+                 account_id, now, account_id, now, now, now, account_id, limit),
             )]
 
     def pending_for_peer(self, peer_id: int, *, account_id: str,
@@ -556,10 +588,12 @@ class DownloadHistory:
                    AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
+                   {_MONITOR_NOT_SKIPPED.format(peer="p.peer_id", message="p.message_id")}
+                   {_ACCOUNT_NOT_EXHAUSTED.format(peer="p.peer_id", message="p.message_id")}
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (peer_id, realtime, realtime, selected, selected, now, account_id, now,
-                 account_id, now, now, now, account_id, limit),
+                 account_id, now, account_id, now, now, now, account_id, limit),
             )]
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
@@ -584,6 +618,8 @@ class DownloadHistory:
                      AND NOT EXISTS (SELECT 1 FROM account_unreadable_media
                                      WHERE account_id=? AND peer_id=? AND message_id=?
                                        AND (retry_after IS NULL OR retry_after>?))
+                     {_MONITOR_NOT_SKIPPED.format(peer="?", message="?")}
+                     {_ACCOUNT_NOT_EXHAUSTED.format(peer="?", message="?")}
                      {_MEDIA_NOT_READY.format(peer="?", message="?")}
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
@@ -593,6 +629,7 @@ class DownloadHistory:
                  peer_id, message_id, peer_id, message_id,
                  account_id, peer_id, message_id, now,
                  account_id, peer_id, message_id, now,
+                 peer_id, message_id, account_id, peer_id, message_id, now,
                  peer_id, message_id, now, now, account_id, now),
             )
             return token if result.rowcount == 1 else None
@@ -740,7 +777,8 @@ class DownloadHistory:
         """Record an observed push failure without taking another worker's claim."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            if self.realtime_cursor(account, peer, epoch) is None or self.contains(peer, mid):
+            if (self._monitor_skipped_locked(peer, mid)
+                    or self.realtime_cursor(account, peer, epoch) is None or self.contains(peer, mid)):
                 return None
             if not self._connection.execute(
                 "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=? AND realtime=1", (peer, mid),
@@ -776,24 +814,113 @@ class DownloadHistory:
                 account, peer, mid, now, concurrent=concurrent[0] if concurrent else None,
             )
 
+    def _monitor_skipped_locked(self, peer: int, mid: int) -> bool:
+        return self._connection.execute(
+            "SELECT 1 FROM monitor_skipped_media WHERE peer_id=? AND message_id=?", (peer, mid),
+        ).fetchone() is not None
+
+    def skip_monitor_file(self, peer: int, mid: int) -> str:
+        """Persist a manual hold before revoking all monitored attempts."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            key = peer, mid
+            if self.contains(*key):
+                return "finished"
+            if self._publication_intent_locked(*key) is not None:
+                # An atomic final-path operation may already be in flight.
+                return "publishing"
+            if self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?", key,
+            ).fetchone() is None:
+                return "not_pending"
+            self._connection.execute(
+                "INSERT OR IGNORE INTO monitor_skipped_media VALUES (?,?)", key,
+            )
+            self._connection.execute("DELETE FROM download_claims WHERE peer_id=? AND message_id=?", key)
+            return "skipped"
+
+    def _record_media_exhaustion_locked(self, account, peer, mid, now, server_wait):
+        key = account, peer, mid
+        previous = self._connection.execute(
+            "SELECT rounds FROM account_media_exhaustion WHERE account_id=? AND peer_id=? AND message_id=?", key,
+        ).fetchone()
+        rounds = min((previous[0] if previous else 0) + 1, _EXHAUSTION_LIMIT)
+        delay = _EXHAUSTION_DELAYS[rounds-1] if rounds < _EXHAUSTION_LIMIT else None
+        self._connection.execute(
+            """INSERT INTO account_media_exhaustion VALUES (?,?,?,?,?)
+               ON CONFLICT(account_id,peer_id,message_id) DO UPDATE
+               SET rounds=excluded.rounds,retry_after=excluded.retry_after""",
+            (*key, rounds, now + delay if delay is not None else None),
+        )
+        self._set_attempt_backoff_locked(account, peer, mid, server_wait, now)
+        return MediaRetry(rounds, max(delay, server_wait) if delay is not None else None)
+
+    def finish_media_exhaustion(self, account: str, peer: int, mid: int, *,
+                                token: str, server_wait: int = 0,
+                                now: float | None = None) -> MediaRetry | None:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            if not self._release_claim_locked(account, peer, mid, token, now):
+                return None
+            return self._record_media_exhaustion_locked(account, peer, mid, now, server_wait)
+
+    def record_push_exhaustion(self, account: str, peer: int, mid: int, *,
+                               epoch: str, started: float, server_wait: int = 0) -> MediaRetry | None:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if (self._monitor_skipped_locked(peer, mid)
+                    or self.realtime_cursor(account, peer, epoch) is None or self.contains(peer, mid)):
+                return None
+            if not self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=? AND realtime=1", (peer, mid),
+            ).fetchone():
+                return None
+            if not self._connection.execute(
+                f"""SELECT 1 WHERE 1=1
+                   {_ACCOUNT_NOT_EXHAUSTED.format(peer="?", message="?")}""", (account, peer, mid, started),
+            ).fetchone():
+                return None
+            return self._record_media_exhaustion_locked(account, peer, mid, time.time(), server_wait)
+
     def stopped_media_downloads(self, limit: int = 200) -> list[PendingMedia]:
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
-                """SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM media_timeout_retry r JOIN pending_media p USING(peer_id,message_id)
-                   WHERE r.retry_after IS NULL ORDER BY p.rowid DESC LIMIT ?""", (limit,),
+                f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
+                   FROM pending_media p
+                   WHERE EXISTS (SELECT 1 FROM media_timeout_retry r
+                       WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.retry_after IS NULL)
+                   OR EXISTS (SELECT 1 FROM account_media_exhaustion e
+                       WHERE e.peer_id=p.peer_id AND e.message_id=p.message_id AND e.rounds>={_EXHAUSTION_LIMIT})
+                   OR EXISTS (SELECT 1 FROM monitor_skipped_media s
+                       WHERE s.peer_id=p.peer_id AND s.message_id=p.message_id)
+                   ORDER BY p.rowid DESC LIMIT ?""", (limit,),
             )]
 
     def retry_stopped_media(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
-            if self._has_live_claim_locked(peer_id, message_id, now):
+            key = peer_id, message_id
+            if self._has_live_claim_locked(*key, now):
                 return False
-            return self._connection.execute(
-                """DELETE FROM media_timeout_retry WHERE peer_id=? AND message_id=?
-                   AND retry_after IS NULL""", (peer_id, message_id),
-            ).rowcount == 1
+            reset = 0
+            for table, condition in (
+                ("monitor_skipped_media", ""),
+                ("media_timeout_retry", " AND retry_after IS NULL"),
+                ("account_media_exhaustion", " AND retry_after IS NULL"),
+            ):
+                reset += self._connection.execute(
+                    f"DELETE FROM {table} WHERE peer_id=? AND message_id=?{condition}", key,
+                ).rowcount
+            if reset:
+                for table in ("account_media_exhaustion", "media_timeout_retry"):
+                    self._connection.execute(
+                        f"DELETE FROM {table} WHERE peer_id=? AND message_id=?", key,
+                    )
+            # Do not erase account_attempt_backoff here: it may include a
+            # server-directed wait independent of the manual hold.
+            return bool(reset)
 
     def finish_unreadable_claim(self, account_id: str, peer_id: int, message_id: int, *,
                                 token: str, now: float | None = None) -> UnreadableRetry | None:
@@ -957,7 +1084,7 @@ class DownloadHistory:
              datetime.now(timezone.utc).isoformat(), account_id),
         )
         for table in ("scan_failures", "pending_media", "account_attempt_backoff", "account_unreadable_media",
-                      "media_timeout_retry"):
+                      "media_timeout_retry", "account_media_exhaustion", "monitor_skipped_media"):
             self._connection.execute(
                 f"DELETE FROM {table} WHERE peer_id=? AND message_id=?", (peer_id, message_id),
             )
@@ -1096,6 +1223,13 @@ class DownloadHistory:
         """Read-only eligibility; a busy ledger leaves the durable queue in charge."""
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                      uri=True, timeout=0.025)) as db:
+            if not db.execute(
+                f"""SELECT 1 WHERE 1=1
+                    {_MONITOR_NOT_SKIPPED.format(peer="?", message="?")}
+                    {_ACCOUNT_NOT_EXHAUSTED.format(peer="?", message="?")}""",
+                (peer, mid, account, peer, mid, time.time()),
+            ).fetchone():
+                return False, None
             if db.execute(
                 """SELECT 1 FROM account_attempt_backoff
                    WHERE account_id=? AND peer_id=? AND message_id=? AND retry_after>?""",
@@ -1263,7 +1397,8 @@ class DownloadHistory:
         def eligible():
             if claim_token is not None:
                 return self._owns_claim_locked(account, peer, mid, claim_token, time.time())
-            return self.realtime_cursor(account, peer, epoch) is not None
+            return (not self._monitor_skipped_locked(peer, mid)
+                    and self.realtime_cursor(account, peer, epoch) is not None)
 
         # Async callers may check the owner off-loop. Honor that proof only
         # for the exact snapshot; a newly published token must be checked.

@@ -1,6 +1,7 @@
 """Fixed GUI file slots. Network connections, scan coroutines and chunks are not slots."""
 from __future__ import annotations
 
+import asyncio
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -114,6 +115,32 @@ class SlotCoordinator:
         # under the configuration lock, so even edits between worker polls count.
         self._parked_by_resize: dict[str, int] = {}
         self._pushes: set[_SubscriptionWatch] = set()
+        self._monitor_tasks: dict[tuple[int, int], set[asyncio.Task]] = {}
+
+    def track_monitor_task(self, key: tuple[int, int], task: asyncio.Task) -> None:
+        with self._lock:
+            self._monitor_tasks.setdefault(key, set()).add(task)
+
+        def forget(done):
+            with self._lock:
+                tasks = self._monitor_tasks[key]
+                tasks.discard(done)
+                if not tasks:
+                    self._monitor_tasks.pop(key)
+        task.add_done_callback(forget)
+
+    def cancel_monitor_file(self, key: tuple[int, int]) -> None:
+        # Only the selected file's tasks on their own event loops, including
+        # speculative attempts and suspended tasks that have yielded a slot.
+        with self._lock:
+            tasks = tuple(self._monitor_tasks.get(key, ()))
+        for task in tasks:
+            loop = task.get_loop()
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     def configure(self, plan: SlotPlan):
         with self._lock:

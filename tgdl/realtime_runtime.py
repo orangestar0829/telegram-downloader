@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import logging
 import os
 import sqlite3
@@ -386,6 +387,11 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
                     push, slots, client, account, path, started, log, current=watch.current,
                     wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
                 )
+        elif stats.media_exhaustion is not None and watch.current():
+            await finish_push_exhaustion(
+                push, path, account, started, stats.media_exhaustion, log, watch.current,
+                lambda: _await_push_durable(push, slots, watch, account, path),
+            )
         elif stats.failed and watch.current():
             await record_push_backoff(path, account, job, 60, current=watch.current)
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
@@ -457,6 +463,27 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                     log(f"[实时下载·消息不可读取] {job.title}/{job.message_id}｜第{retry.misses}次｜{suffix}")
                 else:
                     log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+
+
+async def finish_push_exhaustion(push, path, account, started, error, log, current, wait_durable):
+    try:
+        await wait_durable()
+    except TimeoutError:
+        return
+    job = push.job
+
+    def write():
+        if not current():
+            return None
+        with closing(DownloadHistory(path, busy_timeout_ms=1000)) as ledger:
+            return ledger.record_push_exhaustion(
+                account, job.peer_id, job.message_id, epoch=str(push.item.get("realtime_epoch") or ""),
+                started=started, server_wait=error.server_wait,
+            )
+
+    retry = await asyncio.to_thread(write)
+    if retry is not None:
+        log(f"[媒体请求失败] {job.title}/{job.message_id}｜{error}｜第{retry.rounds}轮｜{retry.text(account_only=True)}")
 
 
 async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True):
