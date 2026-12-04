@@ -264,6 +264,7 @@ class DownloadHistory:
                     PRIMARY KEY(peer_id, message_id)
                 )"""
             )
+            self._import_legacy_monitor_skips()
             self._connection.execute(
                 """CREATE INDEX IF NOT EXISTS unreadable_media_message
                    ON account_unreadable_media(peer_id, message_id)"""
@@ -273,6 +274,34 @@ class DownloadHistory:
             )}
             if "account_id" not in cols:
                 self._connection.execute("ALTER TABLE downloaded_media ADD COLUMN account_id TEXT")
+
+    def _import_legacy_monitor_skips(self) -> None:
+        """Import PR #7 manual skips inside the schema transaction, not retry policy."""
+        db = self._connection
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_skipped_media'"
+        ).fetchone() is None:
+            return
+        # Keep any newer decision, including the NULL reason/revision left
+        # by Continue. Keep the old table intact for rollback to PR #7.
+        keys = db.execute(
+            """SELECT s.peer_id,s.message_id FROM monitor_skipped_media s
+               JOIN pending_media p USING (peer_id,message_id)
+               WHERE NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
+                 AND NOT EXISTS (SELECT 1 FROM monitor_file_controls h
+                   WHERE h.peer_id=s.peer_id AND h.message_id=s.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM downloaded_media d
+                   WHERE d.peer_id=s.peer_id AND d.message_id=s.message_id)"""
+        ).fetchall()
+        if keys:
+            db.executemany(
+                "INSERT INTO monitor_file_controls (peer_id,message_id,reason,revision) VALUES (?,?,'cancelled',1)",
+                keys,
+            )
+            # An earlier PR #5 preview could have leased a legacy skip.
+            # Revoke only newly imported leases. Do not delete publication
+            # intents: existing local files still have their recovery proof.
+            db.executemany("DELETE FROM download_claims WHERE peer_id=? AND message_id=?", keys)
 
     def scan_state(self, peer_id: int, *, account_id: str = "default") -> tuple[int, int, int, str]:
         table = "scan_state" if account_id == "default" else "account_scan_state"
