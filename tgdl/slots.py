@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
+from tgdl.file_controls import MonitorFileTasks
+
 
 @dataclass(frozen=True)
 class SlotPlan:
@@ -105,6 +107,7 @@ class SlotCoordinator:
     def __init__(self):
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
+        self.file_tasks = MonitorFileTasks()
         self._active: dict[object, _Permit] = {}
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even

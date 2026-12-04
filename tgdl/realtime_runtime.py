@@ -154,7 +154,8 @@ async def _owned_publication(ledger, token):
 
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
-                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None, ssd_source=False):
+                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None,
+                         ssd_source=False, hold_revision=None):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -205,7 +206,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                         job, account, epoch, kind, token, source, identity, snapshot,
                         pending_path=pending, candidate=candidate, recovered=recovered,
                         existing=existing, publish=publish_current, claim_token=claim_token,
-                        defer_commit=True, inactive_intent=inactive_intent,
+                        defer_commit=True, inactive_intent=inactive_intent, hold_revision=hold_revision,
                     )
 
                 if pending is None:
@@ -217,7 +218,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                     def commit(outcome):
                         if outcome[0] == "linked":
                             outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
-                                                              pending, claim_token)
+                                                              pending, claim_token, hold_revision=hold_revision)
                             if outcome[1] is not None and on_commit:
                                 on_commit()
                         return report(outcome)
@@ -330,6 +331,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
                 ledger, job, account, kind_dir, staged, size, folder, suffix,
                 current=watch.current,
                 epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
+                hold_revision=hold_revision,
             )
 
         try:
@@ -362,8 +364,8 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
-            eligible, saved_path = await read_ledger(
-                DownloadHistory.realtime_push_status, path, account, job.peer_id, job.message_id,
+            eligible, saved_path, hold_revision = await read_ledger(
+                DownloadHistory.realtime_push_admission, path, account, job.peer_id, job.message_id,
             )
             if eligible and saved_path:
                 eligible = not await read_disk(DownloadHistory._completed_path, saved_path, expected_size)
@@ -373,21 +375,29 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         if (not eligible or not watch.current() or watch.draining.is_set()
                 or not ready.valid(push) or not slots.matches(account, push.item)):
             return
+        def begin_transport():
+            # Cache preparation can await after admission. Check the local
+            # manual gate at first dispatch without blocking the event loop on disk.
+            key = job.peer_id, job.message_id
+            return slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
+
         stats = DownloadStats()
         await _download_with_retry(
             client, push.message, Path(root) / kind_dir, job.base, stats,
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
-            realtime_begin=lambda: slots.begin_push_transport(watch),
+            realtime_begin=begin_transport,
         )
         if stats.media_timeout:
             if watch.current():
                 await finish_push_timeout(
                     push, slots, client, account, path, started, log, current=watch.current,
                     wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
+                    hold_revision=hold_revision,
                 )
         elif stats.failed and watch.current():
-            await record_push_backoff(path, account, job, 60, current=watch.current)
+            await record_push_backoff(path, account, job, 60, current=watch.current,
+                                      hold_revision=hold_revision)
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
         ready.queued.set()
@@ -401,7 +411,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
 
 async def finish_push_timeout(push, slots, client, account, path, started, log, *,
-                              current=lambda: True, wait_durable=None):
+                              current=lambda: True, wait_durable=None, hold_revision=None):
     """Use the durable retry rules only after a speculative transfer stalls."""
     from telethon.errors import FloodPremiumWaitError, FloodWaitError
     from tgdl.downloader import recheck_missing_media
@@ -419,6 +429,12 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
         return  # No confirmed queue entry to retry.
     if not eligible():
         return
+    if hold_revision is not None:
+        try:
+            if not await read_ledger(DownloadHistory.realtime_push_current, path, *key, hold_revision):
+                return
+        except (OSError, sqlite3.Error):
+            return
 
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
@@ -427,7 +443,7 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                 return None
             return ledger.record_realtime_failure(
                 account, *key, epoch=str(push.item.get("realtime_epoch") or ""),
-                started=started, missing=missing, cooldown=wait,
+                started=started, missing=missing, cooldown=wait, hold_revision=hold_revision,
             )
         finally:
             ledger.close()
@@ -459,12 +475,13 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                     log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
 
 
-async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True):
+async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True, hold_revision=None):
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
             if current():
-                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
+                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown,
+                                           hold_revision=hold_revision)
         finally:
             ledger.close()
     await asyncio.to_thread(write)

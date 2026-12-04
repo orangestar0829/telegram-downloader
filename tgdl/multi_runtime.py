@@ -530,6 +530,7 @@ class AccountMonitorRuntime:
                         on_unreadable=unreadable_log.add, pause=pause,
                     ))
                     active[key] = (task, item["target"], time.monotonic(), token)
+                    slots.file_tasks.track(key, account_id, task)
                     active_slots[key] = slot
                     active_jobs[key] = job
                     pauses[key] = pause
@@ -731,6 +732,7 @@ class AccountMonitorRuntime:
                                 done, total, state),
                         ))
                         active[key] = (task, push.item["target"], time.monotonic(), None)
+                        slots.file_tasks.track(key, account_id, task, unqueued_job=push.job)
                         active_slots[key] = permit
                         active_jobs[key] = push.job
                         pauses[key] = pause

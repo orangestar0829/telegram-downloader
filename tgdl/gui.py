@@ -15,6 +15,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 import concurrent.futures
+from contextlib import closing
 from dataclasses import replace
 import os
 import queue
@@ -590,7 +591,15 @@ class _App:
         progress_frame = ttk.LabelFrame(logframe, text="当前下载进度（实时）")
         progress_frame.pack(fill="x", padx=4, pady=(4, 2))
         self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
-        ttk.Label(progress_frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
+        progress_toolbar = ttk.Frame(progress_frame)
+        progress_toolbar.pack(fill="x", padx=5, pady=(2, 0))
+        ttk.Label(progress_toolbar, textvariable=self.progress_summary).pack(side="left")
+        for title, action in (
+            ("暂停此文件", "paused"), ("继续此文件", "resume"), ("取消并停止重试", "cancelled"),
+        ):
+            ttk.Button(progress_toolbar, text=title, command=lambda op=action: self._control_monitor_file(op)).pack(
+                side="left", padx=(4, 0),
+            )
         self.progress_tree = self._build_progress_table(progress_frame)
         self.progress_tree.pack(fill="x", padx=5, pady=(1, 4))
         toolbar = ttk.Frame(logframe)
@@ -840,16 +849,103 @@ class _App:
         self._monitor_refresh()
         return frame
 
+    def _monitor_file_key(self, progress_key):
+        owner = progress_owner(progress_key, getattr(self, "_extra_runtimes", {}))
+        if owner != DEFAULT_ACCOUNT:
+            progress_key = progress_key.partition(":")[2]
+        try:
+            peer, mid, _ = progress_key.split(":", 2)
+            peer, mid = int(peer), int(mid)
+        except (TypeError, ValueError):
+            return owner, None
+        return owner, (peer, mid) if peer and mid > 0 else None
+
+    def _wake_file_control(self):
+        main = getattr(self, "_monitor_worker_wake", None)
+        signals = [main] if main else []
+        loop = getattr(getattr(self, "loop", None), "loop", None)
+        if loop is not None:
+            for runtime in getattr(self, "_extra_runtimes", {}).values():
+                dispatch = getattr(runtime, "_realtime_ready", None)
+                if isinstance(dispatch, RealtimeDispatch):
+                    signals.append((loop, dispatch.queued))
+        for loop, event in signals:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+    def _clear_file_control_progress(self, key):
+        getattr(self, "_manual_file_status", {}).pop(key, None)
+        entries = getattr(self, "_progress_entries", {})
+        for row_key in list(entries):
+            if self._monitor_file_key(row_key)[1] == key:
+                entries.pop(row_key)
+                if self.progress_tree.exists(row_key):
+                    self.progress_tree.delete(row_key)
+
+    def _control_monitor_file(self, action):
+        if getattr(self, "_closing", False):
+            return
+        selected = self.progress_tree.selection()
+        if len(selected) != 1:
+            self.messagebox.showinfo("单文件控制", "请在进度列表选中一个监控文件。", parent=self.root)
+            return
+        owner, key = self._monitor_file_key(selected[0])
+        if key is None or owner != self._selected_view_account():
+            return
+        tasks = self._slots.file_tasks
+        try:
+            with closing(DownloadHistory(busy_timeout_ms=100)) as history:
+                previous = history.monitor_file_hold(*key)
+                if action == "resume":
+                    if previous is None:
+                        self.messagebox.showinfo("继续此文件", "这条任务没有手动暂停。", parent=self.root)
+                        return
+                    if not tasks.allow_resume(key):
+                        self.messagebox.showinfo("继续此文件", "正在等待旧下载进程退出，请稍后继续。", parent=self.root)
+                        return
+                    if not history.resume_monitor_file(*key, reason=previous):
+                        return
+                    self._clear_file_control_progress(key)
+                    outcome = "继续排队"
+                else:
+                    live = tasks.running(key, owner)
+                    if previous is None and not live:
+                        self.messagebox.showinfo("单文件控制", "请选正在监控下载的任务；手动下载不在此控制。",
+                                                 parent=self.root)
+                        return
+                    push = tasks.unqueued_job(key, owner) if live else None
+                    result = history.hold_monitor_file(
+                        *key, reason=action, allow_unqueued=push is not None, unqueued_job=push,
+                    )
+                    if result not in ("paused", "cancelled"):
+                        text = "此文件正在发布成品，不能中断。" if result == "publishing" else "此任务已结束或不在监控队列。"
+                        self.messagebox.showinfo("单文件控制", text, parent=self.root)
+                        return
+                    tasks.hold(key)
+                    status = getattr(self, "_manual_file_status", None)
+                    if status is None:
+                        status = self._manual_file_status = {}
+                    status[key] = result
+                    outcome = "已暂停" if result == "paused" else "已取消并停止重试"
+        except sqlite3.Error:
+            self.messagebox.showwarning("单文件控制", "下载记录忙，请稍后再试。", parent=self.root)
+            return
+        self._wake_file_control()
+        self._log_account(owner, f"[单文件控制] 消息 {key[1]}：{outcome}")
+
     def _open_stopped_downloads(self) -> None:
         def load():
             history = DownloadHistory(busy_timeout_ms=100)
             try:
-                return history.stopped_media_downloads()
+                rows = history.stopped_media_downloads()
+                return rows, history.monitor_file_holds((item.peer_id, item.message_id) for item in rows)
             finally:
                 history.close()
 
         try:
-            rows = load()
+            rows, holds = load()
         except sqlite3.Error:
             self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
             return
@@ -862,10 +958,10 @@ class _App:
         win.transient(self.root)
         frame = self.ttk.Frame(win, padding=8)
         frame.pack(fill="both", expand=True)
-        tree = self.ttk.Treeview(frame, columns=("channel", "id", "file"),
+        tree = self.ttk.Treeview(frame, columns=("channel", "id", "file", "state"),
                                  show="headings", height=8, selectmode="browse")
         for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
-                                   ("file", "文件名", 160)):
+                                   ("file", "文件名", 160), ("state", "状态", 125)):
             tree.heading(name, text=title)
             tree.column(name, width=width)
         scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
@@ -873,13 +969,19 @@ class _App:
         tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         for index, item in enumerate(rows):
-            tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base))
+            reason = holds.get((item.peer_id, item.message_id))
+            status = {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试")
+            tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base, status))
 
         def retry_selected():
             selection = tree.selection()
             if not selection:
                 return
             item = rows[int(selection[0])]
+            key = (item.peer_id, item.message_id)
+            if not self._slots.file_tasks.allow_resume(key):
+                self.messagebox.showinfo("下载重试", "正在等待旧下载进程退出，请稍后重试。", parent=win)
+                return
             try:
                 history = DownloadHistory(busy_timeout_ms=100)
                 try:
@@ -891,9 +993,11 @@ class _App:
                 return
             tree.delete(selection[0])
             if reset:
+                self._clear_file_control_progress(key)
+                self._wake_file_control()
                 self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
 
-        self.ttk.Button(win, text="重试所选", command=retry_selected).pack(pady=(0, 8))
+        self.ttk.Button(win, text="继续 / 重试所选", command=retry_selected).pack(pady=(0, 8))
         self._show_centered_settings(win)
 
     def _monitor_refresh(self):
@@ -1682,6 +1786,7 @@ class _App:
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                slots.file_tasks.track(key, "default", active[key])
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
@@ -1900,6 +2005,7 @@ class _App:
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
+                    slots.file_tasks.track(key, "default", active[key], unqueued_job=push.job)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
@@ -2905,7 +3011,9 @@ class _App:
         running, paused = [], []
         total_speed = 0.0
         for key, entry in list(self._progress_entries.items()):
-            if entry.get("expires", float("inf")) <= now:
+            file_key = self._monitor_file_key(key)[1]
+            held = getattr(self, "_manual_file_status", {}).get(file_key)
+            if held != "paused" and entry.get("expires", float("inf")) <= now:
                 self._progress_entries.pop(key)
                 if self.progress_tree.exists(key):
                     self.progress_tree.delete(key)
@@ -2915,7 +3023,13 @@ class _App:
                     self.progress_tree.delete(key)
                 continue
             display_status = entry["status"]
-            if display_status not in _TERMINAL_PROGRESS:
+            if held in ("paused", "cancelled"):
+                draining = self._slots.file_tasks.running(file_key)
+                if held == "paused":
+                    display_status = "正在暂停此文件" if draining else "已暂停"
+                else:
+                    display_status = "正在取消此文件" if draining else "已取消"
+            elif display_status not in _TERMINAL_PROGRESS:
                 display_status = next(
                     (status for prefix, status in states.items() if key.startswith(prefix)),
                     display_status,
