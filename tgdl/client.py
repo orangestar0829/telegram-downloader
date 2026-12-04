@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from math import ceil
 import re
 import time
 
@@ -13,7 +14,10 @@ from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
 from telethon.utils import parse_phone
 
 from tgdl.media_idle import current_media_idle, defer_server_wait
-from tgdl.monitor_rpc import (MediaFetchTimeout, MediaRequest, capture_request, in_monitor_media_transfer)
+from tgdl.monitor_rpc import (
+    MediaFetchTimeout, MediaRequest, MediaRpcExhausted, capture_request,
+    in_monitor_media_transfer, monitor_file_key,
+)
 from tgdl.config import SESSION_PATH, Settings
 from tgdl.errors import TGDLInputError
 from tgdl.stream_writer import StreamWriter
@@ -23,11 +27,13 @@ from tgdl.stream_writer import StreamWriter
 class _MediaCall:
     sender: object
     request: object
-    timeout: bool = False
+    last_error: Exception | None = None
+    wait_until: float = 0
 
     def observe(self, future) -> None:
-        self.timeout = (not future.cancelled()
-                        and isinstance(future.exception(), (errors.TimedOutError, errors.TimeoutError)))
+        self.last_error = None if future.cancelled() else future.exception()
+        if isinstance(self.last_error, (FloodWaitError, FloodPremiumWaitError)):
+            self.wait_until = max(self.wait_until, time.monotonic() + self.last_error.seconds)
 
 
 _media_call: ContextVar[_MediaCall | None] = ContextVar("tgdl_media_call", default=None)
@@ -91,8 +97,15 @@ class DiagnosticTelegramClient(TelegramClient):
         try:
             return await super()._call(sender, request, ordered, flood_sleep_threshold)
         except ValueError as exc:
-            if call.timeout and re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
-                raise MediaFetchTimeout("Telegram 取文件请求超时") from exc
+            last = call.last_error
+            if last is not None and re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
+                if isinstance(last, (errors.TimedOutError, errors.TimeoutError)):
+                    raise MediaFetchTimeout("Telegram 取文件请求超时") from exc
+                if isinstance(last, errors.RPCError):
+                    raise MediaRpcExhausted(
+                        type(request).__name__, last,
+                        minimum_wait=max(0, ceil(call.wait_until - time.monotonic())),
+                    ) from exc
             raise
         finally:
             _media_call.reset(token)
@@ -118,10 +131,10 @@ class DiagnosticTelegramClient(TelegramClient):
                         future.add_done_callback(call.observe)
                 if isinstance(req, GetFileRequest):
                     captured = capture_request(self, sender)
-                    callback = self._tgdl_record_getfile_result
-                    if captured is not None:
-                        callback = partial(callback, captured=captured)
-                    future.add_done_callback(callback)
+                    future.add_done_callback(partial(
+                        self._tgdl_record_getfile_result, captured=captured,
+                        file_key=monitor_file_key(owner),
+                    ))
                 elif isinstance(req, GetCdnFileRequest):
                     # Successful CDN media also proves healthy downloading.
                     # Its errors are NOT GetFile incidents or diagnostic counts.
@@ -147,7 +160,8 @@ class DiagnosticTelegramClient(TelegramClient):
             if isinstance(payload, bytes) and payload:
                 governor.on_success(captured.sent_at, len(payload))
 
-    def _tgdl_record_getfile_result(self, future, *, captured: MediaRequest | None = None) -> None:
+    def _tgdl_record_getfile_result(self, future, *, captured: MediaRequest | None = None,
+                                   file_key: tuple[int, int] | None = None) -> None:
         if future.cancelled():
             return
         exc = future.exception()
@@ -155,6 +169,7 @@ class DiagnosticTelegramClient(TelegramClient):
             if captured is not None:
                 self._tgdl_record_media_bytes(captured, future)
             return
+        file_detail = f"｜频道ID={file_key[0]} 消息ID={file_key[1]}" if file_key else ""
         if isinstance(exc, (
             errors.ServerError, errors.RpcCallFailError,
             errors.RpcMcgetFailError, errors.InterdcCallErrorError,
@@ -165,7 +180,7 @@ class DiagnosticTelegramClient(TelegramClient):
             self._tgdl_rpc_counts[kind] = count
             print(
                 f"[网络诊断] GetFileRequest RPC异常 {kind}，累计{count}次；"
-                "Telethon 将按原策略等待约2s后重试（非实际阻塞计时）"
+                f"Telethon 将按原策略等待约2s后重试（非实际阻塞计时）{file_detail}"
             )
             return
         if not isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
@@ -174,7 +189,7 @@ class DiagnosticTelegramClient(TelegramClient):
         count, seconds = self._tgdl_flood_counts[kind]
         self._tgdl_flood_counts[kind] = [count + 1, seconds + max(0, exc.seconds)]
         print(f"[网络诊断] 服务端原始响应 {kind} {exc.seconds}s (GetFileRequest) | "
-              f"累计{count + 1}次，要求等待累计{seconds + max(0, exc.seconds)}s")
+              f"累计{count + 1}次，要求等待累计{seconds + max(0, exc.seconds)}s{file_detail}")
 
         if captured is not None and (governor := captured.current_governor()) is not None:
             governor.on_wait(captured.sent_at, exc.seconds, kind=kind)

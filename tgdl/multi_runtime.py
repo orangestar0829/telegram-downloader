@@ -315,6 +315,7 @@ class AccountMonitorRuntime:
         server_wait = 0
         unreadable_reply = False
         media_timeout = False
+        media_exhaustion = None
         alternate = False
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
@@ -389,7 +390,9 @@ class AccountMonitorRuntime:
                 media_timeout = True
                 unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
                 media_timeout = not unreadable_reply
-            if stats.failed and not stats.media_timeout:
+            if stats.media_exhaustion is not None:
+                media_exhaustion = stats.media_exhaustion
+            elif stats.failed and not stats.media_timeout:
                 cooldown = 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
@@ -437,6 +440,13 @@ class AccountMonitorRuntime:
                 )
                 if retry is not None:
                     self.log(f"[下载超时] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
+            elif media_exhaustion is not None:
+                retry = history.finish_media_exhaustion(
+                    self.account.id, peer, mid, token=claim_token, server_wait=media_exhaustion.server_wait,
+                )
+                if retry is not None:
+                    self.log(f"[媒体请求失败] {job.title}/{mid}｜{media_exhaustion}"
+                             f"｜第{retry.rounds}轮｜{retry.text(account_only=True)}")
             elif unreadable_reply:
                 retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
                 if retry is not None and on_unreadable is not None:
@@ -526,6 +536,7 @@ class AccountMonitorRuntime:
                         on_claim_committed=lambda: committed.add(token),
                         on_unreadable=unreadable_log.add, pause=pause,
                     ))
+                    slots.track_monitor_task(key, task)
                     active[key] = (task, item["target"], time.monotonic(), token)
                     active_slots[key] = slot
                     active_jobs[key] = job
@@ -727,6 +738,7 @@ class AccountMonitorRuntime:
                                 f"{account_id}:{key}", f"[{account_identity.label(account_id)}] {label}",
                                 done, total, state),
                         ))
+                        slots.track_monitor_task(key, task)
                         active[key] = (task, push.item["target"], time.monotonic(), None)
                         active_slots[key] = permit
                         active_jobs[key] = push.job

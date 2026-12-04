@@ -584,9 +584,16 @@ class _App:
         progress_frame = ttk.LabelFrame(logframe, text="当前下载进度（实时）")
         progress_frame.pack(fill="x", padx=4, pady=(4, 2))
         self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
-        ttk.Label(progress_frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
+        progress_header = ttk.Frame(progress_frame)
+        progress_header.pack(fill="x", padx=5, pady=(2, 0))
+        ttk.Label(progress_header, textvariable=self.progress_summary).pack(side="left")
+        self.skip_file_button = ttk.Button(
+            progress_header, text="跳过此文件", command=self._skip_selected_monitor_file, state="disabled",
+        )
+        self.skip_file_button.pack(side="right")
         self.progress_tree = self._build_progress_table(progress_frame)
         self.progress_tree.pack(fill="x", padx=5, pady=(1, 4))
+        self.progress_tree.bind("<<TreeviewSelect>>", self._update_skip_file_button)
         toolbar = ttk.Frame(logframe)
         toolbar.pack(fill="x", padx=4, pady=(4, 0))
         self.log_tabs = ttk.Notebook(logframe)
@@ -692,7 +699,7 @@ class _App:
 
     def _build_progress_table(self, parent):
         cols = ("file", "progress", "speed", "status")
-        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="none")
+        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="browse")
         for column, title, width in (
             ("file", "群组 / 文件", 270),
             ("progress", "下载进度", 240),
@@ -834,6 +841,55 @@ class _App:
         self._monitor_refresh()
         return frame
 
+    def _selected_monitor_progress(self):
+        selection = self.progress_tree.selection()
+        if not selection:
+            return None
+        iid = selection[0]
+        entry = self._progress_entries.get(iid)
+        if not entry or entry["status"] in ("完成", "已跳过", "已取消"):
+            return None
+        owner = progress_owner(iid, getattr(self, "_extra_runtimes", {}))
+        identify = iid if owner == "default" else iid.split(":", 1)[1]
+        try:
+            peer, mid, _base = identify.split(":", 2)
+            key = int(peer), int(mid)
+        except ValueError:
+            return None
+        return (key, entry["label"]) if all(key) else None
+
+    def _update_skip_file_button(self, _event=None):
+        self.skip_file_button.configure(state="normal" if self._selected_monitor_progress() else "disabled")
+
+    def _skip_selected_monitor_file(self):
+        selected = self._selected_monitor_progress()
+        if selected is None:
+            return
+        key, label = selected
+        if not self.messagebox.askyesno(
+            "跳过此文件",
+            f"{label}（消息 {key[1]}）\n跳过后，所有账号将停止自动下载此文件。"
+            "可在「下载重试」里恢复。", parent=self.root,
+        ):
+            return
+        try:
+            history = DownloadHistory(busy_timeout_ms=100)
+            try:
+                state = history.skip_monitor_file(*key)
+            finally:
+                history.close()
+        except sqlite3.Error:
+            self.messagebox.showerror("跳过此文件", "下载记录暂忙，请稍后再试。", parent=self.root)
+            return
+        if state != "skipped":
+            reason = {"finished": "此文件已经保存。",
+                      "publishing": "文件正在提交到目标目录，请等保存结果。",
+                      "not_pending": "这条不在监控队列中；如果是刚收到的新帖，请稍后再试。"}
+            self.messagebox.showinfo("跳过此文件", reason[state], parent=self.root)
+            return
+        self._slots.cancel_monitor_file(key)
+        self._log(f"[下载跳过] {label}（消息 {key[1]}）已暂停自动下载，可在「下载重试」恢复。\n")
+
     def _open_stopped_downloads(self) -> None:
         def load():
             history = DownloadHistory(busy_timeout_ms=100)
@@ -883,9 +939,11 @@ class _App:
             except sqlite3.Error:
                 self.messagebox.showerror("下载重试", "下载记录忙，请稍后再试。", parent=win)
                 return
-            tree.delete(selection[0])
             if reset:
+                tree.delete(selection[0])
                 self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
+            else:
+                self.messagebox.showinfo("下载重试", "任务已恢复、已下载或另有下载正在进行。", parent=win)
 
         self.ttk.Button(win, text="重试所选", command=retry_selected).pack(pady=(0, 8))
         self._show_centered_settings(win)
@@ -1564,6 +1622,7 @@ class _App:
                     server_wait = 0
                     unreadable_reply = False
                     media_timeout = False
+                    media_exhaustion = None
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
@@ -1631,7 +1690,9 @@ class _App:
                             media_timeout = True
                             unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
                             media_timeout = not unreadable_reply
-                        if stats.failed:
+                        if stats.media_exhaustion is not None:
+                            media_exhaustion = stats.media_exhaustion
+                        elif stats.failed:
                             cooldown = 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
                             cooldown = 300
@@ -1654,6 +1715,14 @@ class _App:
                             )
                             if retry is not None:
                                 print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                        elif media_exhaustion is not None:
+                            retry = history.finish_media_exhaustion(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                                server_wait=media_exhaustion.server_wait,
+                            )
+                            if retry is not None:
+                                print(f"[媒体请求失败] {job.title}/{job.message_id}｜{media_exhaustion}"
+                                      f"｜第{retry.rounds}轮｜{retry.text(account_only=True)}")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
@@ -1666,6 +1735,7 @@ class _App:
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                slots.track_monitor_task(key, active[key])
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
@@ -1884,6 +1954,7 @@ class _App:
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
+                    slots.track_monitor_task(key, active[key])
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
@@ -2852,6 +2923,8 @@ class _App:
                 paused.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
+        if hasattr(self, "skip_file_button"):
+            self._update_skip_file_button()
         total_speed = sum(
             entry["speed"] for entry in running
             if entry["status"] == "下载中" and now - entry["last_time"] < 3

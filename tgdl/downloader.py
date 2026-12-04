@@ -60,7 +60,7 @@ from tgdl.chunked import (
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
-from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
+from tgdl.monitor_rpc import MediaFetchTimeout, MediaRpcExhausted, monitor_media_requests
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
 from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read_ssd, setup_disk_folder
@@ -638,6 +638,7 @@ class DownloadStats:
         self.skipped = 0
         self.failed = 0
         self.media_timeout = False
+        self.media_exhaustion: MediaRpcExhausted | None = None
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -1288,7 +1289,8 @@ async def _download_one(
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
             with (
-                (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
+                (monitor_media_requests(client, governor, (peer_id, message.id) if peer_id is not None else None)
+                 if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):
                 def progress(current: int, total: int) -> None:
@@ -1619,11 +1621,13 @@ async def _download_with_retry(
             # Do not keep a slot through multiple long local idle deadlines.
             if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
+                if monitor_flow is not None and isinstance(exc, MediaRpcExhausted):
+                    stats.media_exhaustion = exc
                 stats.failed += 1
                 report("失败")
                 print(f"Failed message {getattr(message, 'id', '?')}: {exc}")
                 return None
-            delay = min(2 ** attempt, 8)
+            delay = max(min(2 ** attempt, 8), exc.server_wait if isinstance(exc, MediaRpcExhausted) else 0)
             report("重试等待")
             print(f"Retry message {getattr(message, 'id', '?')} "
                   f"({attempt + 1}/{retries}) in {delay}s: {exc}")
