@@ -53,7 +53,7 @@ class Client:
         return self.latest
 
 
-def bind_child(monkeypatch, tmp_path, *, wrong_account=False, wrong_receipt=False):
+def bind_child(monkeypatch, tmp_path, *, wrong_account=False, wrong_receipt=False, resumed_bytes=3):
     """Use Python as a stand-in executable while exercising actual pipe/reap code."""
     real_run = tdln._run
     calls = []
@@ -75,7 +75,7 @@ else:
     if os.name == "nt" and not sys.argv[4]:
         result = chr(92) * 2 + "?" + chr(92) + result
     print(json.dumps({"completed":[{"destination":result,"total_bytes":payload.stat().st_size,
-                                    "resumed_bytes":3}],"failed":[]}))
+                                    "resumed_bytes":int(sys.argv[5])}],"failed":[]}))
 """, encoding="utf8")
 
     async def fake(exe, args, env, **kwargs):
@@ -88,7 +88,7 @@ else:
             assert "--continue" in args and "--skip-same" not in args
             assert f"https://t.me/c/{PEER}/{MID}" in args
             child = (str(program), "download", str(dest), DATA.hex(),
-                     str(tmp_path / "not private.mp4") if wrong_receipt else "")
+                     str(tmp_path / "not private.mp4") if wrong_receipt else "", str(resumed_bytes))
         return await real_run(exe, child, env, **kwargs)
 
     monkeypatch.setattr(tdln, "_run", fake)
@@ -122,6 +122,21 @@ def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
         assert history.try_claim("secondary", PEER, MID) is None
     assert parents == [job.directory] and not job.directory.exists()
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("reused", [0, 3, len(DATA)])
+def test_tdln_completion_reports_new_bytes_and_full_task_average(monkeypatch, tmp_path, capsys, reused):
+    settings, flow, msg, job = fixture(tmp_path)
+    bind_child(monkeypatch, tmp_path, resumed_bytes=reused)
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, _ = run_download(history, Client(), msg, job.dest, settings, flow)
+        assert path is not None
+    line, = (line for line in capsys.readouterr().out.splitlines() if "[下载完成]" in line)
+    assert f"已复用 {reused} B" in line
+    assert f"本次新增 {len(DATA) - reused} B" in line
+    speed = line.split("全程均速 ", 1)[1].split(" | ", 1)[0]
+    assert (float(speed.split()[0]) > 0) == (reused < len(DATA))
+    assert speed.endswith("/s")
 
 
 @pytest.mark.parametrize("defect", ["account", "receipt", "edited"])

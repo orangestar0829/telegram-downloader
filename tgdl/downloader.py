@@ -67,7 +67,10 @@ from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
-from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, ProgressCallback, TransferProgress, format_transfer_size
+from tgdl.progress import (
+    TDLN_DOWNLOADING, TDLN_WAITING, ProgressCallback, TransferProgress,
+    format_transfer_rate, format_transfer_size,
+)
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
     CACHE_DIR, PEER_DOWNLOADS_DIR, UnsafeStagingRoot, check_private_cache, enqueue_staging_reclamation,
@@ -1481,9 +1484,12 @@ async def _download_one(
                           f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"
                           f" | 传输阶段{media_elapsed:.1f}秒，均速{size_mib / media_elapsed:.2f} MiB/s")
                 if tdln_resumed is not None:
-                    # Full size divided by this invocation time is not network throughput.
+                    # Exclude resumed bytes; elapsed includes queue and publication time.
+                    new_bytes = max(0, size_bytes - tdln_resumed)
                     detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
-                              f"{elapsed:.1f}秒 | {mode} | 已复用 {format_transfer_size(tdln_resumed)}")
+                              f"{elapsed:.1f}秒 | {mode} | 已复用 {format_transfer_size(tdln_resumed)}"
+                              f" | 本次新增 {format_transfer_size(new_bytes)}"
+                              f" | 全程均速 {format_transfer_rate(new_bytes / elapsed)}")
                 if tdln_resumed is None and flood_before is not None and callable(flood_snapshot):
                     flood_after = flood_snapshot()
                     changes = []
