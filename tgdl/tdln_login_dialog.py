@@ -33,7 +33,7 @@ class TdlnSetupDialog:
         self.enabled = tk.BooleanVar(master=win, value=tdln_requested(
             saved["tdln_enabled"], saved["tdln_executable"],
         ))
-        self.switch = ttk.Checkbutton(win, text="启用 tdln（仅定时视频）", variable=self.enabled,
+        self.switch = ttk.Checkbutton(win, text="启用 tdln（仅定时下载）", variable=self.enabled,
                                       command=self._sync)
         self.switch.grid(row=0, column=0, columnspan=3, sticky="w", **pad)
         self.fields = {}

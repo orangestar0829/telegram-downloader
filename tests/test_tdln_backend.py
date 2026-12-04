@@ -36,7 +36,7 @@ def fixture(tmp_path):
                         tdln_executable=Path(sys.executable))
     flow = MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 2)
     msg = message()
-    selected = tdln.select_tdln_video(settings, msg, PEER, "default", dest, len(DATA), ".mp4", flow)
+    selected = tdln.select_tdln_media(settings, msg, PEER, "default", dest, flow)
     assert selected is not None
     return settings, flow, msg, selected
 
@@ -95,20 +95,21 @@ else:
     return calls, parents
 
 
-def run_download(history, client, msg, target, settings, flow, account="default", retries=0):
-    history.enqueue_media([PendingMedia(PEER, MID, "source", "video", "channel", "file")])
-    token = history.try_claim(account, PEER, MID)
+def run_download(history, client, msg, target, settings, flow, account="default", retries=0,
+                 *, peer=PEER, kind="video"):
+    history.enqueue_media([PendingMedia(peer, MID, "source", kind, "channel", "file")])
+    token = history.try_claim(account, peer, MID)
     assert token is not None
     stats = downloader.DownloadStats()
     try:
         path = asyncio.run(downloader._download_with_retry(
             client, msg, target, "file", stats, skip_existing=True, retries=retries,
-            history=history, peer_id=PEER, account_id=account, claim_token=token,
-            monitor_flow=flow, scheduled_video_settings=settings,
+            history=history, peer_id=peer, account_id=account, claim_token=token,
+            monitor_flow=flow, scheduled_tdln_settings=settings,
         ))
         return path, stats
     finally:
-        history.release_claim(account, PEER, MID, token=token)
+        history.release_claim(account, peer, MID, token=token)
 
 
 def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
@@ -214,16 +215,18 @@ def test_controls_and_account_specific_state(monkeypatch, tmp_path):
     monkeypatch.setenv("HTTP_PROXY", "http://wrong")
     proxy = replace(settings, proxy_host="::1", proxy_port=1080, proxy_username="me+",
                     proxy_password="x@y", session_path=tmp_path / "second" / "tgdl_session")
-    secondary = tdln.select_tdln_video(proxy, msg, PEER, "other", job.dest, len(DATA), ".mp4", flow)
+    secondary = tdln.select_tdln_media(proxy, msg, PEER, "other", job.dest, flow)
     assert secondary.state != job.state and secondary.directory != job.directory
     env = tdln._environment(proxy, secondary.state)
     assert env["TDLN_PROXY"] == "socks5://me%2B:x%40y@[::1]:1080"
     assert "HTTP_PROXY" not in env and "TDLN_NS" not in env
     flow.limiter.bytes_per_second = 100
-    assert tdln.select_tdln_video(settings, msg, PEER, "default", job.dest, len(DATA), ".mp4", flow) is None
+    with pytest.raises(tdln.TdlnControlsChanged):
+        tdln.select_tdln_media(settings, msg, PEER, "default", job.dest, flow)
     flow.limiter.bytes_per_second = 0
-    assert tdln.select_tdln_video(replace(settings, temp_download_dir=tmp_path), msg, PEER,
-                                  "default", job.dest, len(DATA), ".mp4", flow) is None
+    with pytest.raises(tdln.TdlnControlsChanged):
+        tdln.select_tdln_media(replace(settings, temp_download_dir=tmp_path), msg, PEER,
+                               "default", job.dest, flow)
 
 
 def test_opt_in_requires_absolute_executable_and_is_per_account(tmp_path):
@@ -293,9 +296,9 @@ def test_reuse_existing_tdln_namespace_without_copying_session(monkeypatch, tmp_
     settings, flow, msg, _ = fixture(tmp_path)
     state = tmp_path / "既有 tdln 数据"
     state.mkdir()
-    job = tdln.select_tdln_video(
+    job = tdln.select_tdln_media(
         replace(settings, tdln_data_dir=state, tdln_namespace="saved-account"),
-        msg, PEER, "secondary", tmp_path / "channel" / "videos", len(DATA), ".mp4", flow,
+        msg, PEER, "secondary", tmp_path / "channel" / "videos", flow,
     )
     invocations = []
 
@@ -426,7 +429,7 @@ def test_view_account_refresh_only_locks_incompatible_widgets():
                            (enabled, "disabled")):
         _App._refresh_tdln_controls(app, account)
         assert speed.options["state"] == throttle.options["state"] == state
-    assert "仅定时视频" in status.options["text"]
+    assert "仅定时下载" in status.options["text"]
     assert chunks.options == {}
 
 
@@ -484,3 +487,195 @@ def test_pending_tdln_settings_prevent_starting_monitor_until_restart():
                           messagebox=SimpleNamespace(showinfo=lambda title, message: notices.append(title)))
     _App._monitor_start_stop(app)
     assert notices == ["请先重启下载器"]
+
+
+def photo_message(sizes, *, chat=None, photo_id=44):
+    from telethon.tl.types import MessageMediaPhoto, Photo
+
+    return SimpleNamespace(id=MID, peer_id=chat or PeerChannel(PEER),
+                           media=MessageMediaPhoto(photo=Photo(photo_id, 1, b"ref", DATE, sizes, 4)))
+
+
+@pytest.mark.parametrize("media_kind", ["photo", "progressive", "unknown-photo-size", "image-document", "animation"])
+def test_all_direct_media_uses_tdln_and_expected_history(monkeypatch, tmp_path, media_kind):
+    from telethon.tl.types import PhotoSize, PhotoSizeProgressive, PhotoStrippedSize
+
+    settings, flow, msg, _ = fixture(tmp_path)
+    kind, suffix, mime = "photo", ".jpg", "image/jpeg"
+    if media_kind == "photo":
+        # Telethon would choose by sorted dimensions; tdln loads its last
+        # supported Telegram variant, which must control validation.
+        msg = photo_message([PhotoSize("a", 200, 200, 3), PhotoSize("b", 10, 10, len(DATA))])
+    elif media_kind == "progressive":
+        msg = photo_message([PhotoSizeProgressive("x", 10, 10, [3, len(DATA)])])
+    elif media_kind == "unknown-photo-size":
+        msg = photo_message([PhotoStrippedSize("i", b"abc")])
+    elif media_kind == "image-document":
+        suffix, mime = ".png", "image/png"
+        msg.media.document.mime_type = mime
+        msg.media.document.attributes = [DocumentAttributeFilename("image.png")]
+    else:
+        kind, suffix, mime = "animation", ".gif", "image/gif"
+        msg.media.document.mime_type = mime
+        msg.media.document.attributes = [DocumentAttributeFilename("anim.gif")]
+    dest = tmp_path / "channel" / ("photos" if kind == "photo" else "videos")
+    dest.mkdir(exist_ok=True)
+    calls, parents = bind_child(monkeypatch, tmp_path)
+
+    class Selected(Client):
+        async def download_media(self, *_args, **kwargs):
+            pytest.fail("scheduled tdln must not download using Telethon")
+
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, stats = run_download(history, Selected(msg), msg, dest, settings, flow, kind=kind)
+        assert path == dest / ("file" + suffix) and path.read_bytes() == DATA
+        assert stats.saved == 1 and history.contains(PEER, MID)
+        assert history.try_claim("another", PEER, MID) is None
+    assert len(calls) == 2 and not parents[0].exists()
+    args = calls[1][0]
+    assert args[args.index("--mime") + 1] == mime
+    if media_kind == "unknown-photo-size":
+        assert "--min-size" not in args
+    else:
+        assert args[args.index("--min-size") + 1] == str(len(DATA))
+
+
+def test_basic_group_gets_one_signed_manifest(monkeypatch, tmp_path):
+    import json
+    from telethon.tl.types import PeerChat, PhotoSize
+
+    settings, flow, _, job = fixture(tmp_path)
+    msg = photo_message([PhotoSize("x", 10, 10, len(DATA))], chat=PeerChat(PEER))
+    dest = job.dest.parent / "photos"
+    dest.mkdir()
+    stage = tdln.select_tdln_media(settings, msg, -PEER, "default", dest, flow)
+    calls = []
+
+    async def child(exe, args, env, **kwargs):
+        calls.append(args)
+        if "account" in args:
+            return True, [{"namespace": "default", "user_id": USER}]
+        assert "-u" not in args
+        assert json.loads(Path(args[args.index("-f") + 1]).read_text()) == {
+            "id": -PEER, "messages": [{"id": MID, "type": "message", "file": "payload.jpg"}],
+        }
+        stage.payload.write_bytes(DATA)
+        return True, {"completed": [{"destination": str(stage.payload), "total_bytes": len(DATA),
+                                     "resumed_bytes": 0}]}
+
+    class BasicChat(Client):
+        async def get_messages(self, peer, *, ids):
+            assert peer == msg.peer_id and ids == MID
+            return msg
+
+    monkeypatch.setattr(tdln, "_run", child)
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, _ = run_download(history, BasicChat(), msg, dest, settings, flow, peer=-PEER, kind="photo")
+        assert path.read_bytes() == DATA and history.contains(-PEER, MID)
+        assert not history.contains(PEER, MID)
+    assert len(calls) == 2 and not stage.directory.exists()
+
+
+def test_unsupported_link_preview_is_not_downloaded_or_marked_complete(monkeypatch, tmp_path, capsys):
+    from telethon.tl.types import MessageMediaWebPage, WebPageEmpty
+
+    settings, flow, msg, job = fixture(tmp_path)
+    msg.media = MessageMediaWebPage(WebPageEmpty(1))
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unsupported media must not invoke either download engine")
+
+    monkeypatch.setattr(tdln, "_run", unexpected)
+    client = Client(msg)
+    client.download_media = unexpected
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, stats = run_download(history, client, msg, job.dest, settings, flow, retries=2)
+        assert path is None and stats.failed == 1 and not history.contains(PEER, MID)
+    assert "不支持读取网页预览" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+@pytest.mark.parametrize("retrying", [False, True])
+def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypatch, tmp_path, secondary, retrying):
+    from tgdl import gui, multi_runtime, realtime
+    from tgdl.accounts import Account, AccountRegistry
+    from tests.test_realtime_lifecycle import GROUP, PEER as CHANNEL, TARGET, OfflineTelegram, make_app, post
+
+    async def scenario():
+        row = {"target": TARGET, "enabled": True, "peer_id": CHANNEL, "mode": "scheduled", "types": "photo"}
+        path = tmp_path / "tgdl_download_history.sqlite3"
+        ledger = DownloadHistory(path)
+        (tmp_path / "account" / "tdln").mkdir(parents=True)
+        settings = Settings(1, "fake", None, tmp_path / "files", media_concurrency=1, media_retries=0,
+                            session_path=tmp_path / "account" / "tgdl_session",
+                            tdln_executable=Path(sys.executable))
+        client = OfflineTelegram({2: post(2)})
+
+        async def get_me():
+            return SimpleNamespace(id=USER)
+
+        async def resolve(*args, **kwargs):
+            return GROUP
+
+        async def get_messages(peer, *, ids):
+            assert peer is GROUP or peer == PeerChannel(CHANNEL)
+            client.lookups.append(ids)
+            return client.server.get(ids)
+
+        client.get_me = get_me
+        client.get_messages = get_messages
+        calls = []
+
+        async def child(exe, args, env, **kwargs):
+            calls.append(args)
+            if "account" in args:
+                return True, [{"namespace": "default", "user_id": USER}]
+            assert f"https://t.me/c/{CHANNEL}/2" in args
+            path = Path(args[args.index("-d") + 1]) / args[args.index("--template") + 1]
+            data = b"test-media-2"
+            path.write_bytes(data)
+            return True, {"completed": [{"destination": str(path), "total_bytes": len(data),
+                                         "resumed_bytes": 0}]}
+
+        monkeypatch.setattr(tdln, "_run", child)
+        monkeypatch.setattr(gui, "DownloadHistory", lambda: DownloadHistory(path))
+        monkeypatch.setattr(gui, "resolve_channel", resolve)
+        monkeypatch.setattr(multi_runtime, "resolve_channel", resolve)
+        monkeypatch.setattr(realtime, "resolve_realtime_peer", resolve)
+        ledger.enqueue_media([PendingMedia(CHANNEL, 2, TARGET, GROUP.title, "photo", "post2")])
+        if retrying:
+            token = ledger.try_claim("prior", CHANNEL, 2)
+            assert token and ledger.finish_media_timeout("prior", CHANNEL, 2, token=token)
+            assert ledger.is_media_alternate(CHANNEL, 2) and not ledger.is_realtime_media(CHANNEL, 2)
+        if secondary:
+            runtime = multi_runtime.AccountMonitorRuntime(
+                Account("secondary", "Secondary"), AccountRegistry(tmp_path), ask=None,
+                on_log=lambda *_: None, on_saved=lambda *_: None, on_progress=lambda *_: None,
+            )
+            runtime.client = client
+            assert runtime.start_monitoring()
+            runtime.peer_by_target[TARGET] = CHANNEL
+            monkeypatch.setattr(runtime, "_channels", lambda: [row])
+            worker = asyncio.create_task(runtime._download_loop(settings))
+            stop = runtime.stop
+        else:
+            app = make_app(tmp_path, client, [row])
+            app.settings = settings
+            worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+            def stop():
+                app._monitor_active = False
+                app._monitor_scan_stop.set()
+                app._monitor_download_stop.set()
+        try:
+            async def saved():
+                while not ledger.contains(CHANNEL, 2):
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(saved(), 5)
+            assert len(calls) == 2 and not client.downloads
+            assert next(settings.download_dir.rglob("post2.jpg")).read_bytes() == b"test-media-2"
+        finally:
+            stop()
+            await asyncio.wait_for(worker, 5)
+            ledger.close()
+
+    asyncio.run(scenario())

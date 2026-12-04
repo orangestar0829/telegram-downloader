@@ -1637,9 +1637,10 @@ class _App:
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
-                            **({"scheduled_video_settings": transfer_settings}
-                               if not realtime and not alternate and kind == "video"
-                               and getattr(transfer_settings, "tdln_executable", None) else {}),
+                            **({"scheduled_tdln_settings": transfer_settings}
+                               if not realtime and getattr(transfer_settings, "tdln_executable", None)
+                               and not (alternate and history.is_realtime_media(job.peer_id, job.message_id))
+                               else {}),
                         )
                         if stats.media_timeout:
                             # Keep the observed timeout if metadata recheck raises or is cancelled.
@@ -2388,7 +2389,7 @@ class _App:
         conflicts = tdln_control_conflicts(values) if enabled else ()
         label = "tdln：未启用"
         if locked:
-            label = "tdln：已启用（仅定时视频，切换内核需重启）"
+            label = "tdln：已启用（仅定时下载，切换内核需重启）"
         elif conflicts:
             label = "tdln：未启用，设置冲突：" + "、".join(conflicts)
         self._tdln_status.configure(text=label)

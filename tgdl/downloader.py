@@ -1148,7 +1148,7 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
-    scheduled_video_settings=None,
+    scheduled_tdln_settings=None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1214,7 +1214,14 @@ async def _download_one(
             preflight_skip()
             return None
     target = download_target(message)
-    expected_size, expected_suffix = _media_variant(target)
+    tdln = None
+    if has_claim and scheduled_tdln_settings is not None and realtime_publish is None:
+        from tgdl.tdln_backend import select_tdln_media
+
+        tdln = select_tdln_media(scheduled_tdln_settings, message, peer_id, account_id,
+                                 dest_dir, monitor_flow)
+    expected_size, expected_suffix = ((tdln.size, tdln.suffix) if tdln is not None else _media_variant(target))
+
     async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
         result = await record_claimed(lambda: (path, False), existing=(path, size))
         if result is None:
@@ -1250,14 +1257,6 @@ async def _download_one(
     document = chunkable_document(
         target, max(2, chunk_concurrency) if monitor_flow is not None else chunk_concurrency
     )
-    tdln = None
-    if has_claim and scheduled_video_settings is not None and realtime_publish is None:
-        from tgdl.tdln_backend import select_tdln_video
-
-        tdln = select_tdln_video(
-            scheduled_video_settings, message, peer_id, account_id, dest_dir,
-            expected_size, expected_suffix, monitor_flow,
-        )
     use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
     transfer = TransferProgress(
         f"{peer_id or 0}:{message.id}:{base}",
@@ -1377,7 +1376,7 @@ async def _download_one(
                             monitor_flow.pause.unregister()
 
                 if tdln is not None:
-                    mode = "tdln（定时视频）"
+                    mode = "tdln（定时下载）"
                     transfer.emit("tdln 下载中", done=0, force=True)
                     def begin_tdln():
                         require_claim()
@@ -1576,7 +1575,7 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
-    scheduled_video_settings=None,
+    scheduled_tdln_settings=None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1626,7 +1625,7 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
-                scheduled_video_settings=scheduled_video_settings,
+                scheduled_tdln_settings=scheduled_tdln_settings,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
@@ -1645,13 +1644,13 @@ async def _download_with_retry(
                 # threshold. Don't turn a monitor wait into a short file retry.
                 report("限流等待")
                 raise
-            if scheduled_video_settings is not None:
-                from tgdl.tdln_backend import TdlnSetupError
+            if scheduled_tdln_settings is not None:
+                from tgdl.tdln_backend import TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia
 
-                if isinstance(exc, TdlnSetupError):
+                if isinstance(exc, (TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia)):
                     stats.backend_setup_error = True
                     stats.failed += 1
-                    report("tdln 配置或登录异常")
+                    report("tdln 无法下载")
                     print(f"[tdln] 消息 {message.id} 未下载：{exc}")
                     return None
             # Do not keep a slot through multiple long local idle deadlines.

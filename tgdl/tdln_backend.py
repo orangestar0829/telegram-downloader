@@ -1,4 +1,4 @@
-"""Opt-in external tdln process for scheduled videos; never owns final publication."""
+"""Opt-in external tdln process for scheduled media; never owns final publication."""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,12 @@ import stat
 import sys
 from urllib.parse import quote
 
-from telethon.tl.types import Document, MessageMediaDocument, PeerChannel
+from telethon.tl.types import (
+    Document, MessageMediaDocument, MessageMediaPhoto, MessageMediaWebPage,
+    PeerChannel, PeerChat, Photo, PhotoSize, PhotoSizeProgressive,
+)
+
+from tgdl.chunked import document_suffix
 
 from tgdl.disk_probe import read_disk
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
@@ -27,6 +32,10 @@ class TdlnError(RuntimeError):
 
 class TdlnSetupError(TdlnError):
     """A launcher, CLI configuration or login error that cannot heal in seconds."""
+
+
+class TdlnUnsupportedMedia(TdlnError):
+    """The installed CLI cannot safely retrieve this message's media."""
 
 
 class TdlnControlsChanged(TdlnError):
@@ -66,12 +75,12 @@ def _check_dir(path: Path) -> None:
         raise TdlnError("tdln 暂存或会话目录不能是链接")
 
 
-def _plain_stamp(path: Path, size: int) -> list[int] | None:
+def _plain_stamp(path: Path, size: int | None) -> list[int] | None:
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+    if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or (size is not None and info.st_size != size)
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         return None
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
@@ -189,7 +198,7 @@ def _result_path(result: object, expected: Path, size: int) -> int:
     if not isinstance(result, dict) or any(result.get(k) for k in (
         "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids",
     )):
-        raise TdlnError("tdln 未完成指定的视频")
+        raise TdlnError("tdln 未完成指定的媒体")
     items = result.get("completed")
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         raise TdlnError("tdln 没有返回唯一的完成记录")
@@ -197,34 +206,65 @@ def _result_path(result: object, expected: Path, size: int) -> int:
     path = item.get("destination")
     resumed = item.get("resumed_bytes")
     if (not _same_output(path, expected)
-            or item.get("total_bytes") != size or type(resumed) is not int or not 0 <= resumed <= size):
+            or type(item.get("total_bytes")) is not int or item["total_bytes"] != size
+            or type(resumed) is not int or not 0 <= resumed <= size):
         raise TdlnError("tdln 完成记录与预期文件不符")
     return resumed
 
 
-def _document(message):
+@dataclass(frozen=True)
+class MediaVariant:
+    identity: tuple
+    size: int | None
+    suffix: str
+    mime: str
+
+
+def _variant(message) -> MediaVariant | None:
     media = getattr(message, "media", None)
-    document = media.document if isinstance(media, MessageMediaDocument) else None
-    return document if isinstance(document, Document) else None
-
-
-def _media_identity(document: Document) -> tuple[int, int, int, str]:
-    return document.id, document.dc_id, document.size, document.mime_type
+    if isinstance(media, MessageMediaDocument) and isinstance(doc := media.document, Document):
+        size = doc.size if doc.size > 0 else None
+        # Keep the original video cache key so existing partials can resume.
+        return MediaVariant((doc.id, doc.dc_id, doc.size, doc.mime_type),
+                            size, document_suffix(doc), doc.mime_type)
+    if isinstance(media, MessageMediaPhoto) and isinstance(photo := media.photo, Photo):
+        if photo.video_sizes:
+            # tdln v0.1.6 reads only the JPEG; do not substitute it for a photo video.
+            return None
+        thumb, size = "w", None
+        for item in reversed(photo.sizes):
+            if isinstance(item, PhotoSize):
+                thumb, size = item.type, item.size
+                break
+            if isinstance(item, PhotoSizeProgressive):
+                thumb, size = item.type, item.sizes[-1] if item.sizes else None
+                break
+        if size is not None and size <= 0:
+            size = None
+        return MediaVariant(("photo", photo.id, photo.dc_id, thumb, size), size, ".jpg", "image/jpeg")
+    return None
 
 
 @dataclass(frozen=True)
-class TdlnVideo:
+class TdlnMedia:
     settings: object
     peer: int
     mid: int
-    document: Document
+    variant: MediaVariant
     dest: Path
-    suffix: str
     account: str
 
     @property
+    def suffix(self) -> str:
+        return self.variant.suffix
+
+    @property
+    def size(self) -> int | None:
+        return self.variant.size
+
+    @property
     def directory(self) -> Path:
-        key = (self.account, self.peer, self.mid, _media_identity(self.document), self.suffix)
+        key = (self.account, self.peer, self.mid, self.variant.identity, self.suffix)
         return self.dest / ".tgdl-tdln" / sha256(repr(key).encode()).hexdigest()[:32]
 
     @property
@@ -254,20 +294,19 @@ class TdlnVideo:
     def state(self) -> Path:
         return self.settings.tdln_data_dir or self.settings.session_path.parent / "tdln"
 
-    def _read_receipt(self) -> bool:
+    def _read_receipt(self) -> int | None:
         if not self.receipt.exists():
-            return False
+            return None
         try:
             with self.receipt.open("rb") as stream:
                 stamp = json.loads(stream.read(1024))
         except (ValueError, UnicodeError, RecursionError):
-            return False
-        current = _plain_stamp(self.payload, self.document.size)
-        return current is not None and stamp == current
+            return None
+        current = _plain_stamp(self.payload, self.size)
+        return current[2] if current is not None and stamp == current else None
 
-    def _write_receipt(self) -> None:
-        stamp = _plain_stamp(self.payload, self.document.size)
-        if stamp is None:
+    def _write_receipt(self, stamp: list[int]) -> None:
+        if _plain_stamp(self.payload, stamp[2]) != stamp:
             raise TdlnError("tdln 暂存文件不是预期大小的普通文件")
         temp = self.receipt.with_suffix(".tmp")
         temp.unlink(missing_ok=True)
@@ -276,6 +315,24 @@ class TdlnVideo:
             stream.flush()
             os.fsync(stream.fileno())
         temp.replace(self.receipt)
+
+    @property
+    def source(self) -> Path:
+        return self.directory / "source.json"
+
+    def _write_group_source(self):
+        self.source.unlink(missing_ok=True)
+        with self.source.open("x", encoding="ascii") as stream:
+            json.dump({"id": self.peer, "messages": [
+                {"id": self.mid, "type": "message", "file": self.payload.name},
+            ]}, stream)
+
+    def _check_completed(self, summary):
+        stamp = _plain_stamp(self.payload, self.size)
+        if stamp is None:
+            raise TdlnError("tdln 暂存文件不是预期大小的普通文件")
+        size = stamp[2]
+        return stamp, _result_path(summary, self.payload, size)
 
     @asynccontextmanager
     async def staging(self, committed):
@@ -289,6 +346,7 @@ class TdlnVideo:
                         _check_dir(path)
                     self.receipt.unlink(missing_ok=True)
                     self.payload.unlink(missing_ok=True)
+                    self.source.unlink(missing_ok=True)
                     self.directory.rmdir()
 
                 try:
@@ -323,18 +381,25 @@ class TdlnVideo:
             await pause.checkpoint()
             if controlled():
                 raise TdlnControlsChanged("账号启用了原生限速")
-            if await read_disk(self._read_receipt, path=self.directory):
+            if size := await read_disk(self._read_receipt, path=self.directory):
                 await pause.checkpoint()
-                progress(self.document.size, self.document.size)
-                return self.payload, self.document.size
+                progress(size, size)
+                return self.payload, size
 
             workers = str(max(1, min(8, int(flow.chunks()))))
+            if self.peer < 0:
+                # Bot-API-style signed Chat ID. A t.me/c link is channel-only.
+                await run_staging_write(self._write_group_source, path=self.directory)
+                source = ("-f", str(self.source))
+            else:
+                source = ("-u", f"https://t.me/c/{self.peer}/{self.mid}")
             args = ("--json", "-n", namespace, "-t", workers, "--pool", workers, "-l", "1",
-                    "dl", "-u", f"https://t.me/c/{self.peer}/{self.mid}",
-                    "-d", str(self.directory), "--template", self.payload.name,
-                    "--continue", "--overwrite",
-                    "--min-size", str(self.document.size), "--max-size", str(self.document.size),
-                    "--mime", self.document.mime_type)
+                    "dl", *source, "-d", str(self.directory), "--template", self.payload.name,
+                    "--continue", "--overwrite")
+            if self.size is not None:
+                args += ("--min-size", str(self.size), "--max-size", str(self.size))
+            if self.variant.mime:
+                args += ("--mime", self.variant.mime)
             while True:
                 await pause.checkpoint()
                 if controlled():
@@ -346,34 +411,40 @@ class TdlnVideo:
                     continue
                 # Rust canonicalizes the directory, so Windows may report a
                 # volume/extended-length alias for the same destination.
-                resumed = await read_disk(
-                    lambda: _result_path(summary, self.payload, self.document.size), path=self.directory,
-                )
+                stamp, resumed = await read_disk(lambda: self._check_completed(summary), path=self.directory)
                 # CLI resolves the message itself. If media was edited meanwhile,
                 # do not accept an equally sized replacement as this attempt.
                 latest = await client.get_messages(message.peer_id, ids=self.mid)
-                document = _document(latest)
-                if document is None or _media_identity(document) != _media_identity(self.document):
-                    raise TdlnError("消息媒体已经变化，暂存文件不发布")
-                await run_staging_write(self._write_receipt, path=self.directory)
+                if (getattr(latest, "id", None) != self.mid
+                        or getattr(latest, "peer_id", None) != message.peer_id
+                        or _variant(latest) != self.variant):
+                    raise TdlnError("消息或媒体已经变化，暂存文件不发布")
+                await run_staging_write(self._write_receipt, stamp, path=self.directory)
                 print(f"[tdln] 传输完成，续传复用 {resumed} 字节")
-                progress(self.document.size, self.document.size)
+                progress(stamp[2], stamp[2])
                 return self.payload, resumed
         finally:
             pause.unregister()
 
 
-def select_tdln_video(settings, message, peer, account, dest, size, suffix, flow):
-    exe = getattr(settings, "tdln_executable", None)
+def select_tdln_media(settings, message, peer, account, dest, flow):
+    if not getattr(settings, "tdln_executable", None):
+        return None
+    if not getattr(settings, "session_path", None) or flow is None:
+        raise TdlnSetupError("定时任务缺少 tdln 所需的账号或监控设置")
+    if (settings.temp_download_dir is not None or flow.limiter.bytes_per_second > 0
+            or (flow.limiter.auto_throttle and flow.limiter.auto_throttle.enabled)):
+        raise TdlnControlsChanged("tdln 与当前账号的限速、自动降速或 SSD 缓存冲突；请重新保存内核设置")
     chat = getattr(message, "peer_id", None)
-    if (not exe or not getattr(settings, "session_path", None)
-            or settings.temp_download_dir is not None or flow is None or size is None
-            or flow.limiter.bytes_per_second > 0
-            or (flow.limiter.auto_throttle and flow.limiter.auto_throttle.enabled)
-            or not isinstance(chat, PeerChannel) or chat.channel_id != peer or peer <= 0
-            or message.id <= 0 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", suffix or "")):
-        return None
-    document = _document(message)
-    if document is None:
-        return None
-    return TdlnVideo(settings, peer, message.id, document, dest.absolute(), suffix, account)
+    valid_peer = (
+        isinstance(chat, PeerChannel) and 0 < peer == chat.channel_id
+        or isinstance(chat, PeerChat) and -1_000_000_000_000 <= peer == -chat.chat_id < 0
+    )
+    if not valid_peer or not 0 < message.id < 2**31:
+        raise TdlnUnsupportedMedia("tdln 无法定位这条定时消息")
+    variant = _variant(message)
+    if variant is None:
+        if isinstance(getattr(message, "media", None), MessageMediaWebPage):
+            raise TdlnUnsupportedMedia("tdln v0.1.6 不支持读取网页预览里的附件")
+        raise TdlnUnsupportedMedia("tdln v0.1.6 不支持这条消息的媒体格式")
+    return TdlnMedia(settings, peer, message.id, variant, dest.absolute(), account)

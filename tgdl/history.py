@@ -664,6 +664,13 @@ class DownloadHistory:
                    AND retry_after>?""", (peer_id, message_id, now),
             ).fetchone() is not None
 
+    def is_realtime_media(self, peer_id: int, message_id: int) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=? AND realtime=1",
+                (peer_id, message_id),
+            ).fetchone() is not None
+
     def begin_media_transfer(self, account_id: str, peer_id: int, message_id: int, *,
                              token: str, now: float | None = None) -> bool:
         """A lease becomes a transfer only after the worker has eligible metadata."""

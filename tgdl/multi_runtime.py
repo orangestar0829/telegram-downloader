@@ -383,9 +383,9 @@ class AccountMonitorRuntime:
                     done, total, state
                 ),
                 monitor_flow=flow,
-                **({"scheduled_video_settings": settings}
-                   if not realtime and not alternate and kind == "video"
-                   and getattr(settings, "tdln_executable", None) else {}),
+                **({"scheduled_tdln_settings": settings}
+                   if not realtime and getattr(settings, "tdln_executable", None)
+                   and not (alternate and history.is_realtime_media(peer, mid)) else {}),
             )
             if stats.media_timeout:
                 # Keep the observed timeout if metadata recheck raises or is cancelled.
