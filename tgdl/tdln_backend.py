@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 from urllib.parse import quote
 
 from telethon.tl.types import (
@@ -21,6 +22,7 @@ from telethon.tl.types import (
 from tgdl.chunked import document_suffix
 
 from tgdl.disk_probe import read_disk
+from tgdl.tdln_progress import watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
 _STATUS_LIMIT = 64 * 1024
@@ -354,7 +356,7 @@ class TdlnMedia:
                 except (OSError, TdlnError):
                     print("[tdln] 成品已保存，暂存清理留待手动处理")
 
-    async def download(self, client, message, flow, before_request, progress) -> tuple[Path, int]:
+    async def download(self, client, message, flow, before_request, progress, *, live_progress=None) -> tuple[Path, int]:
         exe = self.settings.tdln_executable
         env = _environment(self.settings, self.state)
         pause = flow.pause
@@ -405,8 +407,19 @@ class TdlnMedia:
                 if controlled():
                     raise TdlnControlsChanged("账号启用了原生限速")
                 before_request()
-                done, summary = await _run(exe, args, env, timeout=6 * 3600,
-                                           stop=lambda: pause.requested or controlled())
+                observer = None
+                if live_progress is not None:
+                    observer = asyncio.create_task(watch_transfer(
+                        self.state / "tdln.sqlite", self.payload, namespace,
+                        time.time_ns() // 1_000_000, self.size, live_progress,
+                    ))
+                try:
+                    done, summary = await _run(exe, args, env, timeout=6 * 3600,
+                                               stop=lambda: pause.requested or controlled())
+                finally:
+                    if observer is not None:
+                        observer.cancel()
+                        await asyncio.gather(observer, return_exceptions=True)
                 if not done:
                     continue
                 # Rust canonicalizes the directory, so Windows may report a

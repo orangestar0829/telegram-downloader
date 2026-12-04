@@ -67,7 +67,7 @@ from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
-from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
+from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, ProgressCallback, TransferProgress, format_transfer_size
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
     CACHE_DIR, PEER_DOWNLOADS_DIR, UnsafeStagingRoot, check_private_cache, enqueue_staging_reclamation,
@@ -1377,13 +1377,19 @@ async def _download_one(
 
                 if tdln is not None:
                     mode = "tdln（定时下载）"
-                    transfer.emit("tdln 下载中", done=0, force=True)
+                    transfer.emit(TDLN_DOWNLOADING, done=0, force=True)
                     def begin_tdln():
                         require_claim()
                         begin_transport()
 
+                    def tdln_progress(current, total, waiting, rate):
+                        transfer.emit(TDLN_WAITING if waiting else TDLN_DOWNLOADING,
+                                      done=current, total=total, rate=rate)
+
                     saved, tdln_resumed = await tdln.download(
-                        client, message, monitor_flow, begin_tdln, progress,
+                        client, message, monitor_flow, begin_tdln,
+                        lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
+                        live_progress=tdln_progress if on_progress is not None else None,
                     )
                 elif use_chunks and monitor_flow is not None:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
@@ -1580,12 +1586,12 @@ async def _download_with_retry(
     finalized = False
     last_progress = None
 
-    def progress(key, label, done, total, state):
+    def progress(key, label, done, total, state, *rate):
         nonlocal finalized, last_progress
         last_progress = (key, label, done, total)
         if state in ("完成", "已跳过"):
             finalized = True
-        on_progress(*last_progress, state)
+        on_progress(*last_progress, state, *rate)
 
     def report(state, *, existing_only=False):
         if on_progress is None or finalized or (existing_only and last_progress is None):

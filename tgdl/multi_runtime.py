@@ -378,9 +378,9 @@ class AccountMonitorRuntime:
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
                 temp_download_dir=settings.temp_download_dir,
-                on_progress=lambda key, label, done, total, state: self.on_progress(
+                on_progress=lambda key, label, done, total, state, *rate: self.on_progress(
                     f"{self.account.id}:{key}", f"[{account_identity.label(self.account.id)}] {label}",
-                    done, total, state
+                    done, total, state, *rate
                 ),
                 monitor_flow=flow,
                 **({"scheduled_tdln_settings": settings}

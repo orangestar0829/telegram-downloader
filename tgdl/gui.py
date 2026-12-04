@@ -64,7 +64,7 @@ from tgdl.monitor import (
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
-from tgdl.progress import format_transfer_rate, format_transfer_size
+from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
@@ -82,7 +82,7 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
-_TERMINAL_PROGRESS = frozenset(("完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用"))
+_TERMINAL_PROGRESS = frozenset(("完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "tdln 无法下载"))
 
 class _SavedSessionMissing(TGDLInputError):
     """The stored session file no longer exists."""
@@ -2844,9 +2844,10 @@ class _App:
                 popup.insert("end", visible)
                 popup.configure(state="disabled")
 
-    def _update_download_progress(self, key: str, label: str, done: int, total: int, status: str) -> None:
+    def _update_download_progress(self, key: str, label: str, done: int, total: int,
+                                  status: str, *rate: float) -> None:
         """Called from background downloads; only enqueue, never touch Tk."""
-        self.progress_queue.put((key, label, done, total, status))
+        self.progress_queue.put((key, label, done, total, status, *rate))
 
     def _monitor_progress_state(
         self, peer_id: int, message_id: int, status: str, *, account_id: str = "default",
@@ -2874,32 +2875,35 @@ class _App:
                     else:
                         states[prefix] = event[4]
                     continue
-                if event[4] == "下载中":
+                if event[4] in ("下载中", TDLN_DOWNLOADING, TDLN_WAITING):
                     for prefix, status in list(states.items()):
                         if status == "恢复中" and event[0].startswith(prefix):
                             states.pop(prefix, None)
                 latest[event[0]] = event
         except queue.Empty:
             pass
-        for key, label, done, total, status in latest.values():
+        for key, label, done, total, status, *rate in latest.values():
             old = self._progress_entries.get(key)
             if old is None:
                 old = {"last_bytes": 0, "last_time": now, "speed": 0.0}
                 self._progress_entries[key] = old
             interval = max(now - old["last_time"], 0.001)
-            if status == "下载中" and done >= old["last_bytes"]:
+            if status in (TDLN_DOWNLOADING, TDLN_WAITING):
+                old["speed"] = rate[0] if rate else 0.0
+            elif status == "下载中" and done >= old["last_bytes"]:
                 measured = (done - old["last_bytes"]) / interval
                 old["speed"] = measured if old["speed"] == 0 else old["speed"] * 0.5 + measured * 0.5
             elif status in ("普通下载回退", "重试等待", "等待缓存", "准备文件",
                             "等待媒体数据", "已收到媒体数据"):
                 old["speed"] = 0.0
             old.update(label=label, done=done, total=total, status=status,
-                       last_bytes=done, last_time=now)
+                       last_bytes=done, last_time=now, reported_speed=bool(rate))
             if status in _TERMINAL_PROGRESS:
                 old["expires"] = now + 5
             else:
                 old.pop("expires", None)
         running, paused = [], []
+        total_speed = 0.0
         for key, entry in list(self._progress_entries.items()):
             if entry.get("expires", float("inf")) <= now:
                 self._progress_entries.pop(key)
@@ -2924,11 +2928,11 @@ class _App:
             portion = format_transfer_size(done)
             if total:
                 portion += f" / {format_transfer_size(total)}  {ratio:.0%}"
-            speed = (
-                format_transfer_rate(entry["speed"])
-                if display_status == "下载中" and now - entry["last_time"] < 3
-                else "—"
+            fresh_speed = now - entry["last_time"] < 3 and (
+                display_status == "下载中"
+                or (display_status == TDLN_DOWNLOADING and entry.get("reported_speed"))
             )
+            speed = format_transfer_rate(entry["speed"]) if fresh_speed else "—"
             values = (entry["label"], f"{bar} {portion}", speed, display_status)
             if self.progress_tree.exists(key):
                 self.progress_tree.item(key, values=values)
@@ -2938,10 +2942,8 @@ class _App:
                 paused.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
-        total_speed = sum(
-            entry["speed"] for entry in running
-            if entry["status"] == "下载中" and now - entry["last_time"] < 3
-        )
+                if fresh_speed:
+                    total_speed += entry["speed"]
         self.progress_summary.set(
             f"正在下载 {len(running)} 个文件"
             + (f"，已暂停 {len(paused)} 个" if paused else "")
