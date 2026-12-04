@@ -325,3 +325,50 @@ def test_exact_telethon_exhaustion_and_explicit_flood_wait_are_distinct(monkeypa
         assert "频道ID=4 消息ID=469214" in capsys.readouterr().out
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wait_class", [FloodWaitError, FloodPremiumWaitError])
+@pytest.mark.parametrize("cdn", [False, True])
+def test_auto_slept_flood_exhaustion_does_not_become_file_failure(wait_class, cdn, monkeypatch, tmp_path):
+    from telethon.client import users
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import InputDocumentFileLocation
+
+    sleeps = []
+
+    async def no_sleep(delay):
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_sleep))
+
+    async def scenario():
+        client = DiagnosticTelegramClient(MemorySession(), 123, "x", request_retries=1)
+        req = (GetCdnFileRequest(b"token", 0, 4096) if cdn else
+               GetFileRequest(InputDocumentFileLocation(1, 2, b"x", ""), 0, 4096))
+
+        class FakeSender:
+            def send(self, rpc, ordered=False):
+                future = asyncio.get_running_loop().create_future()
+                future.set_exception(wait_class(rpc, capture=4))
+                return future
+
+        sender = FakeSender()
+        client._tgdl_observe_sender(sender)
+        async def fetch(*args, **kwargs):
+            with monitor_media_requests(client, None, (4, 469214)):
+                return await client._call(sender, req)
+
+        monkeypatch.setattr(downloader, "_download_one", fetch)
+        stats = downloader.DownloadStats()
+        flow = MonitorFlow(pause=MonitorPause(), limiter=SharedSpeedLimiter(0), chunks=lambda: 1)
+        with pytest.raises(wait_class) as wait:
+            await downloader._download_with_retry(
+                client, SimpleNamespace(id=469214), tmp_path, "test", stats,
+                skip_existing=False, retries=2, peer_id=4, monitor_flow=flow,
+            )
+        assert wait.value.seconds == 4
+        assert stats.failed == 0 and stats.media_exhaustion is None
+        assert sleeps == [4, 4]
+
+    asyncio.run(scenario())

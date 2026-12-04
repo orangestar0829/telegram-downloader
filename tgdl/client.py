@@ -99,6 +99,11 @@ class DiagnosticTelegramClient(TelegramClient):
         except ValueError as exc:
             last = call.last_error
             if last is not None and re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
+                if isinstance(last, (FloodWaitError, FloodPremiumWaitError)):
+                    # Short waits may be consumed inside Telethon's retry
+                    # loop. Keep them on the monitor's server-wait path even
+                    # when Telethon reports generic exhaustion at the end.
+                    raise last from exc
                 if isinstance(last, (errors.TimedOutError, errors.TimeoutError)):
                     raise MediaFetchTimeout("Telegram 取文件请求超时") from exc
                 if isinstance(last, errors.RPCError):
