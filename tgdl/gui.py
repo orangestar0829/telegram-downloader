@@ -70,6 +70,7 @@ from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
+from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
@@ -1652,9 +1653,10 @@ class _App:
             key = (job.peer_id, job.message_id)
             if not realtime and job.peer_id in slots.reserved_peers():
                 return False
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
             slot = slots.acquire("default", workers, job.peer_id if realtime else None,
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
-                                 realtime_item=item if realtime else None)
+                                 realtime_item=item if realtime else None, tdln_session=tdln_session)
             if slot is None:
                 return False
             token = None
@@ -1742,8 +1744,7 @@ class _App:
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
                             **({"scheduled_tdln_settings": transfer_settings}
-                               if not realtime and getattr(transfer_settings, "tdln_executable", None)
-                               and not (alternate and history.is_realtime_media(job.peer_id, job.message_id))
+                               if tdln_session is not None
                                else {}),
                         )
                         if stats.media_timeout:
@@ -1812,6 +1813,7 @@ class _App:
         try:
             recovery.kick(history, print)
             await self._ensure_client()
+            monitor_tdln_session = await session_key(getattr(self, "settings", None))
             last_lease_refresh = time.monotonic()
             while not self._monitor_download_stop.is_set() or active:
                 if not self._monitor_download_stop.is_set():
@@ -2140,7 +2142,9 @@ class _App:
                             key = (job.peer_id, job.message_id)
                             # A push from another account can still own this file
                             # after the realtime reservation has been removed.
-                            if job.peer_id not in reserved and key not in active and slots.file_available(key):
+                            if (job.peer_id not in reserved and key not in active and slots.file_available(key)
+                                    and (not slots.available("default", file_cap)
+                                         or slots.tdln_available(scheduled_session(monitor_tdln_session, history, key)))):
                                 pending.append((item, job))
                                 break
                     # Staged transfers may hold the SSD reservation for the

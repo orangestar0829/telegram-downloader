@@ -95,6 +95,7 @@ class _Permit:
     scheduled: bool
     borrowed_peer: int | None
     extra: bool = False
+    tdln_session: tuple[object | None, str] | None = None
 
 
 class SlotCoordinator:
@@ -271,10 +272,22 @@ class SlotCoordinator:
                 slot.account == account_id and not slot.extra and slot.lane == peer_id for slot in active
             )
 
+    def tdln_available(self, session: tuple[object | None, str] | None) -> bool:
+        with self._lock:
+            if session is None:
+                return True
+            store, namespace = session
+            return not any(
+                other_namespace == namespace and (store is None or other_store is None or store == other_store)
+                for other_store, other_namespace in (
+                    slot.tdln_session for slot in self._active.values() if slot.tdln_session is not None
+                )
+            )
+
     def acquire(self, account_id: str, workers: int, peer_id: int | None = None, *,
                 file_key: tuple[int, int] | None = None, scheduled_monitor: bool = False,
                 borrow: bool = False, realtime_item: Mapping | None = None,
-                extra: bool = False) -> object | None:
+                extra: bool = False, tdln_session: tuple[object | None, str] | None = None) -> object | None:
         with self._lock:
             if scheduled_monitor and file_key is not None and file_key[0] in self._plan.owners:
                 return None
@@ -285,12 +298,16 @@ class SlotCoordinator:
             if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow,
                                   extra=extra, resuming=scheduled_monitor):
                 return None
+            if scheduled_monitor and (held := self._suspended.get(file_key)) is not None:
+                tdln_session = held.tdln_session
+            if not self.tdln_available(tdln_session):
+                return None
             if scheduled_monitor:
                 self._suspended.pop(file_key, None)
             token = object()
             self._active[token] = _Permit(
                 account_id, None if borrow else peer_id, file_key, scheduled_monitor,
-                peer_id if borrow else None, extra,
+                peer_id if borrow else None, extra, tdln_session,
             )
             return token
 
@@ -327,7 +344,8 @@ class SlotCoordinator:
             if (self.ordinary_capacity(account_id, workers)
                     or self.scheduled_lane_removed(account_id, workers)
                     or self.base_in_use(account_id) >= min(workers, self.account_limit(account_id, workers))
-                    or not self.file_available(key, resuming=account_id)):
+                    or not self.file_available(key, resuming=account_id)
+                    or not self.tdln_available(held.tdln_session)):
                 return None
             token = object()
             self._active[token] = self._suspended.pop(key)

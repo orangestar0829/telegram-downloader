@@ -498,6 +498,6 @@ CHUNK_CONCURRENCY 默认 1，设置为 2/4/8 后对不小于 16 MiB 的 Telegram
 
 命令行：python -m tgdl download -c GROUP_ID --concurrency 3 --chunk-concurrency 4 --retries 2
 
-### 可选：定时视频 tdln 后端（实验）
+### 可选：定时下载 tdln 后端（实验）
 
-默认仍用 Telethon。若要试验使用独立安装的 tdln 下载定时队列中的视频，见 [开启和验收说明](docs/tdln-backend.md)。实时下载不会切换。
+默认仍用 Telethon。若要试验使用独立安装的 tdln 下载定时队列中的媒体，见 [开启和验收说明](docs/tdln-backend.md)。实时下载不会切换。

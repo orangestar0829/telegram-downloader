@@ -36,6 +36,7 @@ from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
+from tgdl.tdln_backend import scheduled_session, session_key
 
 
 
@@ -308,7 +309,7 @@ class AccountMonitorRuntime:
         settings: Any, limiter: SharedSpeedLimiter, retries: int, chunks: int,
         claim_token: str, *, on_claim_committed: Callable[[], None] | None = None,
         on_unreadable: Callable[[PendingMedia, UnreadableRetry], None] | None = None,
-        pause: MonitorPause | None = None,
+        pause: MonitorPause | None = None, use_tdln: bool = False,
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
@@ -384,8 +385,7 @@ class AccountMonitorRuntime:
                 ),
                 monitor_flow=flow,
                 **({"scheduled_tdln_settings": settings}
-                   if not realtime and getattr(settings, "tdln_executable", None)
-                   and not (alternate and history.is_realtime_media(peer, mid)) else {}),
+                   if use_tdln else {}),
             )
             if stats.media_timeout:
                 # Keep the observed timeout if metadata recheck raises or is cancelled.
@@ -509,10 +509,11 @@ class AccountMonitorRuntime:
                 settings, download_dir=storage[0], temp_download_dir=storage[1],
             )
             key = (job.peer_id, job.message_id)
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
             slot = slots.acquire(
                 account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
-                realtime_item=item if realtime else None,
+                realtime_item=item if realtime else None, tdln_session=tdln_session,
             )
             if slot is None:
                 return False
@@ -527,7 +528,7 @@ class AccountMonitorRuntime:
                     task = asyncio.create_task(self._transfer(
                         history, item, job, transfer_settings, limiter, retries, chunks, token,
                         on_claim_committed=lambda: committed.add(token),
-                        on_unreadable=unreadable_log.add, pause=pause,
+                        on_unreadable=unreadable_log.add, pause=pause, use_tdln=tdln_session is not None,
                     ))
                     active[key] = (task, item["target"], time.monotonic(), token)
                     slots.file_tasks.track(key, account_id, task)
@@ -554,6 +555,7 @@ class AccountMonitorRuntime:
 
         recovery = LocalPublicationRecovery()
         try:
+            monitor_tdln_session = await session_key(settings)
             while not self.stop_event.is_set() or active:
                 if not self.stop_event.is_set():
                     recovery.kick(history, self.log)
@@ -812,6 +814,8 @@ class AccountMonitorRuntime:
                                 key = (job.peer_id, job.message_id)
                                 if key not in active and slots.available(
                                     account_id, file_cap, file_key=key,
+                                ) and slots.tdln_available(
+                                    scheduled_session(monitor_tdln_session, history, key)
                                 ):
                                     ordinary_candidates.append((item, job))
                                     break

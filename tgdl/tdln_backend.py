@@ -72,6 +72,33 @@ def _environment(settings, state: Path) -> dict[str, str]:
     return env
 
 
+def _state_directory(settings) -> Path:
+    return settings.tdln_data_dir or settings.session_path.parent / "tdln"
+
+
+async def session_key(settings) -> tuple[object | None, str] | None:
+    """Identify the physical store without stalling the real-time dispatcher."""
+    if not getattr(settings, "tdln_executable", None):
+        return None
+    path = _state_directory(settings)
+    try:
+        info = await asyncio.wait_for(asyncio.to_thread(path.stat), 0.25)
+        if info.st_ino:
+            return (info.st_dev, info.st_ino), settings.tdln_namespace
+    except (OSError, TimeoutError):
+        pass
+    # A missing or temporarily inaccessible store has no reliable identity.
+    # Be conservative until the next monitor start, rather than using its alias.
+    return None, settings.tdln_namespace
+
+
+def scheduled_session(session, history, key):
+    if session is not None and not (
+        history.is_media_alternate(*key) and history.is_realtime_media(*key)
+    ):
+        return session
+    return None
+
 def _check_dir(path: Path) -> None:
     if not path.is_dir() or is_link_or_reparse_point(path):
         raise TdlnError("tdln 暂存或会话目录不能是链接")
@@ -294,7 +321,7 @@ class TdlnMedia:
 
     @property
     def state(self) -> Path:
-        return self.settings.tdln_data_dir or self.settings.session_path.parent / "tdln"
+        return _state_directory(self.settings)
 
     def _read_receipt(self) -> int | None:
         if not self.receipt.exists():
