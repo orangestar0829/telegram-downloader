@@ -95,14 +95,14 @@ else:
     return calls, parents
 
 
-def run_download(history, client, msg, target, settings, flow, account="default"):
+def run_download(history, client, msg, target, settings, flow, account="default", retries=0):
     history.enqueue_media([PendingMedia(PEER, MID, "source", "video", "channel", "file")])
     token = history.try_claim(account, PEER, MID)
     assert token is not None
     stats = downloader.DownloadStats()
     try:
         path = asyncio.run(downloader._download_with_retry(
-            client, msg, target, "file", stats, skip_existing=True, retries=0,
+            client, msg, target, "file", stats, skip_existing=True, retries=retries,
             history=history, peer_id=PEER, account_id=account, claim_token=token,
             monitor_flow=flow, scheduled_video_settings=settings,
         ))
@@ -287,3 +287,77 @@ def test_result_rejects_different_file_with_same_name_and_size(tmp_path):
     output = {"completed": [{"destination": str(other), "total_bytes": len(DATA), "resumed_bytes": 0}]}
     with pytest.raises(tdln.TdlnError, match="完成记录"):
         tdln._result_path(output, expected, len(DATA))
+
+
+def test_reuse_existing_tdln_namespace_without_copying_session(monkeypatch, tmp_path):
+    settings, flow, msg, _ = fixture(tmp_path)
+    state = tmp_path / "既有 tdln 数据"
+    state.mkdir()
+    job = tdln.select_tdln_video(
+        replace(settings, tdln_data_dir=state, tdln_namespace="saved-account"),
+        msg, PEER, "secondary", tmp_path / "channel" / "videos", len(DATA), ".mp4", flow,
+    )
+    invocations = []
+
+    async def child(exe, args, env, **kwargs):
+        assert env["TDLN_DATA_DIR"] == str(state)
+        invocations.append(args)
+        if "account" in args:
+            return True, [{"namespace": "default", "user_id": USER + 1},
+                          {"namespace": "saved-account", "user_id": USER}]
+        assert args[args.index("-n") + 1] == "saved-account"
+        job.payload.write_bytes(DATA)
+        return True, {"completed": [{"destination": str(job.payload), "total_bytes": len(DATA),
+                                     "resumed_bytes": 0}]}
+
+    monkeypatch.setattr(tdln, "_run", child)
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, stats = run_download(history, Client(), msg, job.dest, job.settings, flow, "secondary")
+        assert path.read_bytes() == DATA and stats.saved == 1
+    assert len(invocations) == 2
+    assert not list(state.iterdir())  # The wrapper never imports or copies a session.
+
+
+def test_default_namespace_match_does_not_authorize_selected_wrong_namespace(monkeypatch, tmp_path):
+    settings, flow, msg, job = fixture(tmp_path)
+
+    checks = []
+
+    async def child(exe, args, env, **kwargs):
+        assert "account" in args
+        checks.append(args)
+        return True, [{"namespace": "default", "user_id": USER},
+                      {"namespace": "other", "user_id": USER + 1}]
+
+    monkeypatch.setattr(tdln, "_run", child)
+    with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+        path, stats = run_download(
+            history, Client(), msg, job.dest, replace(settings, tdln_namespace="other"), flow, retries=2,
+        )
+        assert path is None and stats.failed == 1 and not history.contains(PEER, MID)
+        assert stats.backend_setup_error and len(checks) == 1
+
+
+def test_gui_tdln_config_is_partial_and_scoped_to_selected_account(tmp_path):
+    from tgdl.config import read_env_values
+    from tgdl.gui import _App
+
+    secondary = tmp_path / "secondary.env"
+    secondary.write_text("# keep\nTELEGRAM_API_ID=1\nTELEGRAM_API_HASH=fake\n", encoding="utf8")
+    exe = Path(sys.executable)
+    warnings = []
+    app = SimpleNamespace(messagebox=SimpleNamespace(
+        showwarning=lambda *args, **kwargs: warnings.append(args),
+    ))
+    values = {"tdln_executable": str(exe), "tdln_data_dir": str(tmp_path),
+              "tdln_namespace": " account-2 "}
+    assert _App._save_tdln_settings(app, secondary, values, None)
+    assert not warnings
+    loaded = load_settings(env_path=secondary)
+    assert loaded.tdln_executable == exe and loaded.tdln_data_dir == tmp_path
+    assert loaded.tdln_namespace == "account-2"
+    assert secondary.read_text(encoding="utf8").startswith("# keep\n")
+    assert read_env_values(secondary)["tdln_namespace"] == "account-2"
+    old = secondary.read_bytes()
+    assert not _App._save_tdln_settings(app, secondary, {**values, "tdln_namespace": "../other"}, None)
+    assert warnings and secondary.read_bytes() == old

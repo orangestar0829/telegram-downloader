@@ -638,6 +638,7 @@ class DownloadStats:
         self.skipped = 0
         self.failed = 0
         self.media_timeout = False
+        self.backend_setup_error = False
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -1644,6 +1645,15 @@ async def _download_with_retry(
                 # threshold. Don't turn a monitor wait into a short file retry.
                 report("限流等待")
                 raise
+            if scheduled_video_settings is not None:
+                from tgdl.tdln_backend import TdlnSetupError
+
+                if isinstance(exc, TdlnSetupError):
+                    stats.backend_setup_error = True
+                    stats.failed += 1
+                    report("tdln 配置或登录异常")
+                    print(f"[tdln] 消息 {message.id} 未下载：{exc}")
+                    return None
             # Do not keep a slot through multiple long local idle deadlines.
             if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)

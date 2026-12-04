@@ -25,6 +25,10 @@ class TdlnError(RuntimeError):
     """Safe to report without exposing child output, credentials or arguments."""
 
 
+class TdlnSetupError(TdlnError):
+    """A launcher, CLI configuration or login error that cannot heal in seconds."""
+
+
 class TdlnControlsChanged(TdlnError):
     """The running account requires the native speed controller."""
 
@@ -112,7 +116,7 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
                 reap_task.exception()
         raise
     except OSError:
-        raise TdlnError("无法启动配置的 tdln 可执行文件") from None
+        raise TdlnSetupError("无法启动配置的 tdln 可执行文件") from None
 
     async def collect():
         assert proc.stdout is not None
@@ -134,6 +138,10 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
                 raise TdlnError("tdln 执行超时")
             await asyncio.wait({reader}, timeout=min(remaining, 0.1))
         returncode, output = reader.result()
+        if returncode == 2:
+            raise TdlnSetupError("tdln 拒绝命令或配置，请确认使用兼容的 tdln 版本（退出码 2）")
+        if returncode == 3:
+            raise TdlnSetupError("tdln 登录已失效，请重新登录对应账号（退出码 3）")
         if returncode:
             raise TdlnError(f"tdln 未完成下载或登录检查（退出码 {returncode}）")
         try:
@@ -233,6 +241,8 @@ class TdlnVideo:
         for directory in (self.directory.parent, self.directory):
             directory.mkdir(mode=0o700, exist_ok=True)
             _check_dir(directory)
+        if not self.state.exists():
+            raise TdlnSetupError("tdln 数据目录不存在，请选择已有会话目录或先登录 tdln")
         _check_dir(self.state.parent)
         _check_dir(self.state)
         # Never let tdln attach to replacement files inside our managed stage.
@@ -242,7 +252,7 @@ class TdlnVideo:
 
     @property
     def state(self) -> Path:
-        return self.settings.session_path.parent / "tdln"
+        return self.settings.tdln_data_dir or self.settings.session_path.parent / "tdln"
 
     def _read_receipt(self) -> bool:
         if not self.receipt.exists():
@@ -290,6 +300,7 @@ class TdlnVideo:
         exe = self.settings.tdln_executable
         env = _environment(self.settings, self.state)
         pause = flow.pause
+        namespace = self.settings.tdln_namespace
 
         def controlled():
             return flow.limiter.bytes_per_second > 0 or bool(
@@ -305,10 +316,10 @@ class TdlnVideo:
             me = await client.get_me()
             _, accounts = await _run(exe, ("--json", "account", "ls"), env, timeout=20)
             if not getattr(me, "id", None) or not isinstance(accounts, list) or not any(
-                isinstance(item, dict) and item.get("namespace") == "default"
+                isinstance(item, dict) and item.get("namespace") == namespace
                 and item.get("user_id") == me.id for item in accounts
             ):
-                raise TdlnError("tdln 的 default 会话未登录同一 Telegram 账号")
+                raise TdlnSetupError("所选 tdln 账号未登记，或与桌面版当前 Telegram 账号不一致")
             await pause.checkpoint()
             if controlled():
                 raise TdlnControlsChanged("账号启用了原生限速")
@@ -318,7 +329,7 @@ class TdlnVideo:
                 return self.payload, self.document.size
 
             workers = str(max(1, min(8, int(flow.chunks()))))
-            args = ("--json", "-n", "default", "-t", workers, "--pool", workers, "-l", "1",
+            args = ("--json", "-n", namespace, "-t", workers, "--pool", workers, "-l", "1",
                     "dl", "-u", f"https://t.me/c/{self.peer}/{self.mid}",
                     "-d", str(self.directory), "--template", self.payload.name,
                     "--continue", "--overwrite",

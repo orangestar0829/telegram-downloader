@@ -44,6 +44,7 @@ from tgdl.config import (
     default_download_dir,
     load_settings,
     parse_monitor_auto_throttle,
+    parse_tdln_config,
     read_env_values,
     resolve_api_credentials,
     update_env,
@@ -1635,7 +1636,7 @@ class _App:
                             unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
                             media_timeout = not unreadable_reply
                         if stats.failed:
-                            cooldown = 60
+                            cooldown = 300 if stats.backend_setup_error else 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
                             cooldown = 300
                     except asyncio.CancelledError:
@@ -2365,6 +2366,72 @@ class _App:
         frame.columnconfigure(2, weight=1)
         return frame
 
+    def _save_tdln_settings(self, path, values, parent) -> bool:
+        try:
+            exe, data, namespace = parse_tdln_config(
+                values["tdln_executable"], values["tdln_data_dir"], values["tdln_namespace"],
+            )
+            if exe is not None and not exe.is_file():
+                raise ValueError("找不到 tdln 程序，请选择已解压的 tdln.exe。")
+            if exe is not None and data is not None and not data.is_dir():
+                raise ValueError("找不到 tdln 数据目录，请选择已有的目录。")
+            update_env({**values, "tdln_namespace": namespace}, path, partial=True)
+        except (ValueError, OSError) as exc:
+            self.messagebox.showwarning("tdln 下载内核", f"未保存：{exc}", parent=parent)
+            return False
+        return True
+
+    def _open_tdln_settings(self):
+        from tkinter import filedialog
+
+        account = self._selected_view_account()
+        path = self._account_registry.env_path(account)
+        try:
+            saved = read_env_values(path)
+        except (ValueError, OSError) as exc:
+            self.messagebox.showwarning("tdln 下载内核", f"无法读取当前账号设置：{exc}")
+            return
+        win = self.tk.Toplevel(self.root)
+        win.withdraw()
+        win.transient(self.root)
+        win.title(f"tdln 下载内核：{account_identity.label(account)}")
+        ttk = self.ttk
+        pad = {"padx": 8, "pady": 6}
+        draft = {}
+
+        def pick(key):
+            if key == "tdln_executable":
+                chosen = filedialog.askopenfilename(
+                    parent=win, title="选择 tdln 程序",
+                    filetypes=[("tdln.exe", "tdln.exe"), ("所有文件", "*")],
+                )
+            else:
+                chosen = filedialog.askdirectory(parent=win, title="选择已有 tdln 数据目录")
+            if chosen:
+                draft[key].set(chosen)
+
+        def save():
+            if self._save_tdln_settings(path, {key: var.get().strip() for key, var in draft.items()}, win):
+                self.messagebox.showinfo("tdln 下载内核", "已保存当前账号设置。请重启应用后使用。", parent=win)
+                win.destroy()
+
+        win.columnconfigure(1, weight=1)
+        for row, key, label in (
+            (0, "tdln_executable", "tdln 程序"),
+            (1, "tdln_data_dir", "已有 tdln 数据目录"),
+            (2, "tdln_namespace", "tdln 账号名"),
+        ):
+            draft[key] = self.tk.StringVar(master=win, value=saved[key])
+            ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
+            ttk.Entry(win, textvariable=draft[key], width=38).grid(row=row, column=1, sticky="ew", **pad)
+            if row < 2:
+                ttk.Button(win, text="选择", command=lambda k=key: pick(k)).grid(row=row, column=2, **pad)
+        ttk.Label(win, text="仅用于定时视频。程序留空，或启用限速、自动降速、SSD 缓存时，使用原内核。",
+                  wraplength=440).grid(row=3, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(win, text="保存", command=save).grid(row=4, column=2, sticky="e", **pad)
+        self._show_centered_settings(win)
+        win.grab_set()
+
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
@@ -2396,6 +2463,9 @@ class _App:
             frame, text="保存后监控下载逐步使用新设置；已开始的手动任务不受影响。",
             foreground="#555",
         ).grid(row=5, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(frame, text="tdln 内核设置…", command=self._open_tdln_settings).grid(
+            row=6, column=0, columnspan=2, sticky="w", **pad,
+        )
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame

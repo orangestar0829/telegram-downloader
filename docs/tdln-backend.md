@@ -4,10 +4,14 @@
 
 ## 开启与关闭
 
-1. 自行从 [tdl-next 官方发布页](https://github.com/beautifulrem/tdl-next/releases) 安装、核对并记录所用版本，将 `TGDL_TDLN_EXE='C:\Tools\tdln.exe'` 写入要试验的账号的 `.env`。使用可执行文件绝对路径；不从 PATH 查找。
-2. 在 PowerShell 中设置 `$env:TDLN_DATA_DIR = 'C:\实际数据目录\accounts\default\tdln'`，用 `& 'C:\Tools\tdln.exe' -n default login -T qr` 独立登录同一个 Telegram 账号。额外账号将路径中的 `default` 换成其内部 ID，tdln 命名空间仍为 `default`。以现有 Telethon 会话文件旁的 `tdln` 子目录为准。登录时如需代理，手动使用对应账号代理；运行时应用传入该账号代理，不沿用系统或进程的代理设置，也不把代理密码放到命令行。
-3. 重启应用（也可先正常退出测试版），用单个受控频道试验。程序执行下载前会核对 tdln 已登记的用户 ID 和 Telethon 用户 ID，错账号不下载。两套客户端分别保有自己的会话；切勿复制或分享登录文件。
-4. 要切回，移除该账号的 `TGDL_TDLN_EXE` 并重启。已有下载历史不变。试验不支持 tdln 使用本应用的 SSD 缓存、固定限速和自动限速：启用这些选项的任务走原 Telethon；在传输中开启限速，停止 tdln，后续重试按原限速执行。
+1. 从 [tdl-next 官方发布页](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.6) 安装并核对 v0.1.6。在桌面版选中账号，进入「下载设置 → tdln 下载内核（定时视频）」选择 tdln 程序。
+2. 如果已有 tdln 登录，选择该登录实际使用的 **tdln 数据目录**，并填写 `tdln --json account ls` 显示的 `namespace`（通常为 `default`）。不导入、不复制凭据，也不用再次扫码。目录和账号名可以按桌面账号分别保存；若其他程序仍在使用同一份 tdln 会话，不要同时用它下载同一个文件。
+3. 没有 tdln 登录时，可以把数据目录和账号名留空。在 PowerShell 中设置 `$env:TDLN_DATA_DIR = 'C:\实际数据目录\accounts\default\tdln'`，用 `& 'C:\Tools\tdln.exe' -n default login -T qr` 登录同一个 Telegram 账号。副账号用其实际会话所在目录下的 `tdln` 子目录。TDLN 仍使用自己的登录格式，不把 Telethon 会话转换或复制过去。登录时如需代理，手动使用对应账号代理；传输时桌面版使用该账号自己的代理。
+4. 保存内核设置，重启应用，先在单个受控频道测试。每次传输前，桌面版核对所选命名空间的 Telegram 用户 ID；错账号不会启动传输。配置或登录异常会显示原因，不会立即连试三次。要切回原内核，清空 tdln 程序一栏、保存并重启；已有下载历史不变。
+
+也可以在账号的 `.env` 中设置 `TGDL_TDLN_EXE`、`TGDL_TDLN_DATA`、`TGDL_TDLN_NAMESPACE`。两条路径使用绝对路径。
+
+**限速和缓存优先。** v0.1.6 的 CLI 不能接入本应用的账号总限速、自动降速和 SSD 缓存额度。启用了任意一项的账号仍使用 Telethon，不会静默取消限速或改写磁盘路径。想在受控频道实测 tdln，应仅对试用账号设「监控总限速 = 0」、关闭自动降速、清空 SSD 缓存目录再重启。不要为了试包直接改正在生产下载的设置。
 
 ## 续传、取消与验证
 

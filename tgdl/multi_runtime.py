@@ -393,7 +393,7 @@ class AccountMonitorRuntime:
                 unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
                 media_timeout = not unreadable_reply
             if stats.failed and not stats.media_timeout:
-                cooldown = 60
+                cooldown = 300 if stats.backend_setup_error else 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
                 cooldown = 300

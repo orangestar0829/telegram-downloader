@@ -35,6 +35,8 @@ _ENV_KEYS = {
     "REALTIME_EXTRA_SLOTS": "realtime_extra_slots",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
     "TGDL_TDLN_EXE": "tdln_executable",
+    "TGDL_TDLN_DATA": "tdln_data_dir",
+    "TGDL_TDLN_NAMESPACE": "tdln_namespace",
 }
 
 
@@ -71,6 +73,23 @@ class Settings:
     session_path: Path | None = None
     monitor_auto_throttle: bool = False
     tdln_executable: Path | None = None
+    tdln_data_dir: Path | None = None
+    tdln_namespace: str = "default"
+
+
+def parse_tdln_config(exe: str, data: str, namespace: str) -> tuple[Path | None, Path | None, str]:
+    def absolute(raw: str, label: str) -> Path | None:
+        if not raw.strip():
+            return None
+        path = Path(raw.strip()).expanduser()
+        if not path.is_absolute() or "\x00" in raw:
+            raise TGDLInputError(f"{label} 必须是绝对路径。")
+        return path
+
+    namespace = namespace.strip() or "default"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", namespace) or ".." in namespace:
+        raise TGDLInputError("tdln 账号名格式无效；请填写 account ls 中的 namespace。")
+    return absolute(exe, "tdln 程序"), absolute(data, "tdln 数据目录"), namespace
 
 
 def default_download_dir() -> Path:
@@ -147,6 +166,7 @@ def read_env_values(path: Path | None = None, *, include_process: bool = True) -
         "media_concurrency": "3", "media_retries": "2",
         "chunk_concurrency": "1", "media_speed_kib": "0",
         "monitor_auto_throttle": "0", "realtime_extra_slots": "3",
+        "tdln_executable": "", "tdln_data_dir": "", "tdln_namespace": "default",
     }
     source_path = Path(path) if path is not None else ENV_PATH
     source = _account_env(source_path) if include_process else _file_env(source_path)
@@ -299,10 +319,9 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         raise TGDLInputError("SOCKS5_PORT requires SOCKS5_HOST.")
     proxy_port = _bounded_int(raw_port or "1080", "SOCKS5_PORT", 1, 65535) if host else None
 
-    tdln_raw = raw("TGDL_TDLN_EXE", "")
-    tdln_executable = Path(tdln_raw).expanduser() if tdln_raw else None
-    if tdln_executable is not None and not tdln_executable.is_absolute():
-        raise TGDLInputError("TGDL_TDLN_EXE 必须是 tdln 可执行文件的绝对路径。")
+    tdln_executable, tdln_data_dir, tdln_namespace = parse_tdln_config(
+        raw("TGDL_TDLN_EXE", ""), raw("TGDL_TDLN_DATA", ""), raw("TGDL_TDLN_NAMESPACE", ""),
+    )
 
     return Settings(
         api_id=api_id,
@@ -329,6 +348,8 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         session_path=session_path if session_path is not None else SESSION_PATH,
         monitor_auto_throttle=parse_monitor_auto_throttle(raw("MONITOR_AUTO_THROTTLE")),
         tdln_executable=tdln_executable,
+        tdln_data_dir=tdln_data_dir,
+        tdln_namespace=tdln_namespace,
     )
 
 
