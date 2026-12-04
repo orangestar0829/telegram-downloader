@@ -1,0 +1,50 @@
+name: PR 7 Windows portable preview
+on:
+  push:
+    branches: [build/pr7-win-948d793]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 948d79304300d3d8c3bdf39ed0c1a40b0b9d1a54
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source and install
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '948d79304300d3d8c3bdf39ed0c1a40b0b9d1a54') { throw 'Unexpected source revision' }
+          python -m pip install -r requirements.txt pyinstaller pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Windows offline tests
+        run: python -m pytest -q
+      - name: Build and package portable
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = 'dist/TelegramDownloader'
+          if (!(Test-Path "$root/TelegramDownloader.exe")) { throw 'Missing executable' }
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value 'Keep your existing data/ and back it up before upgrading.'
+          Set-Content -Path "$root/SOURCE_COMMIT.txt" -Value '948d79304300d3d8c3bdf39ed0c1a40b0b9d1a54'
+          $zip = 'TelegramDownloader-pr7-948d793-portable-win64.zip'
+          Compress-Archive -Path "$root/*" -DestinationPath $zip -Force
+          $digest = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -Path SHA256SUMS.txt -Value "$digest  $zip"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "SHA256: $digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TelegramDownloader-pr7-948d793-win64
+          path: |
+            TelegramDownloader-pr7-948d793-portable-win64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
