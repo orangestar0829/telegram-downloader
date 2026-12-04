@@ -27,3 +27,29 @@ jobs:
       - name: Exercise tdln subprocess and publication paths
         run: python -m pytest -q tests/test_tdln_backend.py
       - run: python -m pytest -q
+      - name: Build Windows portable preview
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --noconfirm packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = "dist/TelegramDownloader"
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value "Preserve your original data directory when upgrading. tdln.exe and Telegram credentials are not included."
+          $short = $env:GITHUB_SHA.Substring(0, 12)
+          $zip = "TelegramDownloader-pr5-$short-portable-win64.zip"
+          Compress-Archive -Path $root -DestinationPath $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - name: Upload Windows portable preview
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramDownloader-pr5-win64
+          path: |
+            TelegramDownloader-pr5-*-portable-win64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
