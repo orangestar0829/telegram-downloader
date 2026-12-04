@@ -590,20 +590,8 @@ class _App:
 
         logframe = ttk.LabelFrame(log_panel, text="日志和实时进度（拖动上方分隔线调整高度）")
         logframe.pack(fill="both", expand=True, **pad)
-        progress_frame = ttk.LabelFrame(logframe, text="当前下载进度（实时）")
+        progress_frame = self._build_progress_panel(logframe)
         progress_frame.pack(fill="x", padx=4, pady=(4, 2))
-        self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
-        progress_toolbar = ttk.Frame(progress_frame)
-        progress_toolbar.pack(fill="x", padx=5, pady=(2, 0))
-        ttk.Label(progress_toolbar, textvariable=self.progress_summary).pack(side="left")
-        for title, action in (
-            ("暂停此文件", "paused"), ("继续此文件", "resume"), ("取消并停止重试", "cancelled"),
-        ):
-            ttk.Button(progress_toolbar, text=title, command=lambda op=action: self._control_monitor_file(op)).pack(
-                side="left", padx=(4, 0),
-            )
-        self.progress_tree = self._build_progress_table(progress_frame)
-        self.progress_tree.pack(fill="x", padx=5, pady=(1, 4))
         toolbar = ttk.Frame(logframe)
         toolbar.pack(fill="x", padx=4, pady=(4, 0))
         self.log_tabs = ttk.Notebook(logframe)
@@ -707,9 +695,27 @@ class _App:
         self.root.bind("<FocusIn>", ensure_focused_control_visible, add="+")
         return page, content
 
+    def _build_progress_panel(self, parent):
+        ttk = self.ttk
+        frame = ttk.LabelFrame(parent, text="当前下载进度（实时）")
+        self.progress_summary = self.tk.StringVar(value="当前没有正在下载的文件")
+        ttk.Label(frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
+        table = ttk.Frame(frame)
+        table.pack(fill="x", padx=5, pady=(1, 2))
+        self.progress_tree = self._build_progress_table(table)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.progress_tree.yview)
+        self.progress_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.progress_tree.pack(side="left", fill="x", expand=True)
+        self.progress_tree.bind("<<TreeviewSelect>>", self._refresh_progress_actions)
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x", padx=5, pady=(0, 4))
+        self._build_progress_actions(controls)
+        return frame
+
     def _build_progress_table(self, parent):
         cols = ("file", "progress", "speed", "status")
-        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="none")
+        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="browse")
         for column, title, width in (
             ("file", "群组 / 文件", 270),
             ("progress", "下载进度", 240),
@@ -720,6 +726,39 @@ class _App:
             # Tk redistributes a dragged divider's width into stretchable columns on its right.
             tree.column(column, width=width, stretch=True)
         return tree
+
+    def _build_progress_actions(self, parent):
+        self._progress_actions = {}
+        for title, action in (("暂停", "paused"), ("继续", "resume"), ("取消", "cancelled")):
+            button = self.ttk.Button(
+                parent, text=title, state="disabled",
+                command=lambda op=action: self._control_monitor_file(op),
+            )
+            button.pack(side="left", padx=(4, 0))
+            self._progress_actions[action] = button
+
+    def _refresh_progress_actions(self, _event=None):
+        buttons = getattr(self, "_progress_actions", None)
+        if not buttons:
+            return
+        allowed = set()
+        selected = self.progress_tree.selection()
+        if len(selected) == 1 and not getattr(self, "_closing", False):
+            row = selected[0]
+            owner, key = self._monitor_file_key(row)
+            entry = self._progress_entries.get(row)
+            if key is not None and entry is not None and owner == self._selected_view_account():
+                tasks = self._slots.file_tasks
+                held = getattr(self, "_manual_file_status", {}).get(key)
+                if held:
+                    if not tasks.running(key):
+                        allowed.add("resume")
+                        if held == "paused":
+                            allowed.add("cancelled")
+                elif entry["status"] not in _TERMINAL_PROGRESS and tasks.running(key, owner):
+                    allowed.update(("paused", "cancelled"))
+        for action, button in buttons.items():
+            button.state(("!disabled" if action in allowed else "disabled",))
 
     def _reserve_log_space(self, progress_frame, toolbar) -> None:
         if not self.main_split.winfo_exists():
@@ -934,6 +973,7 @@ class _App:
         except sqlite3.Error:
             self.messagebox.showwarning("单文件控制", "下载记录忙，请稍后再试。", parent=self.root)
             return
+        self._refresh_progress_actions()
         self._wake_file_control()
         self._log_account(owner, f"[单文件控制] 消息 {key[1]}：{outcome}")
 
@@ -3034,9 +3074,9 @@ class _App:
             if held in ("paused", "cancelled"):
                 draining = self._slots.file_tasks.running(file_key)
                 if held == "paused":
-                    display_status = "正在暂停此文件" if draining else "已暂停"
+                    display_status = "暂停中" if draining else "已暂停"
                 else:
-                    display_status = "正在取消此文件" if draining else "已取消"
+                    display_status = "取消中" if draining else "已取消"
             elif display_status not in _TERMINAL_PROGRESS:
                 display_status = next(
                     (status for prefix, status in states.items() if key.startswith(prefix)),
@@ -3066,6 +3106,7 @@ class _App:
                 running.append(entry)
                 if fresh_speed:
                     total_speed += entry["speed"]
+        self._refresh_progress_actions()
         self.progress_summary.set(
             f"正在下载 {len(running)} 个文件"
             + (f"，已暂停 {len(paused)} 个" if paused else "")
