@@ -428,3 +428,59 @@ def test_view_account_refresh_only_locks_incompatible_widgets():
         assert speed.options["state"] == throttle.options["state"] == state
     assert "仅定时视频" in status.options["text"]
     assert chunks.options == {}
+
+
+def test_confirmed_tdln_enable_suspends_and_then_restores_exact_account_values(tmp_path):
+    from tgdl.config import read_env_values, tdln_controls_locked, update_env
+    from tgdl.gui import _App
+
+    env = tmp_path / "selected.env"
+    other = tmp_path / "other.env"
+    cache = str(tmp_path / "SSD 临时缓存")
+    original = {"media_speed_kib": "4096", "monitor_auto_throttle": "yes", "temp_download_dir": cache}
+    update_env({"api_id": "1", "api_hash": "fake", **original}, env, partial=True)
+    update_env({"media_speed_kib": "2048"}, other, partial=True)
+    states, widget = [], {}
+    def var(key):
+        return SimpleNamespace(set=lambda value: widget.update({key: value}))
+    app = SimpleNamespace(
+        _selected_view_account=lambda: "selected",
+        messagebox=SimpleNamespace(showwarning=lambda *args, **kwargs: pytest.fail(str(args))),
+        _refresh_tdln_controls=lambda values: states.append(tdln_controls_locked(values)),
+        media_speed_kib_var=var("speed"), monitor_auto_throttle_var=var("auto"),
+        temp_download_dir_var=var("cache"),
+    )
+    draft = {"tdln_enabled": "1", "tdln_executable": sys.executable,
+             "tdln_data_dir": str(tmp_path), "tdln_namespace": "matching"}
+    assert _App._save_tdln_settings(app, env, draft, None, confirmed_controls=True)
+    active = load_settings(env_path=env)
+    assert active.tdln_executable == Path(sys.executable)
+    assert not active.monitor_auto_throttle and active.media_speed_kib == 0 and active.temp_download_dir is None
+    assert widget == {"speed": "0", "auto": False, "cache": ""}
+    assert states == [True] and app._tdln_restart_pending == {"selected"}
+
+    # Editing the engine path/namespace again must not overwrite the original preset with zero.
+    assert _App._save_tdln_settings(app, env, draft, None)
+    enabled = read_env_values(env)
+    assert enabled["tdln_previous_speed"] == "4096" and enabled["tdln_previous_cache"] == cache
+
+    assert _App._save_tdln_settings(app, env, {**draft, "tdln_enabled": "0"}, None)
+    restored = read_env_values(env)
+    assert {key: restored[key] for key in original} == original
+    assert restored["tdln_controls_saved"] == "0" and not restored["tdln_previous_cache"]
+    assert load_settings(env_path=env).tdln_executable is None
+    assert states == [True, True, False]
+    assert widget == {"speed": "4096", "auto": True, "cache": cache}
+    assert read_env_values(other)["media_speed_kib"] == "2048"
+    assert restored["tdln_namespace"] == "matching"
+
+
+def test_pending_tdln_settings_prevent_starting_monitor_until_restart():
+    from tgdl.gui import _App
+
+    notices = []
+    app = SimpleNamespace(_closing=False, _selected_view_account=lambda: "selected",
+                          _tdln_restart_pending={"selected"},
+                          messagebox=SimpleNamespace(showinfo=lambda title, message: notices.append(title)))
+    _App._monitor_start_stop(app)
+    assert notices == ["请先重启下载器"]

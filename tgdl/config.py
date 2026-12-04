@@ -35,6 +35,10 @@ _ENV_KEYS = {
     "REALTIME_EXTRA_SLOTS": "realtime_extra_slots",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
     "TGDL_TDLN_ENABLED": "tdln_enabled",
+    "TGDL_TDLN_CONTROLS_SAVED": "tdln_controls_saved",
+    "TGDL_TDLN_PREVIOUS_SPEED": "tdln_previous_speed",
+    "TGDL_TDLN_PREVIOUS_AUTO": "tdln_previous_auto",
+    "TGDL_TDLN_PREVIOUS_CACHE": "tdln_previous_cache",
     "TGDL_TDLN_EXE": "tdln_executable",
     "TGDL_TDLN_DATA": "tdln_data_dir",
     "TGDL_TDLN_NAMESPACE": "tdln_namespace",
@@ -102,6 +106,37 @@ def tdln_controls_locked(values: dict[str, str]) -> bool:
     return (tdln_requested(values.get("tdln_enabled", ""), values.get("tdln_executable", ""))
             and bool(values.get("tdln_executable", "").strip())
             and not tdln_control_conflicts(values))
+
+
+_TDLN_CONTROL_PRESET = (
+    ("media_speed_kib", "tdln_previous_speed", "0"),
+    ("monitor_auto_throttle", "tdln_previous_auto", "0"),
+    ("temp_download_dir", "tdln_previous_cache", ""),
+)
+
+
+def tdln_control_edits(saved: dict[str, str], *, enabled: bool, confirmed: bool) -> dict[str, str]:
+    """Apply or restore the account preset in the same atomic save as the engine switch."""
+    has_snapshot = saved.get("tdln_controls_saved") == "1"
+    if enabled:
+        conflicts = tdln_control_conflicts(saved)
+        if not conflicts:
+            return {}
+        if not confirmed:
+            raise TGDLInputError("请先确认暂停：" + "、".join(conflicts) + "。当前设置未更改。")
+        edits = {key: inactive for key, _backup, inactive in _TDLN_CONTROL_PRESET}
+        if not has_snapshot:
+            edits["tdln_controls_saved"] = "1"
+            for key, backup, inactive in _TDLN_CONTROL_PRESET:
+                edits[backup] = saved.get(key, inactive)
+        return edits
+    if not has_snapshot:
+        return {}
+    edits = {"tdln_controls_saved": "0"}
+    for key, backup, inactive in _TDLN_CONTROL_PRESET:
+        edits[key] = saved.get(backup, inactive)
+        edits[backup] = ""
+    return edits
 
 
 def parse_tdln_config(exe: str, data: str, namespace: str) -> tuple[Path | None, Path | None, str]:
@@ -194,6 +229,7 @@ def read_env_values(path: Path | None = None, *, include_process: bool = True) -
         "chunk_concurrency": "1", "media_speed_kib": "0",
         "monitor_auto_throttle": "0", "realtime_extra_slots": "3",
         "tdln_enabled": "", "tdln_executable": "", "tdln_data_dir": "", "tdln_namespace": "default",
+        "tdln_controls_saved": "", "tdln_previous_speed": "", "tdln_previous_auto": "", "tdln_previous_cache": "",
     }
     source_path = Path(path) if path is not None else ENV_PATH
     source = _account_env(source_path) if include_process else _file_env(source_path)

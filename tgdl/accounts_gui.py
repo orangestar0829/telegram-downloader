@@ -340,6 +340,9 @@ class AccountWindow:
         from tgdl.multi_runtime import AccountMonitorRuntime
         from tgdl.qr_gui import QrLoginWindow
         account_id = self._selected_id()
+        if account_id in getattr(self.app, "_tdln_restart_pending", ()):
+            self.app.messagebox.showinfo("请先重启下载器", "当前账号的下载内核设置重启后生效。", parent=self.win)
+            return
         if account_id == DEFAULT_ACCOUNT:
             self.app.messagebox.showinfo(
                 "原有账号", "请在主窗口登录并启动多频道监控", parent=self.win

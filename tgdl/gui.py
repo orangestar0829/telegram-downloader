@@ -46,6 +46,7 @@ from tgdl.config import (
     parse_monitor_auto_throttle,
     parse_tdln_config,
     tdln_control_conflicts,
+    tdln_control_edits,
     tdln_controls_locked,
     tdln_requested,
     read_env_values,
@@ -1173,6 +1174,9 @@ class _App:
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
+        if account_id in getattr(self, "_tdln_restart_pending", ()):
+            self.messagebox.showinfo("请先重启下载器", "当前账号的下载内核或保护设置已保存，重启后再启动监控。")
+            return
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
             if runtime is None or runtime.client is None or not runtime.status.startswith("已连接"):
@@ -2389,15 +2393,13 @@ class _App:
             label = "tdln：未启用，设置冲突：" + "、".join(conflicts)
         self._tdln_status.configure(text=label)
 
-    def _save_tdln_settings(self, path, values, parent) -> bool:
+    def _save_tdln_settings(self, path, values, parent, *, confirmed_controls=False) -> bool:
         try:
             saved = read_env_values(path)
             enabled = tdln_requested(values.get("tdln_enabled", ""), values["tdln_executable"])
             values = {**values, "tdln_enabled": "1" if enabled else "0"}
+            edits = tdln_control_edits(saved, enabled=enabled, confirmed=confirmed_controls)
             if enabled:
-                conflicts = tdln_control_conflicts(saved)
-                if conflicts:
-                    raise ValueError("请先关闭并保存：" + "、".join(conflicts) + "。当前设置未更改。")
                 exe, data, namespace = parse_tdln_config(
                     values["tdln_executable"], values["tdln_data_dir"], values["tdln_namespace"],
                 )
@@ -2406,11 +2408,18 @@ class _App:
                 if data is not None and not data.is_dir():
                     raise ValueError("找不到 tdln 数据目录，请选择已有的目录。")
                 values["tdln_namespace"] = namespace
-            update_env(values, path, partial=True)
+            update_env({**values, **edits}, path, partial=True)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("tdln 下载内核", f"未保存：{exc}", parent=parent)
             return False
-        self._refresh_tdln_controls({**saved, **values})
+        self._refresh_tdln_controls({**saved, **values, **edits})
+        if "media_speed_kib" in edits:
+            if not hasattr(self, "_tdln_restart_pending"):
+                self._tdln_restart_pending = set()
+            self._tdln_restart_pending.add(self._selected_view_account())
+            self.media_speed_kib_var.set(edits["media_speed_kib"])
+            self.monitor_auto_throttle_var.set(parse_monitor_auto_throttle(edits["monitor_auto_throttle"]))
+            self.temp_download_dir_var.set(edits["temp_download_dir"])
         return True
 
     def _open_tdln_settings(self):

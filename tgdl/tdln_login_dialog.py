@@ -85,10 +85,9 @@ class TdlnSetupDialog:
         for widget in self.editors:
             widget.configure(state="normal" if enabled else "disabled")
         conflicts = tdln_control_conflicts(self.saved) if enabled else ()
-        self.submit.configure(state="disabled" if conflicts else "normal",
-                              text="匹配并保存" if enabled else "保存")
+        self.submit.configure(state="normal", text="匹配并保存" if enabled else "保存")
         if conflicts:
-            note = "请先关闭并保存：" + "、".join(conflicts)
+            note = "启用后会暂时停用：" + "、".join(conflicts) + "。关闭 tdln 后自动恢复原值。"
         elif enabled:
             note = "按当前 Telegram 账号自动匹配。没有匹配会显示 tdln 登录二维码。"
             if self.saved["tdln_executable"] and self.saved["tdln_namespace"]:
@@ -103,15 +102,15 @@ class TdlnSetupDialog:
         draft = {key: var.get().strip() for key, var in self.fields.items()}
         draft["tdln_enabled"] = "1" if self.enabled.get() else "0"
         draft["tdln_namespace"] = self.saved["tdln_namespace"]
+        if self._monitor_busy():
+            self.hint.configure(text="请先停止当前账号的监控，等正在下载的文件结束，再切换内核。")
+            return
+        self.confirmed_controls = False
         if not self.enabled.get():
             self._save(draft)
             return
         try:
-            # The account settings window could have been open beforehand.
             self.saved = read_env_values(self.path)
-            if conflicts := tdln_control_conflicts(self.saved):
-                self._sync()
-                return
             exe, data, _ = parse_tdln_config(
                 draft["tdln_executable"], draft["tdln_data_dir"], "",
             )
@@ -123,6 +122,15 @@ class TdlnSetupDialog:
             self.app.messagebox.showwarning("tdln 下载内核", str(exc), parent=self.win)
             return
 
+        if conflicts := tdln_control_conflicts(self.saved):
+            self.confirmed_controls = self.app.messagebox.askyesno(
+                "启用 tdln",
+                "启用后，当前账号的总限速、自动降速和 SSD 缓存会暂停，包括仍走原内核的任务。"
+                "\n\n原值会保留，关闭 tdln 后自动恢复。继续匹配并启用？",
+                icon="warning", default="no", parent=self.win,
+            )
+            if not self.confirmed_controls:
+                return
         self.hint.configure(text="正在核对当前账号和已有 tdln 会话…")
         self.switch.configure(state="disabled")
         self.submit.configure(state="disabled")
@@ -241,11 +249,21 @@ class TdlnSetupDialog:
         else:
             self._save({**self.draft, "tdln_data_dir": str(state), "tdln_namespace": namespace})
 
+    def _monitor_busy(self):
+        if self.account == "default":
+            return (self.app._monitor_active or self.app._primary_monitor_draining()
+                    or bool(self.app._monitor_total_transfers))
+        runtime = self.app._extra_runtimes.get(self.account)
+        return runtime is not None and (runtime.monitoring or runtime.monitoring_draining or runtime.active_count)
+
     def _save(self, values):
         if self.app._selected_view_account() != self.account:
             self.hint.configure(text="当前桌面账号变了，未保存。请关闭并重新打开设置。")
             return
-        if self.app._save_tdln_settings(self.path, values, self.win):
+        if self._monitor_busy():
+            self.hint.configure(text="请先停止当前账号的监控，等正在下载的文件结束，再切换内核。")
+            return
+        if self.app._save_tdln_settings(self.path, values, self.win, confirmed_controls=self.confirmed_controls):
             self.app.messagebox.showinfo(
                 "tdln 下载内核", "已保存。请重启桌面下载器使内核设置生效。", parent=self.win,
             )
