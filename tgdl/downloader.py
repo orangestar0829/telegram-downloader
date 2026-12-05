@@ -24,6 +24,7 @@ from telethon.errors import (
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
+    FilerefUpgradeNeededError,
     FloodPremiumWaitError,
     FloodWaitError,
     UserAlreadyParticipantError,
@@ -180,6 +181,16 @@ def download_target(message: Message):
         if document is not None:
             return document
     return message
+
+
+def _download_media_identity(message: Message):
+    target = download_target(message)
+    media = getattr(target, "media", target)
+    if not isinstance(media, (Document, Photo)):
+        media = getattr(media, "document", None) or getattr(media, "photo", None)
+    if isinstance(media, (Document, Photo)):
+        return type(media), media.id, _media_variant(target)
+    return None
 
 
 def _selected_photo_size(photo: Photo):
@@ -1147,6 +1158,7 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    thread_reference: bool = False,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1326,11 +1338,15 @@ async def _download_one(
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
                     media = getattr(target, "media", target)
+                    # Passing a Message makes Telethon refresh an expired document
+                    # via get_messages(group, id). A viewer of a post's comments
+                    # may only read this reply through the original post thread.
+                    wire_target = media if thread_reference and isinstance(target, Message) else target
                     document = media if isinstance(media, Document) else getattr(media, "document", None)
                     photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
                     if not (isinstance(client, DiagnosticTelegramClient) and expected_suffix is not None
                             and isinstance(document if document is not None else photo, (Document, Photo))):
-                        return await client.download_media(target, file=file, progress_callback=callback)
+                        return await client.download_media(wire_target, file=file, progress_callback=callback)
 
                     sink = StreamWriter(Path(file), idle, on_restart=reset_monitored_progress)
                     if isinstance(photo, Photo) and isinstance(
@@ -1339,12 +1355,12 @@ async def _download_one(
                         # These variants are already inline with the message,
                         # and Telethon writes them synchronously. Fetch only
                         # this bounded inline payload in memory without pacing.
-                        cached = await client.download_media(target, file=bytes)
+                        cached = await client.download_media(wire_target, file=bytes)
                         if not cached:
                             return None
                         await sink.write(cached)
                     else:
-                        result = await client.download_media(target, file=sink, progress_callback=callback)
+                        result = await client.download_media(wire_target, file=sink, progress_callback=callback)
                         if result is None:
                             return None
                     return sink.path
@@ -1549,6 +1565,7 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    refresh_message: Callable | None = None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1569,7 +1586,8 @@ async def _download_with_retry(
         progress(*row, state)
 
     delay = 0
-    for attempt in range(retries + 1):
+    refreshed_reference = False
+    for attempt in range(retries + 1 + int(refresh_message is not None)):
         try:
             if delay:
                 # Backoff is part of this file's visible lifetime; cancellation
@@ -1598,11 +1616,38 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                thread_reference=refresh_message is not None,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            if (refresh_message is not None and not refreshed_reference and isinstance(
+                exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+                      FilerefUpgradeNeededError),
+            )):
+                refreshed_reference = True
+                identity = _download_media_identity(message)
+                try:
+                    updated = await refresh_message()
+                except asyncio.CancelledError:
+                    report("已取消", existing_only=True)
+                    raise
+                except (FloodWaitError, FloodPremiumWaitError):
+                    report("限流等待")
+                    raise
+                except Exception:
+                    report("失败")
+                    raise
+                if (identity is not None and updated is not None and updated.id == message.id
+                        and updated.peer_id == message.peer_id
+                        and _download_media_identity(updated) == identity):
+                    message = updated
+                    delay = 0
+                    continue
+                stats.failed += 1
+                report("失败")
+                return None
             if realtime_publish is not None and isinstance(
                 exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError),
             ):
@@ -1617,7 +1662,7 @@ async def _download_with_retry(
                 report("限流等待")
                 raise
             # Do not keep a slot through multiple long local idle deadlines.
-            if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
+            if attempt >= retries + int(refreshed_reference) or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
                 stats.failed += 1
                 report("失败")
