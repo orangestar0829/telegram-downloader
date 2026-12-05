@@ -104,7 +104,11 @@ async def transfer_comment(client, history, item, account_id, expected_group, mi
         group, root = thread
         if mid <= root:
             return source, None
-        result = await client(GetRepliesRequest(group, root, 0, None, 0, 1, mid + 1, mid - 1, 0))
+        # Telegram applies min_id/max_id after slicing: start just above the queued reply.
+        result = await client(GetRepliesRequest(
+            group, root, offset_id=mid + 1, offset_date=None, add_offset=0,
+            limit=1, max_id=mid + 1, min_id=mid - 1, hash=0,
+        ))
     except (ChannelPrivateError, MessageIdInvalidError, MsgIdInvalidError):
         return source, None
     msg = next((m for m in result.messages if m.id == mid

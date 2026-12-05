@@ -85,9 +85,9 @@ class Server:
         assert req.peer is self.group
         rows = [m for m in self.msgs.values() if m.reply_to and
                 (m.reply_to.reply_to_top_id or m.reply_to.reply_to_msg_id) == req.msg_id
-                and req.min_id < m.id < (req.max_id or 2**31)
                 and (not req.offset_id or m.id < req.offset_id)]
-        return NS(messages=sorted(rows, key=lambda m: m.id, reverse=True)[:min(req.limit, self.page_cap or req.limit)])
+        page = sorted(rows, key=lambda m: m.id, reverse=True)[:min(req.limit, self.page_cap or req.limit)]
+        return NS(messages=[m for m in page if req.min_id < m.id < (req.max_id or 2**31)])
 
     async def get_messages(self, group, ids):
         raise AssertionError("comment must not use direct group lookup")
@@ -334,6 +334,22 @@ def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkey
             await asyncio.wait_for(asyncio.gather(scan_task, worker), 4)
     asyncio.run(run())
     assert seen == [(GROUP, 6)]
+
+
+def test_reopen_older_queued_comment_after_newer_reply_arrives(local_history):
+    server, row = Server(), source_row()
+    drain(server, row)
+    assert 6 in pending(local_history)
+    lane = cm.monitor_rows([row])[1]
+    lane["source_peer"] = SOURCE
+    server.msgs[30] = message(30, reply=2)
+
+    def reopen():
+        return asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))[1]
+
+    assert reopen() is server.msgs[6]
+    del server.msgs[6]
+    assert reopen() is None  # Neither the older nor the newer neighbor can substitute.
 
 
 def test_link_change_fails_closed_before_transfer(local_history):
