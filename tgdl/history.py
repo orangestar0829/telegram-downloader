@@ -10,7 +10,7 @@ import stat
 import time
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +45,11 @@ _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
 _MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _MEDIA_ALTERNATE_SECONDS = 90
+_MONITOR_HOLD_REASONS = frozenset(("paused", "cancelled"))
+_MONITOR_NOT_HELD = """
+    AND NOT EXISTS (SELECT 1 FROM monitor_file_controls h
+         WHERE h.peer_id={peer} AND h.message_id={message} AND h.reason IS NOT NULL)
+"""
 _MEDIA_NOT_READY = """
     AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
          WHERE r.peer_id={peer} AND r.message_id={message}
@@ -248,6 +253,18 @@ class DownloadHistory:
                     PRIMARY KEY(peer_id, message_id)
                 )"""
             )
+            # Retain each manually controlled key's generation after Resume:
+            # a live push from before the hold must not be able to publish.
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS monitor_file_controls (
+                    peer_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    reason TEXT CHECK (reason IS NULL OR reason IN ('paused','cancelled')),
+                    revision INTEGER NOT NULL,
+                    PRIMARY KEY(peer_id, message_id)
+                )"""
+            )
+            self._import_legacy_monitor_skips()
             self._connection.execute(
                 """CREATE INDEX IF NOT EXISTS unreadable_media_message
                    ON account_unreadable_media(peer_id, message_id)"""
@@ -257,6 +274,34 @@ class DownloadHistory:
             )}
             if "account_id" not in cols:
                 self._connection.execute("ALTER TABLE downloaded_media ADD COLUMN account_id TEXT")
+
+    def _import_legacy_monitor_skips(self) -> None:
+        """Import PR #7 manual skips inside the schema transaction, not retry policy."""
+        db = self._connection
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_skipped_media'"
+        ).fetchone() is None:
+            return
+        # Keep any newer decision, including the NULL reason/revision left
+        # by Continue. Keep the old table intact for rollback to PR #7.
+        keys = db.execute(
+            """SELECT s.peer_id,s.message_id FROM monitor_skipped_media s
+               JOIN pending_media p USING (peer_id,message_id)
+               WHERE NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
+                 AND NOT EXISTS (SELECT 1 FROM monitor_file_controls h
+                   WHERE h.peer_id=s.peer_id AND h.message_id=s.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM downloaded_media d
+                   WHERE d.peer_id=s.peer_id AND d.message_id=s.message_id)"""
+        ).fetchall()
+        if keys:
+            db.executemany(
+                "INSERT INTO monitor_file_controls (peer_id,message_id,reason,revision) VALUES (?,?,'cancelled',1)",
+                keys,
+            )
+            # An earlier PR #5 preview could have leased a legacy skip.
+            # Revoke only newly imported leases. Do not delete publication
+            # intents: existing local files still have their recovery proof.
+            db.executemany("DELETE FROM download_claims WHERE peer_id=? AND message_id=?", keys)
 
     def scan_state(self, peer_id: int, *, account_id: str = "default") -> tuple[int, int, int, str]:
         table = "scan_state" if account_id == "default" else "account_scan_state"
@@ -523,6 +568,7 @@ class DownloadHistory:
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
+                   {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (target, realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
@@ -557,6 +603,7 @@ class DownloadHistory:
                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
+                   {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (peer_id, realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
@@ -585,6 +632,7 @@ class DownloadHistory:
                                      WHERE account_id=? AND peer_id=? AND message_id=?
                                        AND (retry_after IS NULL OR retry_after>?))
                      {_MEDIA_NOT_READY.format(peer="?", message="?")}
+                     {_MONITOR_NOT_HELD.format(peer="?", message="?")}
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
                      claim_token=excluded.claim_token,transfer_started=0
@@ -593,7 +641,8 @@ class DownloadHistory:
                  peer_id, message_id, peer_id, message_id,
                  account_id, peer_id, message_id, now,
                  account_id, peer_id, message_id, now,
-                 peer_id, message_id, now, now, account_id, now),
+                 peer_id, message_id, now, now, account_id,
+                 peer_id, message_id, now),
             )
             return token if result.rowcount == 1 else None
 
@@ -650,10 +699,12 @@ class DownloadHistory:
             )
 
     def defer_realtime_push(self, account_id: str, peer_id: int, message_id: int,
-                            cooldown: float) -> None:
+                            cooldown: float, *, hold_revision: int | None = None) -> None:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            if not self.contains(peer_id, message_id):
+            if not self.contains(peer_id, message_id) and (
+                hold_revision is None or self._monitor_file_current_locked(peer_id, message_id, hold_revision)
+            ):
                 self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, time.time())
 
     def is_media_alternate(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
@@ -662,6 +713,13 @@ class DownloadHistory:
             return self._connection.execute(
                 """SELECT 1 FROM media_timeout_retry WHERE peer_id=? AND message_id=?
                    AND retry_after>?""", (peer_id, message_id, now),
+            ).fetchone() is not None
+
+    def is_realtime_media(self, peer_id: int, message_id: int) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=? AND realtime=1",
+                (peer_id, message_id),
             ).fetchone() is not None
 
     def begin_media_transfer(self, account_id: str, peer_id: int, message_id: int, *,
@@ -736,11 +794,13 @@ class DownloadHistory:
 
     def record_realtime_failure(self, account: str, peer: int, mid: int, *,
                                 epoch: str, started: float, missing: bool = False,
-                                cooldown: float = 0) -> MediaRetry | UnreadableRetry | None:
+                                cooldown: float = 0, hold_revision: int | None = None,
+                                ) -> MediaRetry | UnreadableRetry | None:
         """Record an observed push failure without taking another worker's claim."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            if self.realtime_cursor(account, peer, epoch) is None or self.contains(peer, mid):
+            if (not self._monitor_file_current_locked(peer, mid, hold_revision)
+                    or self.realtime_cursor(account, peer, epoch) is None or self.contains(peer, mid)):
                 return None
             if not self._connection.execute(
                 "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=? AND realtime=1", (peer, mid),
@@ -776,12 +836,114 @@ class DownloadHistory:
                 account, peer, mid, now, concurrent=concurrent[0] if concurrent else None,
             )
 
+    @staticmethod
+    def _monitor_file_control(db, peer: int, mid: int) -> tuple[str | None, int]:
+        row = db.execute(
+            "SELECT reason,revision FROM monitor_file_controls WHERE peer_id=? AND message_id=?",
+            (peer, mid),
+        ).fetchone()
+        return (row[0], row[1]) if row else (None, 0)
+
+    def _monitor_file_current_locked(self, peer: int, mid: int, revision: int | None = None) -> bool:
+        reason, actual = self._monitor_file_control(self._connection, peer, mid)
+        return reason is None and (revision is None or revision == actual)
+
+    def monitor_file_hold(self, peer: int, mid: int) -> str | None:
+        with self._lock:
+            return self._monitor_file_control(self._connection, peer, mid)[0]
+
+    def monitor_file_holds(
+        self, keys: Iterable[tuple[int, int]] | None = None,
+    ) -> dict[tuple[int, int], str]:
+        with self._lock:
+            if keys is None:
+                return {(peer, mid): reason for peer, mid, reason in self._connection.execute(
+                    "SELECT peer_id,message_id,reason FROM monitor_file_controls WHERE reason IS NOT NULL",
+                )}
+            result = {}
+            for peer, mid in set(keys):
+                reason, _ = self._monitor_file_control(self._connection, peer, mid)
+                if reason is not None:
+                    result[peer, mid] = reason
+            return result
+
+    def hold_monitor_file(self, peer: int, mid: int, reason: str = "cancelled", *,
+                          allow_unqueued: bool = False, unqueued_job: PendingMedia | None = None) -> str:
+        """Persist a cross-account hold before revoking this key's monitored lease.
+
+        An active fresh push can be held before its queue row is committed.
+        Only callers that already own such a registered task use allow_unqueued.
+        Supply its actual pending metadata so it remains visible after restart
+        without advancing a realtime cursor past unscanned posts.
+        """
+        if reason not in _MONITOR_HOLD_REASONS:
+            raise ValueError(f"Unknown monitor hold reason: {reason}")
+        key = peer, mid
+        if unqueued_job is not None and (
+            not allow_unqueued or key != (unqueued_job.peer_id, unqueued_job.message_id)
+            or (peer > 0 and unqueued_job.target == f"-{peer}")
+        ):
+            raise ValueError("Fresh push metadata does not match the monitor hold")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if self.contains(*key):
+                return "finished"
+            if self._publication_intent_locked(*key) is not None:
+                # A final-path operation might already have been dispatched.
+                return "publishing"
+            prior, _ = self._monitor_file_control(self._connection, *key)
+            if self._connection.execute(
+                """SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?
+                   AND NOT (peer_id>0 AND target=('-'||peer_id))""", key,
+            ).fetchone() is None:
+                if prior is None and not allow_unqueued:
+                    return "not_pending"
+                if unqueued_job is not None:
+                    self._enqueue(unqueued_job)
+                    self._connection.execute(
+                        "UPDATE pending_media SET realtime=1 WHERE peer_id=? AND message_id=?", key,
+                    )
+            if prior == "cancelled":
+                return prior
+            if prior != reason:
+                self._connection.execute(
+                    """INSERT INTO monitor_file_controls VALUES (?,?,?,1)
+                       ON CONFLICT(peer_id,message_id) DO UPDATE
+                       SET reason=excluded.reason,revision=monitor_file_controls.revision+1""", (*key, reason),
+                )
+            self._connection.execute("DELETE FROM download_claims WHERE peer_id=? AND message_id=?", key)
+            return reason
+
+    def skip_monitor_file(self, peer: int, mid: int) -> str:
+        """Compatibility with the stop-auto-retry button's ledger contract."""
+        result = self.hold_monitor_file(peer, mid, "cancelled")
+        return "skipped" if result == "cancelled" else result
+
+    def _resume_monitor_file_locked(self, peer: int, mid: int, reason: str | None) -> bool:
+        return self._connection.execute(
+            """UPDATE monitor_file_controls SET reason=NULL
+               WHERE peer_id=? AND message_id=? AND reason IS NOT NULL AND (? IS NULL OR reason=?)""",
+            (peer, mid, reason, reason),
+        ).rowcount == 1
+
+    def resume_monitor_file(self, peer: int, mid: int, *, reason: str | None = None) -> bool:
+        """Clear only the specified manual hold, never a server or retry wait."""
+        if reason is not None and reason not in _MONITOR_HOLD_REASONS:
+            raise ValueError(f"Unknown monitor hold reason: {reason}")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            return self._resume_monitor_file_locked(peer, mid, reason)
+
     def stopped_media_downloads(self, limit: int = 200) -> list[PendingMedia]:
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 """SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM media_timeout_retry r JOIN pending_media p USING(peer_id,message_id)
-                   WHERE r.retry_after IS NULL ORDER BY p.rowid DESC LIMIT ?""", (limit,),
+                   FROM pending_media p
+                   WHERE EXISTS (SELECT 1 FROM monitor_file_controls h
+                       WHERE h.peer_id=p.peer_id AND h.message_id=p.message_id AND h.reason IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM media_timeout_retry r
+                       WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.retry_after IS NULL)
+                   ORDER BY p.rowid DESC LIMIT ?""", (limit,),
             )]
 
     def retry_stopped_media(self, peer_id: int, message_id: int, *, now: float | None = None) -> bool:
@@ -790,6 +952,8 @@ class DownloadHistory:
             now = time.time() if now is None else now
             if self._has_live_claim_locked(peer_id, message_id, now):
                 return False
+            if self._resume_monitor_file_locked(peer_id, message_id, None):
+                return True
             return self._connection.execute(
                 """DELETE FROM media_timeout_retry WHERE peer_id=? AND message_id=?
                    AND retry_after IS NULL""", (peer_id, message_id),
@@ -899,7 +1063,8 @@ class DownloadHistory:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
-            if not self._has_live_claim_locked(peer_id, message_id, now):
+            if (not self._has_live_claim_locked(peer_id, message_id, now)
+                    and self._monitor_file_current_locked(peer_id, message_id)):
                 self._connection.execute(
                     "DELETE FROM pending_media WHERE peer_id=? AND message_id=?",
                     (peer_id, message_id),
@@ -910,7 +1075,8 @@ class DownloadHistory:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
-            if self._has_live_claim_locked(peer_id, message_id, now) or self.contains(peer_id, message_id):
+            if (self._has_live_claim_locked(peer_id, message_id, now) or self.contains(peer_id, message_id)
+                    or not self._monitor_file_current_locked(peer_id, message_id)):
                 return
             self._connection.execute(
                 "INSERT OR IGNORE INTO scan_failures(peer_id, message_id) VALUES (?, ?)",
@@ -956,6 +1122,9 @@ class DownloadHistory:
             (peer_id, message_id, kind, str(path),
              datetime.now(timezone.utc).isoformat(), account_id),
         )
+        # An explicit manual download can satisfy this job. Preserve the
+        # generation fence for any old monitored push still unwinding.
+        self._resume_monitor_file_locked(peer_id, message_id, None)
         for table in ("scan_failures", "pending_media", "account_attempt_backoff", "account_unreadable_media",
                       "media_timeout_retry"):
             self._connection.execute(
@@ -1092,16 +1261,19 @@ class DownloadHistory:
         return recovered
 
     @staticmethod
-    def realtime_push_status(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None]:
+    def realtime_push_admission(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None, int]:
         """Read-only eligibility; a busy ledger leaves the durable queue in charge."""
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                      uri=True, timeout=0.025)) as db:
+            reason, revision = DownloadHistory._monitor_file_control(db, peer, mid)
+            if reason is not None:
+                return False, None, revision
             if db.execute(
                 """SELECT 1 FROM account_attempt_backoff
                    WHERE account_id=? AND peer_id=? AND message_id=? AND retry_after>?""",
                 (account, peer, mid, time.time()),
             ).fetchone():
-                return False, None
+                return False, None, revision
             if db.execute(
                 """SELECT 1 FROM media_timeout_retry
                    WHERE peer_id=? AND message_id=?
@@ -1109,19 +1281,32 @@ class DownloadHistory:
                 (peer, mid, time.time()),
             ).fetchone():
                 # The durable queue owns cooldowns and the one alternate attempt.
-                return False, None
+                return False, None, revision
             if db.execute(
                 """SELECT 1 FROM account_unreadable_media
                    WHERE account_id=? AND peer_id=? AND message_id=?
                      AND (retry_after IS NULL OR retry_after>?)""",
                 (account, peer, mid, time.time()),
             ).fetchone():
-                return False, None
+                return False, None, revision
             row = db.execute(
                 "SELECT original_path FROM downloaded_media WHERE peer_id=? AND message_id=?",
                 (peer, mid),
             ).fetchone()
-        return True, row[0] if row else None
+        return True, row[0] if row else None, revision
+
+    @staticmethod
+    def realtime_push_status(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None]:
+        allowed, saved, _ = DownloadHistory.realtime_push_admission(path, account, peer, mid)
+        return allowed, saved
+
+    @staticmethod
+    def realtime_push_current(path: Path, peer: int, mid: int, revision: int) -> bool:
+        """Read whether an earlier push belongs to this key's current generation."""
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0.025)) as db:
+            reason, actual = DownloadHistory._monitor_file_control(db, peer, mid)
+            return reason is None and actual == revision
 
     @staticmethod
     def may_start_realtime_push(path: Path, account: str, peer: int, mid: int,
@@ -1255,6 +1440,7 @@ class DownloadHistory:
         pending_path: Path | None, candidate: Path | None, recovered: Path | None,
         existing: Path | None, publish: Callable[[Path, Path], None],
         claim_token: str | None = None, defer_commit: bool = False, inactive_intent=None,
+        hold_revision: int | None = None,
     ) -> tuple[str, tuple[Path, bool] | None]:
         """Fence intent, publish without a SQLite lock, then commit that exact intent."""
         peer, mid = job.peer_id, job.message_id
@@ -1263,7 +1449,8 @@ class DownloadHistory:
         def eligible():
             if claim_token is not None:
                 return self._owns_claim_locked(account, peer, mid, claim_token, time.time())
-            return self.realtime_cursor(account, peer, epoch) is not None
+            return (self._monitor_file_current_locked(peer, mid, hold_revision)
+                    and self.realtime_cursor(account, peer, epoch) is not None)
 
         # Async callers may check the owner off-loop. Honor that proof only
         # for the exact snapshot; a newly published token must be checked.
@@ -1299,14 +1486,18 @@ class DownloadHistory:
 
         if defer_commit:
             return "linked", None
-        return self.commit_published(job, account, epoch, kind, snapshot, pending_path, claim_token)
+        return self.commit_published(job, account, epoch, kind, snapshot, pending_path, claim_token,
+                                     hold_revision=hold_revision)
 
-    def commit_published(self, job, account, epoch, kind, snapshot, pending_path, claim_token):
+    def commit_published(self, job, account, epoch, kind, snapshot, pending_path, claim_token, *,
+                         hold_revision: int | None = None):
         peer, mid = job.peer_id, job.message_id
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             eligible = (self._owns_claim_locked(account, peer, mid, claim_token, time.time())
-                        if claim_token is not None else self.realtime_cursor(account, peer, epoch) is not None)
+                        if claim_token is not None else
+                        (self._monitor_file_current_locked(peer, mid, hold_revision)
+                         and self.realtime_cursor(account, peer, epoch) is not None))
             if not eligible or self.realtime_publication_state(peer, mid) != snapshot:
                 # Do not consume a newer claim or replace a newer ledger entry.
                 return "finished", None
@@ -1319,6 +1510,10 @@ class DownloadHistory:
                                publish: Callable[[Path, Path], None],
                                ) -> tuple[Path, bool] | None:
         """Synchronous publisher for callers not running the download loop."""
+        with self._lock:
+            reason, revision = self._monitor_file_control(self._connection, job.peer_id, job.message_id)
+        if reason is not None:
+            return None
         source = source.absolute()
         identity = self.publication_source_identity(source, size)
         token = uuid.uuid4().hex
@@ -1334,7 +1529,7 @@ class DownloadHistory:
                 phase, result = self.finish_realtime_publication_step(
                     job, account_id, epoch, kind, token, source, identity, snapshot,
                     pending_path=pending, candidate=candidate, recovered=recovered,
-                    existing=existing, publish=publish,
+                    existing=existing, publish=publish, hold_revision=revision,
                 )
                 if phase in ("finished", "busy"):
                     return result

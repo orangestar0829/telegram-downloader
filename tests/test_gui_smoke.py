@@ -65,6 +65,7 @@ def test_batch_and_download_settings_are_separate_tabs():
     app.ttk, settings = widgets()
     app._build_download_settings_tab()
     assert any(w.get("command") == app._apply_media_settings for w in settings)
+    assert any(w.get("command") == app._open_tdln_settings for w in settings)
     assert any(w.get("variable") is app.monitor_auto_throttle_var
                and "自动降速" in w.get("text", "") for w in settings)
     assert {w.get("textvariable") for w in settings} - {None} == {

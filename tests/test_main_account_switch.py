@@ -732,3 +732,22 @@ def test_media_settings_can_repair_invalid_saved_concurrency(tmp_path, previous)
     assert read_env_values(registry.env_path(b.id))["media_concurrency"] == "4"
     assert read_env_values(registry.env_path(other.id))["media_concurrency"] == "broken"
     assert app._slot_plan().limits["default"] == 2
+
+
+@pytest.mark.parametrize("field,value", [("speed", "4096"), ("auto", True)])
+def test_main_media_settings_cannot_create_conflicts_with_enabled_tdln(tmp_path, field, value):
+    import sys
+
+    app, b = _make_app(tmp_path)
+    path = app._account_registry.env_path(b.id)
+    update_env({"tdln_enabled": "1", "tdln_executable": sys.executable,
+                "media_speed_kib": "0", "monitor_auto_throttle": "0"}, path, partial=True)
+    app._switch_main_account(b.id)
+    warnings = []
+    app.messagebox = SimpleNamespace(showwarning=lambda _, text: warnings.append(text))
+    var = app.media_speed_kib_var if field == "speed" else app.monitor_auto_throttle_var
+    var.set(value)
+    before = path.read_bytes()
+    app._apply_media_settings()
+    assert path.read_bytes() == before
+    assert "请先关闭 tdln" in warnings[0]

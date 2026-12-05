@@ -36,6 +36,9 @@ from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.qr_auth import login_with_qr
+from tgdl.tdln_backend import scheduled_session, session_key
+from tgdl.tdln_batch import TdlnBatches
+from tgdl.tdln_turns import TdlnChannelTurns
 
 
 
@@ -308,7 +311,7 @@ class AccountMonitorRuntime:
         settings: Any, limiter: SharedSpeedLimiter, retries: int, chunks: int,
         claim_token: str, *, on_claim_committed: Callable[[], None] | None = None,
         on_unreadable: Callable[[PendingMedia, UnreadableRetry], None] | None = None,
-        pause: MonitorPause | None = None,
+        pause: MonitorPause | None = None, tdln_batches: TdlnBatches | None = None,
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
@@ -378,11 +381,13 @@ class AccountMonitorRuntime:
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
                 temp_download_dir=settings.temp_download_dir,
-                on_progress=lambda key, label, done, total, state: self.on_progress(
+                on_progress=lambda key, label, done, total, state, *rate: self.on_progress(
                     f"{self.account.id}:{key}", f"[{account_identity.label(self.account.id)}] {label}",
-                    done, total, state
+                    done, total, state, *rate
                 ),
                 monitor_flow=flow,
+                **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
+                   if tdln_batches is not None else {}),
             )
             if stats.media_timeout:
                 # Keep the observed timeout if metadata recheck raises or is cancelled.
@@ -390,7 +395,7 @@ class AccountMonitorRuntime:
                 unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
                 media_timeout = not unreadable_reply
             if stats.failed and not stats.media_timeout:
-                cooldown = 60
+                cooldown = 300 if stats.backend_setup_error else 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
                 cooldown = 300
@@ -476,6 +481,8 @@ class AccountMonitorRuntime:
         occupancy: dict[str, float] = {}
         unreadable_log = MonitorUnreadableSummary()
         account_id = self.account.id
+        tdln_batches = TdlnBatches()
+        tdln_turns = TdlnChannelTurns()
 
         def progress_state(key, status):
             if self.on_progress_state is not None:
@@ -489,6 +496,8 @@ class AccountMonitorRuntime:
                 if slot is None:
                     return False
                 active_slots[key] = slot
+                if monitor_tdln_session is not None and not stopping:
+                    tdln_turns.resumed(key, slots, tdln_batches)
                 active[key] = task, target, time.monotonic(), token
                 paused_since.pop(key, None)
                 self.running_count = len(active_slots)
@@ -506,10 +515,12 @@ class AccountMonitorRuntime:
                 settings, download_dir=storage[0], temp_download_dir=storage[1],
             )
             key = (job.peer_id, job.message_id)
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
             slot = slots.acquire(
                 account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
-                realtime_item=item if realtime else None,
+                realtime_item=item if realtime else None, tdln_session=tdln_session,
+                tdln_group=tdln_batches if tdln_session is not None else None,
             )
             if slot is None:
                 return False
@@ -525,8 +536,10 @@ class AccountMonitorRuntime:
                         history, item, job, transfer_settings, limiter, retries, chunks, token,
                         on_claim_committed=lambda: committed.add(token),
                         on_unreadable=unreadable_log.add, pause=pause,
+                        tdln_batches=tdln_batches if tdln_session is not None else None,
                     ))
                     active[key] = (task, item["target"], time.monotonic(), token)
+                    slots.file_tasks.track(key, account_id, task)
                     active_slots[key] = slot
                     active_jobs[key] = job
                     pauses[key] = pause
@@ -539,6 +552,8 @@ class AccountMonitorRuntime:
                             burst.borrowed.add(key)
                     else:
                         burst.ordinary_started(key, time.monotonic())
+                    if tdln_session is not None:
+                        tdln_turns.started(job.peer_id)
                     self.active_count = len(active)
                     self.running_count = len(active_slots)
                     return True
@@ -550,6 +565,7 @@ class AccountMonitorRuntime:
 
         recovery = LocalPublicationRecovery()
         try:
+            monitor_tdln_session = await session_key(settings)
             while not self.stop_event.is_set() or active:
                 if not self.stop_event.is_set():
                     recovery.kick(history, self.log)
@@ -728,6 +744,7 @@ class AccountMonitorRuntime:
                                 done, total, state),
                         ))
                         active[key] = (task, push.item["target"], time.monotonic(), None)
+                        slots.file_tasks.track(key, account_id, task, unqueued_job=push.job)
                         active_slots[key] = permit
                         active_jobs[key] = push.job
                         pauses[key] = pause
@@ -783,7 +800,7 @@ class AccountMonitorRuntime:
                                     self.log(f"[调度] {active[key][1]}：恢复定时下载")
                                     break
                     elif slots.available(account_id, file_cap):
-                        ordinary_candidates = []
+                        channel_jobs = []
                         for item in channels:
                             target = item["target"]
                             peer = self.peer_by_target.get(target)
@@ -794,22 +811,25 @@ class AccountMonitorRuntime:
                                 if key not in retiring and active[key][1] == target
                             ]
                             if suspended:
-                                ordinary_candidates.extend((item, job) for job in suspended)
+                                channel_jobs.append((item, suspended))
                                 continue
                             if (not peer or not item.get("enabled", True) or peer in reserved
                                     or target in self._blocked):
                                 continue
                             kinds = {value.strip() for value in
                                      item.get("types", "photo,video").split(",") if value.strip()}
-                            for job in history.pending_for_peer(
-                                peer, account_id=account_id, limit=6, kinds=kinds,
-                            ):
-                                key = (job.peer_id, job.message_id)
-                                if key not in active and slots.available(
-                                    account_id, file_cap, file_key=key,
-                                ):
-                                    ordinary_candidates.append((item, job))
-                                    break
+                            jobs = [
+                                job for job in history.pending_for_peer(
+                                    peer, account_id=account_id, limit=6, kinds=kinds,
+                                )
+                                if (key := (job.peer_id, job.message_id)) not in active
+                                and slots.file_available(key)
+                            ]
+                            if jobs:
+                                channel_jobs.append((item, jobs))
+                        ordinary_candidates = tdln_turns.candidates(
+                            channel_jobs, slots, tdln_batches, monitor_tdln_session, history, paused_since,
+                        )
                         counts: dict[str, int] = {}
                         elapsed = dict(occupancy)
                         for key in active_slots:

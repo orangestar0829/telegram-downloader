@@ -1,0 +1,144 @@
+name: Test experimental tdln backend
+
+on:
+  push:
+    branches: [feat/tdln-history-backend]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m compileall -q tgdl tests
+      - name: Exercise tdln login, subprocess and publication paths
+        run: python -m pytest -q tests/test_tdln_backend.py tests/test_tdln_login.py
+      - run: python -m pytest -q
+      - name: Build Windows preview executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --noconfirm packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/build_uninstall_manifest.py dist/TelegramDownloader packaging/uninstall_manifest.nsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch and verify NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "nsis-3.13.zip"
+          $compilerDir = Join-Path $env:RUNNER_TEMP "tgdl-nsis"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+          curl.exe --fail --location --retry 3 --max-time 60 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned NSIS compiler" }
+          $expected = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "NSIS compiler checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $compilerDir -Force
+          $makensis = Join-Path $compilerDir "nsis-3.13/Bin/makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw "NSIS compiler not found" }
+          "NSIS_MAKENSIS=$makensis" >> $env:GITHUB_ENV
+      - name: Package Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "pr-5-$($env:GITHUB_SHA.Substring(0, 12))"
+          $installer = "TelegramDownloader-Setup-$version.exe"
+          $zip = "TelegramDownloader-$version-portable-win64.zip"
+          & $env:NSIS_MAKENSIS "/DVERSION=$version" packaging/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = "dist/TelegramDownloader"
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value "Preserve your original data directory when upgrading. tdln.exe and Telegram credentials are not included."
+          Compress-Archive -Path $root -DestinationPath $zip
+          @($zip, $installer) | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            "$($hash.Hash.ToLowerInvariant())  $_"
+          } | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+      - name: Upload Windows preview assets
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramDownloader-pr5-win64
+          path: |
+            TelegramDownloader-pr-5-*-portable-win64.zip
+            TelegramDownloader-Setup-pr-5-*.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-preview:
+    if: github.ref == 'refs/heads/feat/tdln-history-backend'
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-preview-pr5-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TelegramDownloader-pr5-win64
+          path: preview
+      - name: Publish immutable PR preview
+        working-directory: preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA:0:12}"
+          tag="preview-pr-5-$GITHUB_SHA"
+          ref="refs/tags/$tag"
+          installer="TelegramDownloader-Setup-pr-5-$short.exe"
+          portable="TelegramDownloader-pr-5-$short-portable-win64.zip"
+
+          test -s "$installer"
+          test -s "$portable"
+          test "$(wc -l < SHA256SUMS.txt)" = 2
+          sha256sum --strict --check SHA256SUMS.txt
+
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          refs="$(git ls-remote --tags "$repo" "$ref" "$ref^{}")"
+          tag_options=(--target "$GITHUB_SHA")
+          if [[ -n "$refs" ]]; then
+            pointed="$(awk -v ref="$ref^{}" '$2==ref {print $1}' <<< "$refs")"
+            if [[ -z "$pointed" ]]; then
+              pointed="$(awk -v ref="$ref" '$2==ref {print $1}' <<< "$refs")"
+            fi
+            [[ "$pointed" == "$GITHUB_SHA" ]] || { echo "Preview tag points to another commit"; exit 1; }
+            tag_options=(--verify-tag)
+          fi
+
+          if existing="$(gh release view "$tag" --json isDraft,isPrerelease,assets 2>/dev/null)"; then
+            [[ -n "$refs" ]] && jq -e --arg installer "$installer" --arg portable "$portable" \
+              '(.isDraft | not) and .isPrerelease and ([.assets[].name] | index($installer) != null and index($portable) != null and index("SHA256SUMS.txt") != null)' \
+              <<< "$existing" >/dev/null || { echo "Unexpected existing release; no assets will be replaced"; exit 1; }
+            echo "Preview already published; assets unchanged."
+            exit 0
+          fi
+
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh release create "$tag" "$installer" "$portable" SHA256SUMS.txt "${tag_options[@]}" \
+            --prerelease --latest=false --title "PR #5 Windows preview $short" \
+            --notes "Unmerged preview from commit $GITHUB_SHA. Build run: $run. tdln.exe and credentials are not included."
