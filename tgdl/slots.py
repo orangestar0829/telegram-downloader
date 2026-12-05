@@ -273,6 +273,16 @@ class SlotCoordinator:
                 slot.account == account_id and not slot.extra and slot.lane == peer_id for slot in active
             )
 
+    def tdln_group_keys(self, group):
+        with self._lock:
+            return {slot.key for slot in self._active.values()
+                    if slot.tdln_group is group and slot.key is not None}
+
+    def suspended_tdln_session(self, key):
+        with self._lock:
+            parked = self._suspended.get(key)
+            return parked.tdln_session if parked is not None else None
+
     def tdln_available(self, session: tuple[object | None, str] | None, *,
                        group=None, peer: int | None = None) -> bool:
         with self._lock:

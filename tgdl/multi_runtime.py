@@ -38,6 +38,7 @@ from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, re
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
+from tgdl.tdln_turns import TdlnChannelTurns
 
 
 
@@ -481,6 +482,7 @@ class AccountMonitorRuntime:
         unreadable_log = MonitorUnreadableSummary()
         account_id = self.account.id
         tdln_batches = TdlnBatches()
+        tdln_turns = TdlnChannelTurns()
 
         def progress_state(key, status):
             if self.on_progress_state is not None:
@@ -494,6 +496,8 @@ class AccountMonitorRuntime:
                 if slot is None:
                     return False
                 active_slots[key] = slot
+                if monitor_tdln_session is not None and not stopping:
+                    tdln_turns.resumed(key, slots, tdln_batches)
                 active[key] = task, target, time.monotonic(), token
                 paused_since.pop(key, None)
                 self.running_count = len(active_slots)
@@ -548,6 +552,8 @@ class AccountMonitorRuntime:
                             burst.borrowed.add(key)
                     else:
                         burst.ordinary_started(key, time.monotonic())
+                    if tdln_session is not None:
+                        tdln_turns.started(job.peer_id)
                     self.active_count = len(active)
                     self.running_count = len(active_slots)
                     return True
@@ -794,7 +800,7 @@ class AccountMonitorRuntime:
                                     self.log(f"[调度] {active[key][1]}：恢复定时下载")
                                     break
                     elif slots.available(account_id, file_cap):
-                        ordinary_candidates = []
+                        channel_jobs = []
                         for item in channels:
                             target = item["target"]
                             peer = self.peer_by_target.get(target)
@@ -805,25 +811,25 @@ class AccountMonitorRuntime:
                                 if key not in retiring and active[key][1] == target
                             ]
                             if suspended:
-                                ordinary_candidates.extend((item, job) for job in suspended)
+                                channel_jobs.append((item, suspended))
                                 continue
                             if (not peer or not item.get("enabled", True) or peer in reserved
                                     or target in self._blocked):
                                 continue
                             kinds = {value.strip() for value in
                                      item.get("types", "photo,video").split(",") if value.strip()}
-                            for job in history.pending_for_peer(
-                                peer, account_id=account_id, limit=6, kinds=kinds,
-                            ):
-                                key = (job.peer_id, job.message_id)
-                                if key not in active and slots.available(
-                                    account_id, file_cap, file_key=key,
-                                ) and slots.tdln_available(
-                                    scheduled_session(monitor_tdln_session, history, key),
-                                    group=tdln_batches, peer=key[0],
-                                ):
-                                    ordinary_candidates.append((item, job))
-                                    break
+                            jobs = [
+                                job for job in history.pending_for_peer(
+                                    peer, account_id=account_id, limit=6, kinds=kinds,
+                                )
+                                if (key := (job.peer_id, job.message_id)) not in active
+                                and slots.file_available(key)
+                            ]
+                            if jobs:
+                                channel_jobs.append((item, jobs))
+                        ordinary_candidates = tdln_turns.candidates(
+                            channel_jobs, slots, tdln_batches, monitor_tdln_session, history, paused_since,
+                        )
                         counts: dict[str, int] = {}
                         elapsed = dict(occupancy)
                         for key in active_slots:

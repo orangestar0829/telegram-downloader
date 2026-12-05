@@ -72,6 +72,7 @@ from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
+from tgdl.tdln_turns import TdlnChannelTurns
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
@@ -1659,6 +1660,7 @@ class _App:
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
         tdln_batches = TdlnBatches()
+        tdln_turns = TdlnChannelTurns()
 
         ready_dispatch = getattr(self, "_realtime_ready", None)
         self._monitor_worker_wake = (
@@ -1682,6 +1684,8 @@ class _App:
 
         def resume_scheduled(key, slot, item):
             active_slots[key] = slot
+            if monitor_tdln_session is not None:
+                tdln_turns.resumed(key, slots, tdln_batches)
             paused_since.pop(key, None)
             suspended_accounted.discard(key)
             active_started[key] = time.monotonic()
@@ -1840,6 +1844,8 @@ class _App:
                         burst.borrowed.add(key)
                 else:
                     burst.ordinary_started(key, time.monotonic())
+                if tdln_session is not None:
+                    tdln_turns.started(job.peer_id)
                 claims[key] = token
                 pauses[key] = pause
                 active_target[key] = item["target"]
@@ -2153,6 +2159,7 @@ class _App:
                         ),
                         key=lambda item: -int(item.get("priority", 0)),
                     )
+                    channel_jobs = []
                     for item in candidates:
                         suspended_jobs = [
                             active_jobs[key] for key, ctl in pauses.items()
@@ -2161,8 +2168,8 @@ class _App:
                             and (not manual_busy or key in burst.preempted)
                             and slots.file_available(key, resuming="default")
                         ]
-                        pending.extend((item, suspended) for suspended in suspended_jobs)
                         if suspended_jobs:
+                            channel_jobs.append((item, suspended_jobs))
                             continue  # Resume all paused files before new ones at this priority.
                         if not item["enabled"] or manual_busy:
                             continue  # Only finish an already-started disabled channel.
@@ -2181,16 +2188,16 @@ class _App:
                                 item["target"], limit=16, account_id="default",
                                 kinds=enabled_kinds,
                             )
-                        for job in eligible_jobs:
-                            key = (job.peer_id, job.message_id)
-                            # A push from another account can still own this file
-                            # after the realtime reservation has been removed.
-                            if (job.peer_id not in reserved and key not in active and slots.file_available(key)
-                                    and (not slots.available("default", file_cap)
-                                         or slots.tdln_available(scheduled_session(monitor_tdln_session, history, key),
-                                                                 group=tdln_batches, peer=key[0]))):
-                                pending.append((item, job))
-                                break
+                        jobs = [
+                            job for job in eligible_jobs if job.peer_id not in reserved
+                            and (key := (job.peer_id, job.message_id)) not in active and slots.file_available(key)
+                        ]
+                        if jobs:
+                            channel_jobs.append((item, jobs))
+                    pending = tdln_turns.candidates(
+                        channel_jobs, slots, tdln_batches, monitor_tdln_session, history, paused_since,
+                        can_fill=slots.available("default", file_cap),
+                    )
                     # Staged transfers may hold the SSD reservation for the
                     # entire file. Pausing one while starting another could
                     # make the new transfer wait for that paused reservation.

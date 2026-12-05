@@ -25,7 +25,7 @@ from tgdl.tdln_progress import _SCHEMA, _key, watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
 BATCH_SIZE = 4
-_BATCH_WINDOW = .18
+BATCH_WINDOW = .18
 _FILE_LIMIT = 2
 VERBATIM = chr(92) * 2 + "?" + chr(92)
 
@@ -222,7 +222,7 @@ class _Item:
 
 class TdlnBatches:
     """Account/worker-local; SlotCoordinator fences other workers using the same login."""
-    def __init__(self, *, window=_BATCH_WINDOW):
+    def __init__(self, *, window=BATCH_WINDOW):
         self._window = window
         self._wire = asyncio.Lock()
         self._queue = []
