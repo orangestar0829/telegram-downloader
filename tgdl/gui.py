@@ -1455,10 +1455,11 @@ class _App:
         if not self._monitor_active:
             return
         self._monitor_totals.pop(target, None)
-        self._monitor_next[target] = time.time() + 60
         item = next((x for x in self._monitor_rows() if x["target"] == target), None)
+        delay = comment_media.scan_retry_delay(exc) if item and "comment_parent" in item else 60
+        self._monitor_next[target] = time.time() + delay
         name = (item.get("name") or target) if item else target
-        self._log(f"[扫描异常] {name}：失败｜60秒后重试｜{exc}\n")
+        self._log(f"[扫描异常] {name}：失败｜{delay}秒后重试｜{exc}\n")
 
     def _monitor_slice_done(self, target: str, result) -> bool:
         self._monitor_scan_inflight = False
@@ -1613,8 +1614,13 @@ class _App:
                         alternate = history.is_media_alternate(job.peer_id, job.message_id)
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
-                        if "comment_parent" in item:
-                            entity = await comment_media.transfer_group(self.client, item, job.peer_id)
+                        is_comment = "comment_parent" in item
+                        async def resolve_comment():
+                            return await comment_media.transfer_comment(
+                                self.client, history, item, "default", job.peer_id, job.message_id,
+                            )
+                        if is_comment:
+                            entity, message = await resolve_comment()
                         elif realtime or alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
@@ -1623,7 +1629,7 @@ class _App:
                         else:
                             entity = await resolve_channel(self.client, target)
                         resolved_peer = _downloader.history_peer_id(entity)
-                        if resolved_peer != job.peer_id:
+                        if not is_comment and resolved_peer != job.peer_id:
                             cooldown = 3600
                             title = getattr(entity, "title", None) or job.title
                             self.root.after(0, lambda: self._monitor_set_name(
@@ -1631,7 +1637,8 @@ class _App:
                             ))
                             print("[监控] 监控目标与队列记录不符，跳过旧任务并重新识别频道")
                             return
-                        message = await self.client.get_messages(entity, ids=job.message_id)
+                        if not is_comment:
+                            message = await self.client.get_messages(entity, ids=job.message_id)
                         if getattr(message, "date", None) is None:
                             unreadable_reply = True
                             return
@@ -1651,7 +1658,11 @@ class _App:
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
                         )
+                        if is_comment:
+                            channel_folder = channel_folder / "评论" / str(job.peer_id)
                         folder = channel_folder / ("photos" if kind == "photo" else "videos")
+                        async def refresh_comment():
+                            return (await resolve_comment())[1]
                         stats = DownloadStats()
                         path = await _download_with_retry(
                             self.client, message, folder,
@@ -1665,11 +1676,13 @@ class _App:
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"refresh_message": refresh_comment} if is_comment else {}),
                         )
                         if stats.media_timeout:
                             # Keep the observed timeout if metadata recheck raises or is cancelled.
                             media_timeout = True
-                            unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
+                            unreadable_reply = (await refresh_comment() is None if is_comment else
+                                                await recheck_missing_media(self.client, entity, job.message_id))
                             media_timeout = not unreadable_reply
                         if stats.failed:
                             cooldown = 60

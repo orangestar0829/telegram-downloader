@@ -276,11 +276,12 @@ class AccountMonitorRuntime:
                     continue
                 except Exception as exc:
                     gate.finish(target, continuing=False)
+                    delay = comment_media.scan_retry_delay(exc) if "comment_parent" in item else 60
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
-                        self._next_at[target] = time.time() + 60
-                    self.log(f"[扫描异常] {target}: {exc}; 60秒后重试")
+                        self._next_at[target] = time.time() + delay
+                    self.log(f"[扫描异常] {target}: {exc}; {delay}秒后重试")
                     await asyncio.sleep(0)
                     continue
                 with self._monitor_controls:
@@ -337,8 +338,13 @@ class AccountMonitorRuntime:
                 return
             # Do not import invites when real-time mode needs to reopen a peer.
             alternate = history.is_media_alternate(peer, mid)
-            if "comment_parent" in item:
-                entity = await comment_media.transfer_group(self.client, item, peer)
+            is_comment = "comment_parent" in item
+            async def resolve_comment():
+                return await comment_media.transfer_comment(self.client, history, item, self.account.id, peer, mid)
+            async def refresh_comment():
+                return (await resolve_comment())[1]
+            if is_comment:
+                entity, message = await resolve_comment()
             elif realtime or alternate:
                 from tgdl.realtime import resolve_realtime_peer
                 entity = await resolve_realtime_peer(
@@ -347,14 +353,15 @@ class AccountMonitorRuntime:
             else:
                 entity = await resolve_channel(self.client, target)
             require_shared_monitor_peer(entity)
-            if history_peer_id(entity) != peer:
+            if not is_comment and history_peer_id(entity) != peer:
                 # A username/invite may have been rebound since the scan.
                 if self.peer_by_target.get(target) == peer:
                     self.peer_by_target.pop(target, None)
                     self._next_at[target] = 0
                 self.log("[下载跳过] 监控目标已指向其他频道，重新扫描后再领取")
                 return
-            message = await self.client.get_messages(entity, ids=mid)
+            if not is_comment:
+                message = await self.client.get_messages(entity, ids=mid)
             if getattr(message, "date", None) is None:
                 unreadable_reply = True
                 return
@@ -370,6 +377,8 @@ class AccountMonitorRuntime:
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
                 account_id=self.account.id,
             )
+            if is_comment:
+                channel_folder = channel_folder / "评论" / str(peer)
             folder = channel_folder / ("photos" if kind == "photo" else "videos")
             stats = DownloadStats()
             flow = MonitorFlow(
@@ -394,11 +403,13 @@ class AccountMonitorRuntime:
                     done, total, state
                 ),
                 monitor_flow=flow,
+                **({"refresh_message": refresh_comment} if is_comment else {}),
             )
             if stats.media_timeout:
                 # Keep the observed timeout if metadata recheck raises or is cancelled.
                 media_timeout = True
-                unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
+                unreadable_reply = (await refresh_comment() is None if is_comment else
+                                    await recheck_missing_media(self.client, entity, mid, log=self.log))
                 media_timeout = not unreadable_reply
             if stats.failed and not stats.media_timeout:
                 cooldown = 60

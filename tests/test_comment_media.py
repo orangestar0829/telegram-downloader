@@ -4,9 +4,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 import pytest
-from telethon.errors import FloodWaitError
+from telethon.errors import ChannelPrivateError, FloodWaitError
 from telethon.tl.functions.channels import GetFullChannelRequest
-from telethon.tl.functions.messages import GetDiscussionMessageRequest
+from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
 from telethon.tl.types import (
     Channel, ChatPhotoEmpty, Document, DocumentAttributeAnimated, DocumentAttributeVideo,
     Message, MessageFwdHeader, MessageMediaDocument, MessageMediaPhoto, MessageReplyHeader,
@@ -50,48 +50,55 @@ class Server:
         self.link = GROUP
         self.msgs = {
             2: message(2, forward=SOURCE, post=888, kind=None),
-            3: message(3, forward=SOURCE, post=888),  # manually forwarded copy of post
-            4: message(4, forward=777, post=888),  # a different channel, same post number
-            5: message(5, reply=2),  # pre-enrollment
-            6: message(6, reply=2),  # same second as enrollment
+            3: message(3, forward=SOURCE, post=889, kind=None),
+            5: message(5, reply=2, kind=None),
+            6: message(6, reply=2),
             7: message(7, reply=6, top=2, kind="video"),
             8: message(8, reply=6, top=2, kind="animation"),
             9: message(9),
-            10: message(10, reply=3),
-            11: message(11, reply=4),
-            12: message(12, reply=2, reply_peer=777),
-            13: message(13, reply=9),
+            10: message(10, reply=3, kind=None),
         }
+        self.posts = {888: message(888, peer=SOURCE, ts=T-100)}
+        self.roots = {888: 2, 889: 3}
         self.calls = []
         self.windows = []
-        self.canonical = self.msgs[2]
         self.fail = None
+        self.private_roots = set()
+        self.page_cap = None
 
     async def get_entity(self, target):
-        assert isinstance(target, PeerChannel) and target.channel_id in (SOURCE, GROUP)
-        return self.src if target.channel_id == SOURCE else self.group
+        assert isinstance(target, PeerChannel) and target.channel_id == SOURCE
+        return self.src
 
     async def __call__(self, req):
         self.calls.append(req)
         if isinstance(req, GetFullChannelRequest):
-            return NS(full_chat=NS(linked_chat_id=self.link), chats=[self.src, self.group])
-        assert isinstance(req, GetDiscussionMessageRequest) and req.msg_id == 888
-        if self.fail:
-            raise self.fail
-        return NS(messages=[self.msgs[8], self.canonical])
+            return NS(full_chat=NS(linked_chat_id=self.link), chats=[self.src])
+        if isinstance(req, GetDiscussionMessageRequest):
+            if self.fail:
+                raise self.fail
+            return NS(messages=[self.msgs[3 if req.msg_id == 888 else 2], self.msgs[self.roots[req.msg_id]]],
+                      chats=[self.group])
+        assert isinstance(req, GetRepliesRequest)
+        if req.msg_id in self.private_roots:
+            raise ChannelPrivateError(request=req)
+        assert req.peer is self.group
+        rows = [m for m in self.msgs.values() if m.reply_to and
+                (m.reply_to.reply_to_top_id or m.reply_to.reply_to_msg_id) == req.msg_id
+                and req.min_id < m.id < (req.max_id or 2**31)
+                and (not req.offset_id or m.id < req.offset_id)]
+        return NS(messages=sorted(rows, key=lambda m: m.id, reverse=True)[:min(req.limit, self.page_cap or req.limit)])
 
     async def get_messages(self, group, ids):
-        assert group is self.group
-        return self.msgs.get(ids)
+        raise AssertionError("comment must not use direct group lookup")
 
-    async def iter_messages(self, group, *, limit, reverse=False, min_id=0, max_id=2**31,
-                            offset_date=None):
-        assert group is self.group
-        self.windows.append((limit, reverse, min_id, max_id, offset_date))
-        rows = (m for m in self.msgs.values() if min_id < m.id < max_id
-                and (not offset_date or m.date < offset_date))
-        for msg in sorted(rows, key=lambda x: x.id, reverse=not reverse)[:limit]:
-            yield msg
+    async def iter_messages(self, source, *, limit, reverse=False, min_id=0):
+        assert source is self.src and reverse
+        self.windows.append((limit, reverse, min_id))
+        for msg in sorted(self.posts.values(), key=lambda x: x.id):
+            if msg.id > min_id and limit > 0:
+                yield msg
+                limit -= 1
 
 
 def source_row(**kw):
@@ -115,83 +122,90 @@ def scan(server, row, account="default", **opts):
         types=set(row["types"].split(",")), account_id=account, **opts))
 
 
-def pending(db, account="default", epoch="first", limit=100):
-    route = cm.route_key({"comments_epoch": epoch}, account, SOURCE)
+def pending(db, account="default", epoch="first", limit=100, types="photo,video,animation"):
+    route = cm.route_key({"comments_epoch": epoch, "types": types}, account, SOURCE)
     return [item.message_id for item in db.pending_for_peer(
         GROUP, account_id=account, comment_route=route, limit=limit)]
 
 
+def drain(server, row, **kwargs):
+    results = []
+    for _ in range(25):
+        stats = scan(server, row, **kwargs)
+        results.append(stats)
+        if not stats.more_pending:
+            return results
+    raise AssertionError("scan did not finish")
+
+
 @pytest.mark.parametrize(("types", "expected"), [
-    ("photo", [6]), ("video", [7]), ("animation", [8]), ("photo,video,animation", [6, 7, 8]),
+    ("photo", [6]), ("video", [7]), ("animation", [8]),
+    ("photo,video,animation", [8, 7, 6]),
 ])
-def test_old_post_new_direct_and_nested_comments_only(local_history, types, expected):
-    server, row = Server(), source_row(types=types)
-    result = scan(server, row)
-    assert result.queued == len(expected) and not result.more_pending
-    assert pending(local_history) == expected
-    assert [r.msg_id for r in server.calls if isinstance(r, GetDiscussionMessageRequest)].count(888) <= 2
-    assert local_history.scan_state(SOURCE)[:3] == (0, 0, 0)
-    assert local_history.scan_state(GROUP)[:3] == (0, 0, 0)
-    assert scan(server, row).scanned_messages == 0
-    server.msgs[20] = message(20, reply=2, kind=types.split(",")[0])
-    assert scan(server, row).queued == 1
+def test_full_history_without_group_membership(local_history, types, expected):
+    server = Server()
+    results = drain(server, source_row(types=types))
+    assert sum(r.queued for r in results) == len(expected)
+    assert pending(local_history, types=types) == expected
+    assert any(isinstance(r, GetRepliesRequest) and r.msg_id == 2 for r in server.calls)
+    assert local_history.scan_state(SOURCE)[:3] == local_history.scan_state(GROUP)[:3] == (0, 0, 0)
 
 
-def test_no_mirror_ordinary_chat_or_cross_peer_root_and_restart(local_history):
+def test_short_pages_restart_and_late_reply_on_old_post(local_history, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(cm.time, "time", lambda: clock[0])
     server, row = Server(), source_row()
-    server.canonical = message(2, peer=999)  # same root number in wrong peer
-    assert scan(server, row).queued == 0
-    server.canonical = server.msgs[2]
-    server.msgs[14] = message(14, reply=2)
-    server.msgs[18] = message(18, reply=2)
+    server.page_cap = 2
+    assert scan(server, row, match_limit=1).more_pending
+    drain(server, row, match_limit=3)
+    assert pending(local_history) == [8, 7, 6]
     server.msgs[20] = message(20, reply=2)
-    # Each call opens a new SQLite connection; quota and page boundary survive restart.
-    assert scan(server, row, slice_size=2, match_limit=1).more_pending
-    assert scan(server, row, slice_size=2, match_limit=1).more_pending
-    assert not scan(server, row, slice_size=2, match_limit=1).more_pending
-    assert pending(local_history) == [14, 18, 20]
+    assert not scan(server, row).queued
+    clock[0] += 301
+    assert sum(r.queued for r in drain(server, row)) == 1
+    assert pending(local_history) == [8, 7, 6, 20]
 
 
-def test_transient_error_pause_and_deleted_root_do_not_lose_valid_work(local_history):
+def test_private_thread_does_not_block_other_posts_or_move_floor(local_history, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(cm.time, "time", lambda: clock[0])
+    server, row = Server(), source_row()
+    server.posts[889] = message(889, peer=SOURCE)
+    server.msgs[30] = message(30, reply=3)
+    server.private_roots.add(2)
+    drain(server, row)
+    assert pending(local_history) == [30]
+    server.private_roots.clear()
+    clock[0] += 301
+    drain(server, row)
+    assert pending(local_history) == [30, 8, 7, 6]
+
+
+def test_transient_error_and_pause_do_not_drop_work(local_history):
     server, row = Server(), source_row()
     server.fail = FloodWaitError(request=None, capture=42)
     with pytest.raises(FloodWaitError):
         scan(server, row)
     assert not pending(local_history)
-    assert local_history.scan_state(GROUP, account_id=cm.route_key(row, "default", SOURCE))[0] == 0
-    server.fail = None
     assert scan(server, row, should_pause=lambda: True).scan_paused
-    server.msgs[15] = message(15, reply=1)
-    assert scan(server, row).queued == 3
+    server.fail = None
+    assert sum(r.queued for r in drain(server, row)) == 3
 
 
-def test_dedup_and_route_filter_before_limit_and_after_reenrollment(local_history):
+def test_dedup_and_route_filter_for_accounts(local_history):
     db = local_history
     noise = [PendingMedia(GROUP, i, "@discussion", "Discussion", "photo", str(i)) for i in range(30, 60)]
     db.enqueue_media(noise + [PendingMedia(GROUP, 6, "@discussion", "Discussion", "photo", "6")])
     server, row = Server(), source_row()
-    assert scan(server, row).queued == 2  # #6 existed from independently monitoring the group
-    assert scan(server, row, "other").queued == 0
+    assert sum(r.queued for r in drain(server, row)) == 2
+    assert not sum(r.queued for r in drain(server, row, account="other"))
     assert pending(db, "other", limit=1) == [6] and pending(db, limit=1) == [6]
     assert not pending(db, "third") and not pending(db, epoch="again")
     token = db.try_claim("default", GROUP, 6)
     assert token and not db.try_claim("other", GROUP, 6)
     assert db.mark_claim_saved("default", GROUP, 6, "photo", "file.jpg", token=token)
-    assert pending(db, "other") == [7, 8]
+    assert pending(db, "other") == [8, 7]
     assert not db._connection.execute("SELECT 1 FROM comment_routes WHERE message_id=6").fetchone()
-    assert not scan(server, source_row(comments_epoch="again", comments_since=T+100)).queued
-    assert not pending(db, epoch="again")
-
-
-def test_legacy_enrollment_starts_at_tail_and_no_private_group_join(local_history):
-    server, row = Server(), source_row(comments_since=None)
-    assert scan(server, row).queued == 0
-    server.msgs[30] = message(30, reply=2)
-    assert scan(server, row).queued == 1
-    server.link = None
-    with pytest.raises(ValueError, match="没有关联"):
-        scan(server, row)
-    assert all(isinstance(req, (GetFullChannelRequest, GetDiscussionMessageRequest)) for req in server.calls)
 
 
 def test_saved_ui_switch_is_additive_per_enrollment(tmp_path, monkeypatch):
@@ -250,7 +264,7 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
     async def get(entity, ids):
         return primary if entity is server.src else await group_read(entity, ids)
     server.get_messages = get
-    assert scan(server, row).queued == 1
+    assert sum(r.queued for r in drain(server, row)) == 1
     db = DownloadHistory(dbpath)
     try:
         db.enqueue_media([PendingMedia(SOURCE, 6, row["target"], "Source", "photo", "6"),
@@ -258,6 +272,10 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
         seen = []
         async def download(_client, msg, folder, base, stats, *, history, peer_id, **kw):
             seen.append((peer_id, msg.id))
+            if peer_id == GROUP:
+                assert folder.parent.name == str(GROUP) and folder.parent.parent.name == "评论"
+            else:
+                assert "评论" not in folder.parts
             assert history.mark_claim_saved(kw["account_id"], peer_id, msg.id, "photo", Path(base),
                                            token=kw["claim_token"])
             kw["on_claim_committed"]()
@@ -320,10 +338,65 @@ def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkey
 
 def test_link_change_fails_closed_before_transfer(local_history):
     server, row = Server(), source_row()
-    scan(server, row)
+    drain(server, row)
     lane = cm.monitor_rows([row])[1]
     lane["source_peer"] = SOURCE
-    assert asyncio.run(cm.transfer_group(server, lane, GROUP)) is server.group
+    assert asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))[1].id == 6
     server.link = None
     with pytest.raises(ValueError, match="没有关联"):
-        asyncio.run(cm.transfer_group(server, lane, GROUP))
+        asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))
+
+
+def test_comment_reference_refresh_only_retries_same_media(monkeypatch, tmp_path):
+    from tgdl import downloader
+    from telethon.errors import FileReferenceExpiredError
+
+    original = message(7, kind="video")
+    refreshed = message(7, kind="video")
+    refreshed.media.document.file_reference = b"fresh"
+    calls = []
+
+    async def attempt(_client, msg, *_args, **_kwargs):
+        calls.append(msg.media.document.file_reference)
+        if len(calls) == 1:
+            raise FileReferenceExpiredError(request=None)
+        return tmp_path / "verified.mp4"
+
+    monkeypatch.setattr(downloader, "_download_one", attempt)
+
+    async def run(updated):
+        async def refresh():
+            return updated
+        stats = downloader.DownloadStats()
+        result = await downloader._download_with_retry(
+            None, original, tmp_path, "file", stats,
+            skip_existing=True, retries=0, refresh_message=refresh,
+        )
+        return result, stats.failed
+
+    assert asyncio.run(run(refreshed)) == (tmp_path / "verified.mp4", 0)
+    assert calls == [b"", b"fresh"]
+    calls.clear()
+    refreshed.media.document.id = original.media.document.id + 1
+    assert asyncio.run(run(refreshed)) == (None, 1)
+    assert calls == [b""]
+
+
+def test_comment_flood_wait_is_not_shortened():
+    assert cm.scan_retry_delay(FloodWaitError(request=None, capture=900)) == 900
+
+
+def test_private_or_protected_reply_is_not_dispatched(local_history):
+    server, row = Server(), source_row()
+    drain(server, row)
+    lane = cm.monitor_rows([row])[1]
+    lane["source_peer"] = SOURCE
+
+    def load():
+        return asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))[1]
+
+    server.private_roots.add(2)
+    assert load() is None
+    server.private_roots.clear()
+    server.msgs[6].noforwards = True
+    assert load() is None

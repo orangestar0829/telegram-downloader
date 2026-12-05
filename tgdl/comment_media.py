@@ -1,12 +1,15 @@
 """Optional scheduled discovery of media in verified broadcast comment threads."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import time
 
 from telethon import utils
-from telethon.errors import MessageIdInvalidError, MsgIdInvalidError
+from telethon.errors import (
+    ChannelPrivateError, FloodPremiumWaitError, FloodWaitError, MessageIdInvalidError,
+    MsgIdInvalidError,
+)
 from telethon.tl.functions.channels import GetFullChannelRequest
-from telethon.tl.functions.messages import GetDiscussionMessageRequest
+from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
 from telethon.tl.types import Channel, PeerChannel
 
 from tgdl.downloader import DownloadStats, monitor_media
@@ -32,7 +35,8 @@ def monitor_rows(rows, bindings=None):
 
 
 def route_key(item, account_id, source):
-    return f"comments/{account_id}/{source}/{item.get('comments_epoch', 'initial')}"
+    kinds = ",".join(sorted(k.strip() for k in item.get("types", "photo,video").split(",") if k.strip()))
+    return f"comments-v2/{account_id}/{source}/{item.get('comments_epoch', 'initial')}/{kinds}"
 
 
 def route_filter(item, account_id):
@@ -41,67 +45,77 @@ def route_filter(item, account_id):
     return {"comment_route": route_key(item, account_id, item["source_peer"])}
 
 
-async def discussion_group(client, item):
-    # Use only an already-joined source and read-only RPCs; never import an invite.
-    source = await resolve_realtime_peer(client, item["comment_parent"],
-                                         expected_peer_id=item.get("expected_source"))
-    if not source.broadcast:
-        raise ValueError("评论监控仅适用于有讨论组的广播频道")
-    full = await client(GetFullChannelRequest(source))
-    gid = getattr(full.full_chat, "linked_chat_id", None)
-    if not gid:
-        raise ValueError("频道没有关联讨论组")
-    group = next((x for x in full.chats if isinstance(x, Channel) and x.id == gid), None)
-    if group is None or group.min:
-        group = await client.get_entity(PeerChannel(gid))
-    if not isinstance(group, Channel) or group.id != gid or not group.megagroup:
-        raise ValueError("无法确认频道关联的讨论组")
-    return source, group
 
-
-async def transfer_group(client, item, expected_group):
-    source, group = await discussion_group(client, item)
-    if group.id != expected_group or source.id != item.get("source_peer"):
-        raise ValueError("关联讨论组已变动，等待下次评论扫描")
-    return group
+def scan_retry_delay(exc):
+    if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
+        return max(60, int(exc.seconds))
+    return 60
 
 
 def channel_id(peer):
     return peer.channel_id if isinstance(peer, PeerChannel) else None
 
 
-async def is_comment(client, source, group, message, verified):
-    reply = getattr(message, "reply_to", None)
-    if (channel_id(getattr(message, "peer_id", None)) != group.id or not reply
-            or (getattr(reply, "reply_to_peer_id", None) is not None
-                and channel_id(reply.reply_to_peer_id) != group.id)):
-        return False
-    root_id = getattr(reply, "reply_to_top_id", None) or getattr(reply, "reply_to_msg_id", None)
-    if not root_id or root_id >= message.id:
-        return False
-    if root_id not in verified:
-        root = await client.get_messages(group, ids=root_id)
-        forward = getattr(root, "fwd_from", None)
-        post = getattr(forward, "channel_post", None)
-        matches = False
-        if (post and getattr(root, "id", None) == root_id
-                and channel_id(getattr(root, "peer_id", None)) == group.id
-                and channel_id(getattr(forward, "from_id", None)) == source.id):
-            try:
-                discussion = await client(GetDiscussionMessageRequest(source, post))
-            except (MsgIdInvalidError, MessageIdInvalidError):
-                pass  # Post deleted or it has no accessible discussion.
-            else:
-                root = discussion.messages[-1] if discussion.messages else None
-                matches = (getattr(root, "id", None) == root_id
-                           and channel_id(getattr(root, "peer_id", None)) == group.id)
-        verified[root_id] = matches
-    return verified[root_id]
+async def discussion_group(client, item):
+    source = await resolve_realtime_peer(client, item["comment_parent"],
+                                         expected_peer_id=item.get("expected_source"))
+    if not source.broadcast:
+        raise ValueError("评论监控仅适用于广播频道")
+    full = await client(GetFullChannelRequest(source))
+    group_id = getattr(full.full_chat, "linked_chat_id", None)
+    if not group_id:
+        raise ValueError("频道没有关联讨论组")
+    # The linked group may not be independently readable or resolvable.
+    return source, group_id
+
+
+async def resolve_thread(client, source, group_id, post):
+    if getattr(source, "noforwards", False):
+        return None
+    discussion = await client(GetDiscussionMessageRequest(source, post))
+    roots = [m for m in discussion.messages
+             if channel_id(getattr(m, "peer_id", None)) == group_id
+             and getattr(getattr(m, "fwd_from", None), "channel_post", None) == post
+             and channel_id(getattr(getattr(m, "fwd_from", None), "from_id", None)) == source.id]
+    if not roots:
+        return None
+    if len(roots) != 1:
+        raise ValueError("无法唯一确认原帖的评论线程")
+    group = next((c for c in discussion.chats if isinstance(c, Channel)
+                  and c.id == group_id and c.megagroup), None)
+    if group is None:
+        raise ValueError("原帖评论线程缺少关联讨论组")
+    if getattr(group, "noforwards", False):
+        return None
+    return group, roots[0].id
+
+
+async def transfer_comment(client, history, item, account_id, expected_group, mid):
+    source, group_id = await discussion_group(client, item)
+    if group_id != expected_group or source.id != item.get("source_peer"):
+        raise ValueError("关联讨论组已变动，等待下次评论扫描")
+    post = history.comment_parent_post(route_key(item, account_id, source.id), group_id, mid)
+    if post is None:
+        return source, None
+    try:
+        thread = await resolve_thread(client, source, group_id, post)
+        if thread is None:
+            return source, None
+        group, root = thread
+        if mid <= root:
+            return source, None
+        result = await client(GetRepliesRequest(group, root, 0, None, 0, 1, mid + 1, mid - 1, 0))
+    except (ChannelPrivateError, MessageIdInvalidError, MsgIdInvalidError):
+        return source, None
+    msg = next((m for m in result.messages if m.id == mid
+                and channel_id(getattr(m, "peer_id", None)) == group_id
+                and not getattr(m, "noforwards", False)), None)
+    return source, msg
 
 
 async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit=20,
                         account_id="default", stop_event=None, should_pause=None):
-    """Advance an account+enrollment cursor by discussion-group message ID, not post ID."""
+    """Discover every original post and independently page its authorized replies."""
     def interrupted():
         return ((stop_event is not None and stop_event.is_set())
                 or (should_pause is not None and should_pause()))
@@ -115,69 +129,86 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
         raise ValueError("评论扫描数量必须为正数")
     if interrupted():
         return paused()
-    source, group = await discussion_group(client, item)
+    source, group_id = await discussion_group(client, item)
     if interrupted():
         return paused()
-    bind(source.id, group.id)
+    bind(source.id, group_id)
+    stats = DownloadStats()
+    if getattr(source, "noforwards", False):
+        return stats
+    # Group identity is part of discovery state: relinking must not reuse old
+    # cursors; queued work stays tied to its actual discussion peer.
     route = route_key(item, account_id, source.id)
+    state = f"{route}/group/{group_id}"
     history = DownloadHistory()
     try:
-        completed, upper, cursor, _ = history.scan_state(group.id, account_id=route)
-        if not upper:
-            async for msg in client.iter_messages(group, limit=1):
-                upper = msg.id
-                break
-        if interrupted():
-            return paused()
-        stats = DownloadStats()
-        stats.scan_upper = upper
-        initialized = bool(history.scan_media_types(group.id, account_id=route))
-        since = item.get("comments_since")
-        if initialized and not cursor and upper <= completed:
-            stats.scan_completed = completed
-            return stats
-        if not initialized and since:
-            # One reverse-chronological RPC gives an exact ID boundary before the
-            # enrollment second. Never walk through years of unrelated discussion.
-            before = datetime.fromtimestamp(since, timezone.utc)
-            async for previous in client.iter_messages(group, limit=1, offset_date=before):
-                completed = previous.id
-                break
-        elif not initialized:
-            completed = upper  # Legacy/hand-edited config: baseline at first poll.
-        seen, verified = [], {}
-        last = cursor or completed
-        if upper > last:
-            async for msg in client.iter_messages(group, reverse=True, min_id=last,
-                                                  max_id=upper + 1, limit=slice_size):
+        discovered = history.comment_discovery(state)
+        posts = []
+        async for msg in client.iter_messages(source, reverse=True, min_id=discovered, limit=slice_size):
+            if interrupted():
+                return paused()
+            if msg.id <= discovered or (posts and msg.id <= posts[-1]):
+                raise ValueError("频道原帖扫描未向前推进")
+            posts.append(msg.id)
+        history.register_comment_posts(state, posts)
+        now = time.time()
+        thread = history.due_comment_thread(state, now)
+        if thread:
+            post, completed, upper, offset = thread
+            next_poll = now + max(60, 60 * int(item.get("minutes", 5)))
+            try:
+                root = await resolve_thread(client, source, group_id, post)
                 if interrupted():
                     return paused()
-                stats.scanned_messages += 1
-                last = msg.id
-                stats.first_message_id = stats.first_message_id or last
-                stats.last_message_id = last
-                media = monitor_media(msg, types)
-                if not media or not await is_comment(client, source, group, msg, verified):
-                    continue
-                stats.matched += 1
-                if history.contains(group.id, last):
-                    stats.skipped += 1
+                if root is not None:
+                    group, root_id = root
+                    limit = min(slice_size, match_limit)
+                    response = await client(GetRepliesRequest(
+                        group, root_id, offset, None, 0, limit, upper + 1 if upper else 0,
+                        completed, 0,
+                    ))
+                    if interrupted():
+                        return paused()
+                    rows = sorted(response.messages, key=lambda msg: msg.id, reverse=True)
+                    if any((offset and msg.id >= offset) or msg.id <= completed
+                           or (upper and msg.id > upper) for msg in rows):
+                        raise ValueError("评论分页超出扫描边界")
+                    upper = upper or (rows[0].id if rows else completed)
+                    seen = []
+                    for msg in rows:
+                        stats.scanned_messages += 1
+                        if (msg.id <= root_id or channel_id(getattr(msg, "peer_id", None)) != group_id
+                                or getattr(msg, "noforwards", False)):
+                            continue
+                        media = monitor_media(msg, types)
+                        if not media:
+                            continue
+                        stats.matched += 1
+                        if history.contains(group_id, msg.id):
+                            stats.skipped += 1
+                        else:
+                            seen.append(PendingMedia(group_id, msg.id, str(utils.get_peer_id(group)),
+                                                     source.title, *media))
+                    more = bool(rows)
+                    # Store the lookup route and the thread cursor atomically.
+                    stats.queued = history.commit_comment_page(
+                        route, post, seen, state=state, completed=completed if more else upper,
+                        upper=upper if more else 0, offset=rows[-1].id if more else 0,
+                        due=now if more else next_poll,
+                    )
                 else:
-                    seen.append(PendingMedia(group.id, last, str(utils.get_peer_id(group)),
-                                             group.title, *media))
-                if stats.matched >= match_limit:
-                    break
-        if interrupted():
-            return paused()
-        done = (last >= upper
-                or (stats.scanned_messages < slice_size and stats.matched < match_limit))
-        stats.scan_completed = max(completed, upper) if done else completed
-        stats.queued = history.commit_scan_batch(
-            group.id, seen, completed=stats.scan_completed, upper=0 if done else upper,
-            cursor=0 if done else last, direction="oldest", media_types="comments",
-            account_id=route, comment_route=route,
-        )
-        stats.more_pending = not done
+                    _defer_thread(history, route, state, thread, next_poll)
+            except (MessageIdInvalidError, MsgIdInvalidError, ChannelPrivateError):
+                # Continue with other threads; do not advance this thread's floor.
+                _defer_thread(history, route, state, thread, next_poll)
+        stats.more_pending = (len(posts) >= slice_size
+                              or history.due_comment_thread(state, now) is not None)
         return stats
     finally:
         history.close()
+
+
+def _defer_thread(history, route, state, thread, next_poll):
+    post, completed, upper, offset = thread
+    history.commit_comment_page(route, post, [], state=state, completed=completed,
+                                upper=upper, offset=offset, due=next_poll)

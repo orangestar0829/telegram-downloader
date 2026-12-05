@@ -179,6 +179,31 @@ class DownloadHistory:
                        WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id;
                    END"""
             )
+            if "post_id" not in {
+                row[1] for row in self._connection.execute("PRAGMA table_info(comment_routes)")
+            }:
+                self._connection.execute(
+                    "ALTER TABLE comment_routes ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0"
+                )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_discovery (
+                    route TEXT PRIMARY KEY, discovered INTEGER NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_threads (
+                    route TEXT NOT NULL, post_id INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    upper_id INTEGER NOT NULL DEFAULT 0,
+                    offset_id INTEGER NOT NULL DEFAULT 0,
+                    due REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY(route,post_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE INDEX IF NOT EXISTS comment_threads_due
+                   ON comment_threads(route,due,post_id)"""
+            )
             pending_columns = {
                 row[1] for row in self._connection.execute("PRAGMA table_info(pending_media)")
             }
@@ -354,6 +379,63 @@ class DownloadHistory:
     def enqueue_media(self, items: list[PendingMedia]) -> int:
         with self._lock, self._connection:
             return sum(self._enqueue(item) for item in items)
+
+    def comment_discovery(self, route: str) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT discovered FROM comment_discovery WHERE route=?", (route,),
+            ).fetchone()
+            return row[0] if row else 0
+
+    def register_comment_posts(self, route: str, posts: list[int]) -> None:
+        if not posts:
+            return
+        with self._lock, self._connection:
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO comment_threads(route,post_id) VALUES(?,?)",
+                [(route, post) for post in posts],
+            )
+            self._connection.execute(
+                """INSERT INTO comment_discovery(route,discovered) VALUES(?,?)
+                   ON CONFLICT(route) DO UPDATE SET discovered=max(discovered,excluded.discovered)""",
+                (route, max(posts)),
+            )
+
+    def due_comment_thread(self, route: str, now: float):
+        with self._lock:
+            return self._connection.execute(
+                """SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                   WHERE route=? AND due<=? ORDER BY due,post_id LIMIT 1""",
+                (route, now),
+            ).fetchone()
+
+    def commit_comment_page(self, route: str, post: int, items: list[PendingMedia],
+                            *, state: str, completed: int, upper: int, offset: int, due: float) -> int:
+        """Advance a single thread only with its durable, routed pending items."""
+        with self._lock, self._connection:
+            queued = sum(self._enqueue(item) for item in items)
+            self._connection.executemany(
+                """INSERT INTO comment_routes(peer_id,message_id,route,post_id)
+                   SELECT peer_id,message_id,?,? FROM pending_media
+                   WHERE peer_id=? AND message_id=?
+                   ON CONFLICT(peer_id,message_id,route) DO UPDATE SET post_id=excluded.post_id""",
+                [(route, post, item.peer_id, item.message_id) for item in items],
+            )
+            self._connection.execute(
+                """UPDATE comment_threads SET completed=?,upper_id=?,offset_id=?,due=?
+                   WHERE route=? AND post_id=?""",
+                (completed, upper, offset, due, state, post),
+            )
+            return queued
+
+    def comment_parent_post(self, route: str, peer_id: int, message_id: int) -> int | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT post_id FROM comment_routes
+                   WHERE route=? AND peer_id=? AND message_id=? AND post_id>0""",
+                (route, peer_id, message_id),
+            ).fetchone()
+            return row[0] if row else None
 
     def commit_scan_batch(
         self, peer_id: int, items: list[PendingMedia], *,
