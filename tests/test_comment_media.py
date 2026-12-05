@@ -64,6 +64,8 @@ class Server:
         self.windows = []
         self.fail = None
         self.private_roots = set()
+        self.discussions = {}
+        self.reply_pages = {}
         self.page_cap = None
 
     async def get_entity(self, target):
@@ -77,12 +79,16 @@ class Server:
         if isinstance(req, GetDiscussionMessageRequest):
             if self.fail:
                 raise self.fail
+            if req.msg_id in self.discussions:
+                return self.discussions[req.msg_id]
             return NS(messages=[self.msgs[3 if req.msg_id == 888 else 2], self.msgs[self.roots[req.msg_id]]],
                       chats=[self.group])
         assert isinstance(req, GetRepliesRequest)
         if req.msg_id in self.private_roots:
             raise ChannelPrivateError(request=req)
         assert req.peer is self.group
+        if req.msg_id in self.reply_pages:
+            return NS(messages=self.reply_pages[req.msg_id])
         rows = [m for m in self.msgs.values() if m.reply_to and
                 (m.reply_to.reply_to_top_id or m.reply_to.reply_to_msg_id) == req.msg_id
                 and (not req.offset_id or m.id < req.offset_id)]
@@ -181,6 +187,52 @@ def test_private_thread_does_not_block_other_posts_or_move_floor(local_history, 
     assert pending(local_history) == [30, 8, 7, 6]
 
 
+@pytest.mark.parametrize("failure", ["missing_group", "multiple_roots", "invalid_page"])
+def test_invalid_thread_preserves_checkpoint_and_allows_other_posts(local_history, monkeypatch, failure):
+    clock = [0]
+    monkeypatch.setattr(cm.time, "time", lambda: clock[0])
+    server, row = Server(), source_row()
+    assert scan(server, row, match_limit=1).more_pending
+    assert pending(local_history) == [8]
+    lane = cm.monitor_rows([row])[1]
+    lane["source_peer"] = SOURCE
+    state = f"{cm.route_key(lane, 'default', SOURCE)}/group/{GROUP}"
+    checkpoint = local_history.due_comment_thread(state, clock[0])
+    assert checkpoint == (888, 0, 8, 8)
+
+    server.posts[889] = message(889, peer=SOURCE)
+    server.msgs[30] = message(30, reply=3)
+    if failure == "missing_group":
+        server.discussions[888] = NS(messages=[server.msgs[2]], chats=[server.src])
+    elif failure == "multiple_roots":
+        duplicate = message(4, forward=SOURCE, post=888, kind=None)
+        server.discussions[888] = NS(messages=[server.msgs[2], duplicate], chats=[server.group])
+    else:
+        # The server repeated the prior page boundary instead of moving backwards.
+        server.reply_pages[2] = [server.msgs[8]]
+
+    assert scan(server, row, match_limit=1).more_pending
+    assert local_history.due_comment_thread(state, clock[0]) == (889, 0, 0, 0)
+    assert sum(r.queued for r in drain(server, row, match_limit=1)) == 1
+    assert pending(local_history) == [8, 30]
+    assert local_history.due_comment_thread(state, clock[0]) is None
+    assert local_history.due_comment_thread(state, clock[0] + 300) == checkpoint
+
+    if failure != "invalid_page":
+        attempts = len(server.calls)
+        with pytest.raises(cm._InvalidCommentThread):
+            asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 8))
+        assert not any(isinstance(r, GetRepliesRequest) for r in server.calls[attempts:])
+
+    server.discussions.clear()
+    server.reply_pages.clear()
+    clock[0] += 301
+    assert sum(r.queued for r in drain(server, row, match_limit=1)) == 2
+    assert pending(local_history) == [8, 30, 7, 6]
+    source, reply = asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 8))
+    assert source is server.src and reply is server.msgs[8]
+
+
 def test_transient_error_and_pause_do_not_drop_work(local_history):
     server, row = Server(), source_row()
     server.fail = FloodWaitError(request=None, capture=42)
@@ -188,6 +240,9 @@ def test_transient_error_and_pause_do_not_drop_work(local_history):
         scan(server, row)
     assert not pending(local_history)
     assert scan(server, row, should_pause=lambda: True).scan_paused
+    server.fail = ValueError("unrelated lookup error")
+    with pytest.raises(ValueError, match="unrelated lookup error"):
+        scan(server, row)
     server.fail = None
     assert sum(r.queued for r in drain(server, row)) == 3
 

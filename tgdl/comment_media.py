@@ -17,6 +17,16 @@ from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.realtime import resolve_realtime_peer
 
 
+class _InvalidCommentThread(ValueError):
+    """A per-post response whose discussion route or page is unsafe to use."""
+
+
+_UNREADABLE_THREAD_ERRORS = (
+    ChannelPrivateError, MessageIdInvalidError, MsgIdInvalidError,
+)
+_DEFER_THREAD_ERRORS = (*_UNREADABLE_THREAD_ERRORS, _InvalidCommentThread)
+
+
 def monitor_rows(rows, bindings=None):
     """Derive scheduled comment lanes, without persisting them or reserving live slots."""
     result = []
@@ -80,11 +90,11 @@ async def resolve_thread(client, source, group_id, post):
     if not roots:
         return None
     if len(roots) != 1:
-        raise ValueError("无法唯一确认原帖的评论线程")
+        raise _InvalidCommentThread("无法唯一确认原帖的评论线程")
     group = next((c for c in discussion.chats if isinstance(c, Channel)
                   and c.id == group_id and c.megagroup), None)
     if group is None:
-        raise ValueError("原帖评论线程缺少关联讨论组")
+        raise _InvalidCommentThread("原帖评论线程缺少关联讨论组")
     if getattr(group, "noforwards", False):
         return None
     return group, roots[0].id
@@ -109,7 +119,8 @@ async def transfer_comment(client, history, item, account_id, expected_group, mi
             group, root, offset_id=mid + 1, offset_date=None, add_offset=0,
             limit=1, max_id=mid + 1, min_id=mid - 1, hash=0,
         ))
-    except (ChannelPrivateError, MessageIdInvalidError, MsgIdInvalidError):
+    except _UNREADABLE_THREAD_ERRORS:
+        # An invalid handoff is retryable, not evidence that the reply is unreadable.
         return source, None
     msg = next((m for m in result.messages if m.id == mid
                 and channel_id(getattr(m, "peer_id", None)) == group_id
@@ -176,7 +187,7 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
                     rows = sorted(response.messages, key=lambda msg: msg.id, reverse=True)
                     if any((offset and msg.id >= offset) or msg.id <= completed
                            or (upper and msg.id > upper) for msg in rows):
-                        raise ValueError("评论分页超出扫描边界")
+                        raise _InvalidCommentThread("评论分页超出扫描边界")
                     upper = upper or (rows[0].id if rows else completed)
                     seen = []
                     for msg in rows:
@@ -202,7 +213,7 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
                     )
                 else:
                     _defer_thread(history, route, state, thread, next_poll)
-            except (MessageIdInvalidError, MsgIdInvalidError, ChannelPrivateError):
+            except _DEFER_THREAD_ERRORS:
                 # Continue with other threads; do not advance this thread's floor.
                 _defer_thread(history, route, state, thread, next_poll)
         stats.more_pending = (len(posts) >= slice_size
