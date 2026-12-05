@@ -24,6 +24,7 @@ from telethon.errors import (
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
+    FilerefUpgradeNeededError,
     FloodPremiumWaitError,
     FloodWaitError,
     UserAlreadyParticipantError,
@@ -1157,6 +1158,7 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    thread_reference: bool = False,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1336,11 +1338,15 @@ async def _download_one(
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
                     media = getattr(target, "media", target)
+                    # Passing a Message makes Telethon refresh an expired document
+                    # via get_messages(group, id). A viewer of a post's comments
+                    # may only read this reply through the original post thread.
+                    wire_target = media if thread_reference and isinstance(target, Message) else target
                     document = media if isinstance(media, Document) else getattr(media, "document", None)
                     photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
                     if not (isinstance(client, DiagnosticTelegramClient) and expected_suffix is not None
                             and isinstance(document if document is not None else photo, (Document, Photo))):
-                        return await client.download_media(target, file=file, progress_callback=callback)
+                        return await client.download_media(wire_target, file=file, progress_callback=callback)
 
                     sink = StreamWriter(Path(file), idle, on_restart=reset_monitored_progress)
                     if isinstance(photo, Photo) and isinstance(
@@ -1349,12 +1355,12 @@ async def _download_one(
                         # These variants are already inline with the message,
                         # and Telethon writes them synchronously. Fetch only
                         # this bounded inline payload in memory without pacing.
-                        cached = await client.download_media(target, file=bytes)
+                        cached = await client.download_media(wire_target, file=bytes)
                         if not cached:
                             return None
                         await sink.write(cached)
                     else:
-                        result = await client.download_media(target, file=sink, progress_callback=callback)
+                        result = await client.download_media(wire_target, file=sink, progress_callback=callback)
                         if result is None:
                             return None
                     return sink.path
@@ -1610,13 +1616,15 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                thread_reference=refresh_message is not None,
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
             if (refresh_message is not None and not refreshed_reference and isinstance(
-                exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError),
+                exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+                      FilerefUpgradeNeededError),
             )):
                 refreshed_reference = True
                 identity = _download_media_identity(message)
