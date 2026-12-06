@@ -546,6 +546,8 @@ class _App(LinkDownloadUI):
         sb = ttk.Scrollbar(chats, orient="vertical", command=self.tree.yview)
         sb.pack(side="left", fill="y", pady=6)
         self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<<TreeviewSelect>>", self._gallery_target_changed)
+        self.manual_var.trace_add("write", self._gallery_target_changed)
 
         side = ttk.Frame(chats)
         side.pack(side="left", fill="y", padx=6, pady=6)
@@ -2505,9 +2507,12 @@ class _App(LinkDownloadUI):
 
     def _manual_busy_notice(self):
         owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
-        token = current_account_id.set(owner)
+        viewer = self._selected_view_account()
+        token = current_account_id.set(viewer)
         try:
-            self._log("[下载] 已有下载任务在执行，请先完成或取消当前任务。\n")
+            suffix = ("请先完成或取消当前任务。" if viewer == owner else
+                      f"请等账号 {account_identity.label(owner)} 的任务完成，或切到该账号取消。")
+            self._log("[下载] 已有下载任务在执行，" + suffix + "\n")
         finally:
             current_account_id.reset(token)
 
@@ -2527,6 +2532,21 @@ class _App(LinkDownloadUI):
             self._update_download_progress(f"{prefix}manual:{key}", label, done, total, state, *rate)
         return progress
 
+    def _clear_manual_gallery(self):
+        self._gallery_generation = getattr(self, "_gallery_generation", 0) + 1
+        self._gallery_source = self._gallery_target = None
+        stale = getattr(self, "_manual_jobs", {}).get(self.load_gallery_btn)
+        if stale is not None:
+            stale.cancel()
+        self._populate_gallery([])
+        self._gallery_entity = None
+        self._gallery_title = ""
+
+    def _gallery_target_changed(self, *_):
+        target = getattr(self, "_gallery_target", None)
+        if target is not None and target != self._selected_target():
+            self._clear_manual_gallery()
+
     def on_load_gallery(self) -> None:
         if self._task_running(self.load_gallery_btn):
             return
@@ -2539,6 +2559,8 @@ class _App(LinkDownloadUI):
             return
         limit_raw = self.g_limit.get().strip()
         types_raw = self._types_string()
+        self._gallery_target_changed()
+        self._gallery_target = target
         generation = self._gallery_generation = getattr(self, "_gallery_generation", 0) + 1
 
         async def load(client, _settings):
@@ -2550,7 +2572,7 @@ class _App(LinkDownloadUI):
             def apply():
                 if (not self._closing and generation == self._gallery_generation
                         and self._selected_view_account() == job.account and job.current(self)
-                        and not job.interrupted.is_set()):
+                        and self._selected_target() == target and not job.interrupted.is_set()):
                     self._gallery_source = job
                     self._gallery_entity, self._gallery_title = entity, title
                     self._populate_gallery(items)
@@ -2566,8 +2588,10 @@ class _App(LinkDownloadUI):
         if job is None:
             return
         source = getattr(self, "_gallery_source", None)
-        if source is not None and (source.account != job.account or not source.current(self)):
-            self.messagebox.showinfo("媒体列表已过期", "请使用当前账号重新加载媒体。")
+        if source is not None and (source.account != job.account or not source.current(self)
+                                   or self._selected_target() != self._gallery_target):
+            self._clear_manual_gallery()
+            self.messagebox.showinfo("媒体列表已过期", "请重新加载当前频道的媒体。")
             return
         selected = [item for var, item in self.gallery_cells if var.get()]
         if not selected:
@@ -2916,19 +2940,12 @@ class _App(LinkDownloadUI):
             mode_var.set(MONITOR_MODE_LABELS[SCHEDULED])
         self._monitor_set_types("photo,video")
         self._monitor_refresh()
-        self._gallery_generation = getattr(self, "_gallery_generation", 0) + 1
-        self._gallery_source = None
-        stale = getattr(self, "_manual_jobs", {}).get(self.load_gallery_btn)
-        if stale is not None:
-            stale.cancel()
+        self._clear_manual_gallery()
         for widget in (
             self.download_btn, self.load_gallery_btn, self.save_sel_btn,
             self.parse_btn,
         ):
             self._restore_task_button(widget)
-        self._populate_gallery([])
-        self._gallery_entity = None
-        self._gallery_title = ""
         self._link_controls()
         self._set_main_log_account_filter(account_id)
         self._refresh_log_views()

@@ -397,3 +397,60 @@ def test_runtime_disconnect_waits_for_secondary_manual_cleanup(tmp_path, monkeyp
             await app.loop.close()
 
     asyncio.run(scenario())
+
+
+def test_channel_change_never_paints_or_saves_previous_channel(tmp_path, monkeypatch):
+    app, _, _, pump, errors = manual_app(tmp_path)
+    gallery_spies(app, monkeypatch)
+    saves = []
+
+    async def save(*args, **kwargs):
+        saves.append(args)
+
+    monkeypatch.setattr(gui, "save_items", save)
+
+    async def scenario():
+        app.on_load_gallery()
+        await app.loop.drain()  # Tk has not applied the original result.
+        app.manual_var.set("@next")
+        pump()
+        assert not app.gallery_cells
+
+        app.on_load_gallery()
+        await app.loop.drain()
+        pump()
+        assert app.gallery_cells
+        app.manual_var.set("@third")
+        app.on_save_selected()  # Simulate a click before Tk delivers <<TreeviewSelect>>.
+        await app.loop.drain()
+        pump()
+        assert errors and not saves and not app.gallery_cells
+
+        app.on_load_gallery()
+        await app.loop.drain()
+        pump()
+        app.manual_var.set("@fourth")
+        app._gallery_target_changed()
+        assert not app.gallery_cells and app._gallery_entity is None
+
+    asyncio.run(scenario())
+
+
+def test_other_account_busy_notice_visible_in_requester_log(tmp_path, monkeypatch):
+    app, _, _, _, _ = manual_app(tmp_path)
+    messages = []
+    app._log = lambda text: messages.append((current_account_id.get(), text))
+
+    async def scenario():
+        wait = asyncio.Event()
+        async def transfer(*args, **opts):
+            await wait.wait()
+        monkeypatch.setattr(gui, "download_channel", transfer)
+        app.on_download()
+        app._switch_main_account("default")
+        app.on_download()
+        wait.set()
+        await app.loop.drain()
+        assert any(owner == "default" and "已有下载任务" in text for owner, text in messages)
+
+    asyncio.run(scenario())
