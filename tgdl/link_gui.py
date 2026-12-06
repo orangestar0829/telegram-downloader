@@ -3,6 +3,8 @@ import asyncio
 from dataclasses import dataclass, field
 import threading
 
+from telethon.errors import FloodWaitError, FloodPremiumWaitError
+
 from tgdl.account_context import current_account_id
 from tgdl.accounts import DEFAULT_ACCOUNT
 from tgdl.config import load_settings
@@ -14,8 +16,12 @@ from tgdl.message_links import LinkRequest
 @dataclass
 class _LinkJob:
     cancelled: threading.Event = field(default_factory=threading.Event)
+    started: bool = False
     task: object = None
     future: object = None
+
+    def mark_started(self):
+        self.started = True
 
     def cancel(self, loop):
         if self.cancelled.is_set():
@@ -116,11 +122,13 @@ class LinkDownloadUI:
                 log("正在读取指定消息")
                 result = await save_link(client, request, account=account, settings=settings, kinds=kinds,
                                          slots=self._slots, is_current=current, stopping=stopping,
-                                         on_status=log, on_progress=progress,
+                                         on_start=job.mark_started, on_status=log, on_progress=progress,
                                          on_saved=lambda text: self._log_download_account(account, text))
                 log(result)
             except asyncio.CancelledError:
                 self._log_account(account, "[链接下载] 已取消；已保存的文件不会删除")
+            except (FloodWaitError, FloodPremiumWaitError) as exc:
+                self._log_account(account, f"[链接下载] Telegram 要求等待 {exc.seconds} 秒；本次已结束，不自动重试")
             except Exception as exc:
                 self._log_account(account, f"[链接下载] 失败：{exc}")
             finally:

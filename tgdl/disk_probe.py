@@ -141,6 +141,13 @@ async def read_ledger(read, *args):
     return await _run_disk(read, *args, pool=_LEDGER)
 
 
+async def ledger_step(offload, operation, *args, **kwargs):
+    """A manual request shares the GUI loop: drain its SQLite call even on cancel."""
+    if offload:
+        return await finish_file_write(operation, *args, **kwargs)
+    return operation(*args, **kwargs)
+
+
 async def read_tdln_progress(read, *args, path, dedupe):
     """Best effort only; at most two slow reads and no reserved media seats."""
     return await _run_disk(read, *args, path=path, dedupe=dedupe, pool=_PROGRESS, cap=2)

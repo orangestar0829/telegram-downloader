@@ -209,3 +209,112 @@ def test_comments_refuse_linked_directory(tmp_path):
         pytest.skip("symlinks unavailable")
     with pytest.raises(TGDLInputError, match="目录联接"):
         _comment_folder(source,333,"videos")
+
+
+def test_cancel_during_sqlite_open_or_acquire_does_not_block_loop_or_leak(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    import tgdl.link_download as ld
+    db = tmp_path / "locked.sqlite"
+    settings = NS(download_dir=tmp_path/"out", temp_download_dir=None, media_concurrency=2,
+                  media_retries=0, chunk_concurrency=1)
+    entered, opened, held, drop = (threading.Event() for _ in range(4))
+
+    class Delayed(DownloadHistory):
+        def __init__(self):
+            entered.set()
+            super().__init__(db)
+            opened.set()
+        def try_claim(self, *args, **kwargs):
+            token = super().try_claim(*args, **kwargs)
+            assert token
+            held.set()
+            assert drop.wait(2)
+            return token
+
+    with closing(DownloadHistory(db)):
+        pass
+    monkeypatch.setattr(ld, "DownloadHistory", Delayed)
+    async def run():
+        client, slots = FakeClient(), SlotCoordinator()
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            job = asyncio.create_task(save_link(client, LinkRequest.parse(COMMENT), account="B",
+                settings=settings, kinds={"video"}, slots=slots, on_progress=None, on_saved=lambda s:None))
+            assert await asyncio.to_thread(entered.wait,1)
+            # The shared event loop can still dispatch other coroutines while SQLite waits.
+            await asyncio.sleep(.03)
+            assert not opened.is_set()
+            writer.rollback()
+            assert await asyncio.to_thread(held.wait,1)
+            job.cancel()
+            await asyncio.sleep(.02)
+            assert not job.done()
+            drop.set()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        assert not client.media_calls and slots.base_in_use("B") == 0
+        with closing(DownloadHistory(db)) as h:
+            assert not h.active_claims() and not h.contains(333,19)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", ["FloodWaitError","FloodPremiumWaitError"])
+def test_known_server_wait_ends_manual_link_without_fast_retry(tmp_path, monkeypatch, error):
+    from telethon import errors
+    import tgdl.link_download as ld
+    db=tmp_path/"hist.db"
+    monkeypatch.setattr(ld,"DownloadHistory",lambda: DownloadHistory(db))
+    c=FakeClient()
+    calls=[]
+    async def waiting(target, **kwargs):
+        calls.append(target)
+        raise getattr(errors,error)(request=None,capture=120)
+    c.download_media=waiting
+    with pytest.raises(getattr(errors,error)) as caught:
+        asyncio.run(save_link(c,LinkRequest.parse(COMMENT),account="B",
+            settings=NS(download_dir=tmp_path/"out",temp_download_dir=None,media_concurrency=1,
+                        media_retries=2,chunk_concurrency=1),kinds={"video"},slots=SlotCoordinator(),
+            on_saved=lambda s:None,on_progress=None))
+    assert caught.value.seconds==120 and len(calls)==1
+    with closing(DownloadHistory(db)) as h:
+        assert not h.active_claims() and not h.contains(333,19) and not h.pending_count()
+
+
+@pytest.mark.parametrize("chunk", [False,True])
+def test_graceful_stop_during_staging_never_starts_media(tmp_path, monkeypatch, chunk):
+    import tgdl.link_download as ld
+    from tgdl import chunked, downloader
+    from contextlib import asynccontextmanager
+    db = tmp_path / "history.db"
+    monkeypatch.setattr(ld, "DownloadHistory", lambda: DownloadHistory(db))
+    stopped=False
+    c=FakeClient()
+    if chunk:
+        c.reply.media.document.size=100*1024*1024
+        c.iter_download=lambda *a,**k: pytest.fail("should not start any chunk")
+        original=chunked.run_staging_write
+        async def prepare(*args,**kwargs):
+            nonlocal stopped
+            result=await original(*args,**kwargs)
+            if args[0] is chunked.prepare_staging_file:
+                stopped=True
+            return result
+        monkeypatch.setattr(chunked,"run_staging_write",prepare)
+    else:
+        original=downloader._owned_staging
+        @asynccontextmanager
+        async def stage(*args,**kwargs):
+            nonlocal stopped
+            async with original(*args,**kwargs) as v:
+                stopped=True
+                yield v
+        monkeypatch.setattr(downloader,"_owned_staging",stage)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(save_link(c,LinkRequest.parse(COMMENT),account="B",
+            settings=NS(download_dir=tmp_path/"out",temp_download_dir=None,media_concurrency=2,
+                        media_retries=2,chunk_concurrency=2),kinds={"video"},slots=SlotCoordinator(),
+            stopping=lambda: stopped,on_saved=lambda s:None,on_progress=None))
+    assert not c.media_calls and not list((tmp_path/"out").rglob("*.mp4"))
+    with closing(DownloadHistory(db)) as h:
+        assert not h.active_claims() and not h.contains(333,19)

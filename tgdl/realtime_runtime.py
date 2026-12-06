@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import (
-    disk_volume_view, finish_file_write, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
+    disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
     read_recovery_disk, read_ssd,
 )
 from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
@@ -155,7 +155,7 @@ async def _owned_publication(ledger, token):
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
                          current, epoch=None, claim_token=None, on_commit=None, on_outcome=None,
-                         ssd_source=False, hold_revision=None):
+                         ssd_source=False, hold_revision=None, manual_link=False):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -172,9 +172,10 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
         pending = None
         async with _owned_publication(ledger, token):
             while True:
-                if not current():
+                if not await ledger_step(manual_link, current):
                     raise DownloadLeaseLost("Publication owner changed")
-                snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
+                snapshot = await ledger_step(manual_link, ledger.realtime_publication_state,
+                                             job.peer_id, job.message_id)
                 intent, completed = snapshot
                 inactive_intent = None
                 if intent is not None and intent[0] != token:
@@ -211,20 +212,29 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
 
                 if pending is None:
                     # Only local ledger metadata, no media-volume lookup or write.
-                    phase, result = step()
+                    phase, result = await ledger_step(manual_link, step)
                 else:
                     # Only an issued link/rename needs draining: never delete its
                     # TemporaryDirectory early, even when stopping the monitor.
-                    def commit(outcome):
+                    def commit_record(outcome):
                         if outcome[0] == "linked":
                             outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
                                                               pending, claim_token, hold_revision=hold_revision)
-                            if outcome[1] is not None and on_commit:
-                                on_commit()
+                        return outcome
+
+                    def notify(outcome):
+                        if outcome[0] == "finished" and outcome[1] is not None and on_commit:
+                            on_commit()
                         return report(outcome)
 
                     try:
-                        phase, result = await finish_file_write(step, on_result=commit)
+                        if manual_link:
+                            # A cancellation after a link was issued must drain its ledger commit too.
+                            phase, result = await finish_file_write(lambda: commit_record(step()), on_result=notify)
+                        else:
+                            phase, result = await finish_file_write(
+                                step, on_result=lambda v: notify(commit_record(v)) if v[0] == "linked" else report(v),
+                            )
                     except FileExistsError:
                         # Someone took the candidate after the probe. No overwrite;
                         # the next iteration selects a new path and updates the intent.

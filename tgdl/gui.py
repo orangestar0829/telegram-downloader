@@ -4355,6 +4355,10 @@ class _App(LinkDownloadUI):
                 self.root.winfo_screenheight(),
             )
         self._closing = True
+        if decision:
+            for owner, job in tuple(link_jobs.items()):
+                if not job.started:
+                    self._cancel_link(owner)
         if dialog := getattr(self, "_login_dialog", None):
             dialog.cancel()
         if tdln_dialog := getattr(self, "_tdln_setup_dialog", None):

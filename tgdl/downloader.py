@@ -66,7 +66,7 @@ from tgdl.monitor_rpc import (
 )
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
-from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read_ssd, setup_disk_folder
+from tgdl.disk_probe import ensure_directory, finish_file_write, ledger_step, read_disk, read_ssd, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
@@ -1112,9 +1112,9 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
 
 
 async def _publish_on_destination(source, folder, size, suffix, publish, *, require_current,
-                                  committed, fresh_root=None, ssd_source=False):
+                                  committed, fresh_root=None, ssd_source=False, manual_link=False):
     """Publish once from local bytes, staging on the actual destination if needed."""
-    require_current()
+    await ledger_step(manual_link, require_current)
     same = await same_volume(source, folder, ssd_source=ssd_source)
     # Fresh pushes allocate in the controlled global cache before the channel
     # binding is known. On SMB there may be no volume ID even on the same
@@ -1123,7 +1123,7 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
     root = Path(fresh_root).absolute() if fresh_root is not None else None
     if same is True or (same is None and root is not None and _in_private_cache(source, root)
                         and folder.absolute().is_relative_to(root)):
-        require_current()
+        await ledger_step(manual_link, require_current)
         try:
             return await publish(source)
         except _CrossVolumePublication:
@@ -1131,7 +1131,7 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
             # Only the atomic publication operation raises this exception.
             if committed():
                 raise
-    require_current()
+    await ledger_step(manual_link, require_current)
     # This second stage has no source SSD reservation. Only reclaim it in
     # the background after a confirmed commit and after closing its owner.
     async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
@@ -1140,12 +1140,12 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
         # the same actual volume identity as the publication decision.
         device = (await read_disk(_volume_identity, folder)) or None
         async with _copy_lock(device):
-            require_current()
+            await ledger_step(manual_link, require_current)
             stop = threading.Event()
             await finish_file_write(_copy_staged_media, source, partial, stop, on_cancel=stop.set)
         if await read_disk(_regular_media_size, partial) != size:
             raise IOError("Staged media copy size mismatch")
-        require_current()
+        await ledger_step(manual_link, require_current)
         return await publish(partial)
 
 
@@ -1174,6 +1174,7 @@ async def _download_one(
     scheduled_tdln_settings=None,
     tdln_batches=None,
     thread_reference: bool = False,
+    manual_link: Callable | None = None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1193,7 +1194,7 @@ async def _download_one(
 
         assert history is not None and peer_id is not None and account_id and claim_token
         while True:
-            intent = history.publication_intent(peer_id, message.id)
+            intent = await ledger_step(manual_link, history.publication_intent, peer_id, message.id)
             if intent is not None and await publication_is_active(history, intent):
                 return None
             recovered = (await read_disk(history._verify_local_intent, intent, path=intent[1],
@@ -1202,7 +1203,7 @@ async def _download_one(
             if (existing is not None and recovered is None
                     and await read_disk(_regular_media_size, existing[0]) != existing[1]):
                 return None
-            matched, result = history.finish_claimed_publication(
+            matched, result = await ledger_step(manual_link, history.finish_claimed_publication,
                 peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
                 intent=intent, recovered=recovered, inactive_intent=intent,
             )
@@ -1233,9 +1234,9 @@ async def _download_one(
         if on_preflight_skip is not None:
             on_preflight_skip()
 
-    require_claim()
+    await ledger_step(manual_link, require_claim)
     if skip_existing and history is not None and peer_id is not None:
-        if history.contains(peer_id, message.id):
+        if await ledger_step(manual_link, history.contains, peer_id, message.id):
             preflight_skip()
             return None
     target = download_target(message)
@@ -1250,7 +1251,7 @@ async def _download_one(
     async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
         result = await record_claimed(lambda: (path, False), existing=(path, size))
         if result is None:
-            require_claim()
+            await ledger_step(manual_link, require_claim)
         return result
 
     if skip_existing and expected_size is not None and expected_suffix is not None:
@@ -1320,11 +1321,13 @@ async def _download_one(
                  _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
                                 cache_lease=cache_lease))
         async with stage as temporary:
-            require_claim()
+            await ledger_step(manual_link, require_claim)
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
+            if manual_link:
+                await ledger_step(True, begin_transport)
             tdln_resumed = None
             with (
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
@@ -1362,6 +1365,8 @@ async def _download_one(
                     # MediaIdle starts this coroutine in its own task. A live
                     # mode change can still land after the caller queued it.
                     begin_transport()
+                    if manual_link:
+                        manual_link()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
@@ -1457,6 +1462,7 @@ async def _download_one(
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
+                            **({"before_request": manual_link} if manual_link else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
                     except ChunkDownloadStalled as exc:
@@ -1478,7 +1484,7 @@ async def _download_one(
                         file /= "normal" + expected_suffix
                     saved = await monitored_direct_download(str(file))
             media_elapsed = max(time.monotonic() - media_started, 0.001)
-            require_claim()
+            await ledger_step(manual_link, require_claim)
             if not saved:
                 if transfer_started and monitor_flow is not None:
                     raise MediaTransferFailure("媒体传输结束，但没有返回文件")
@@ -1595,6 +1601,7 @@ async def _download_one(
                     current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
                     claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
                     ssd_source=ssd_parent is not None and source == saved_path,
+                    **({"manual_link": True} if manual_link else {}),
                 )
                 return final_path if published else None
 
@@ -1607,6 +1614,7 @@ async def _download_one(
             return await _publish_on_destination(
                 saved_path, dest_dir, size, suffix, publish_ready,
                 require_current=require_claim, committed=committed, ssd_source=ssd_parent is not None,
+                **({"manual_link": True} if manual_link else {}),
             )
 
 
@@ -1635,6 +1643,7 @@ async def _download_with_retry(
     scheduled_tdln_settings=None,
     tdln_batches=None,
     refresh_message: Callable | None = None,
+    manual_link: Callable | None = None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1686,6 +1695,7 @@ async def _download_with_retry(
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
+                **({"manual_link": manual_link} if manual_link else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
@@ -1702,6 +1712,9 @@ async def _download_with_retry(
                         updated = await refresh_message()
                     except asyncio.CancelledError:
                         report("已取消", existing_only=True)
+                        raise
+                    except (FloodWaitError, FloodPremiumWaitError):
+                        report("限流等待")
                         raise
                     except Exception:
                         report("失败")
@@ -1721,7 +1734,7 @@ async def _download_with_retry(
                 report("等待刷新引用", existing_only=True)
                 raise
             if isinstance(exc, FloodWaitError) or (
-                monitor_flow is not None and isinstance(exc, FloodPremiumWaitError)
+                (monitor_flow is not None or manual_link) and isinstance(exc, FloodPremiumWaitError)
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
