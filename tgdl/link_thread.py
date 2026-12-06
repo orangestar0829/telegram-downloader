@@ -102,19 +102,19 @@ async def _iter_replies(client, source, group, origin, on_skip):
         messages = getattr(page, "messages", None)
         if not isinstance(messages, (list, tuple)) or len(messages) > _PAGE:
             raise TGDLInputError("评论分页结果异常，未能确认已读完")
-        if not messages:
-            return
         # Check peer protection in freshly returned entities as well as the initial root.
         for entity in getattr(page, "chats", ()):
             if isinstance(entity, Channel) and entity.id in (source.id, group.id):
                 _permitted(entity)
+        if not messages:
+            return
         # Some servers return a shorter-than-requested page or repeat the boundary
         # row. Neither proves EOF. Advance on text, deleted and service rows too.
         previous = offset or MAX_MESSAGE_ID + 1
         next_offset = previous
         for message in messages:
             mid = getattr(message, "id", None)
-            if not isinstance(mid, int) or not root < mid <= previous:
+            if type(mid) is not int or not root < mid <= min(previous, MAX_MESSAGE_ID):
                 raise TGDLInputError("评论分页编号异常，已停止，不能确认已读完")
             if mid == previous:
                 continue

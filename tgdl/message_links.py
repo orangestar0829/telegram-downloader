@@ -6,7 +6,7 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from telethon.errors import ChannelPrivateError
-from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
+from telethon.tl.functions.messages import GetRepliesRequest
 from telethon.tl.types import Channel, Message, MessageEmpty, PeerChannel
 
 from tgdl.errors import TGDLInputError
@@ -157,17 +157,12 @@ async def resolve_link(client, request: LinkRequest):
         raise TGDLInputError("这个原帖没有可访问的评论区")
     if request.original and group_id != target.peer:
         raise TGDLInputError("评论链接不属于这个原帖的讨论组")
-    discussion = await client(GetDiscussionMessageRequest(source, parent.mid))
-    roots = [m for m in discussion.messages if _channel_id(getattr(m, "peer_id", None)) == group_id
-             and getattr(getattr(m, "fwd_from", None), "channel_post", None) == parent.mid
-             and _channel_id(getattr(getattr(m, "fwd_from", None), "from_id", None)) == source.id]
-    group = next((g for g in discussion.chats
-                  if isinstance(g, Channel) and g.id == group_id and g.megagroup), None)
-    if len(roots) != 1 or group is None or not 0 < roots[0].id < reply:
+    from tgdl.link_thread import discussion_root
+
+    binding = await discussion_root(client, source, post)
+    if binding is None or binding[1] >= reply:
         raise TGDLInputError("无法在这个原帖下确认指定评论")
-    _permitted(group)
-    _permitted(roots[0])
-    root = roots[0].id
+    group, root = binding
     message = await _read_reply(client, source, group, root, reply)
     return LinkedMedia(message, source, group_id, True)
 

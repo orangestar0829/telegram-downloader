@@ -141,7 +141,7 @@ def test_malformed_forward_binding_is_not_treated_as_zero_replies(change):
 
 
 @pytest.mark.parametrize("bad", [
-    None, [reply(110), reply(120)], [reply(90)], [reply(120, peer=999)],
+    None, [reply(110), reply(120)], [reply(90)], [reply(2**31)], [reply(120, peer=999)],
     [reply(120, parent=115, top=114)], [reply(120, parent=115)], [MessageEmpty(120, PeerChannel(999))],
 ])
 def test_malformed_page_cannot_be_reported_as_finished(bad):
