@@ -134,6 +134,7 @@ class AccountMonitorRuntime:
         self._slice_cursor = 0
         self._blocked: set[str] = set()
         self.client = None
+        self.link_task = None
         self._run_task: asyncio.Task | None = None
         self._download_task: asyncio.Task | None = None
         self._interrupt_requested = False
@@ -192,6 +193,9 @@ class AccountMonitorRuntime:
             task.get_loop().call_soon_threadsafe(self._interrupt_for_stop, cancel)
 
     def _interrupt_for_stop(self, cancel: bool) -> None:
+        if cancel and self.link_task is not None and not self.link_task.done():
+            if not getattr(self.link_task, "cancelling", lambda: 0)():
+                self.link_task.cancel()
         if self._interrupt_requested:
             return
         download = self._download_task
@@ -1057,6 +1061,8 @@ class AccountMonitorRuntime:
                 if watch is not None:
                     watch.cancel()
                     await asyncio.gather(watch, return_exceptions=True)
+                if self.link_task is not None:
+                    await asyncio.gather(self.link_task, return_exceptions=True)
                 if self.client is not None:
                     await self.client.disconnect()
                     self.log("[账号停止] 已断开连接")

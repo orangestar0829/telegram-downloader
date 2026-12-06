@@ -57,6 +57,7 @@ from tgdl.config import (
 from tgdl.downloader import download_channel, resolve_channel, scan_monitor_slice
 from tgdl.errors import TGDLInputError
 from tgdl.history import DownloadHistory
+from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
@@ -206,7 +207,7 @@ def run_gui() -> None:
         messagebox.showinfo("已在运行", str(exc))
 
 
-class _App:
+class _App(LinkDownloadUI):
     # Tk publishes path edits; the asyncio thread publishes authorized settings.
     # Only immutable snapshots are exchanged under this lock, never file/network I/O.
     _default_settings_lock = threading.Lock()
@@ -306,6 +307,7 @@ class _App:
         self.type_anim = tk.BooleanVar(value=False)
         self.dl_limit = tk.StringVar()
         self._download_future = None
+        self._link_jobs = {}
         self._download_task = None
         self._stop_download = threading.Event()
         self._closing = False
@@ -564,6 +566,7 @@ class _App:
                 ("浏览媒体(选图/视频)", self._build_gallery_tab),
                 ("批量下载", self._build_download_tab),
                 ("多频道监控", self._build_monitor_tab),
+                ("按链接下载", self._build_link_tab),
                 ("下载设置", self._build_download_settings_tab),
                 ("解析链接(高级)", self._build_parse_tab),
             )
@@ -2860,6 +2863,7 @@ class _App:
         self._populate_gallery([])
         self._gallery_entity = None
         self._gallery_title = ""
+        self._link_controls()
         self._set_main_log_account_filter(account_id)
         self._refresh_log_views()
         self._show_main_account_status()
@@ -4220,17 +4224,17 @@ class _App:
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
+        cancelled = self._cancel_link(account_id)
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
             if runtime is not None and runtime.active_count:
                 runtime.cancel_transfers()
                 self._log_account(account_id, "[监控] 正在取消当前下载并暂停监控；重新启动后继续未完成项目")
                 self._monitor_refresh()
-            else:
+            elif not cancelled:
                 self._log_account(account_id, "[下载] 当前没有可取消的下载任务")
             return
         self._stop_download.set()
-        cancelled = False
         if self._download_future is not None and not self._download_future.done():
             self._download_future.cancel()
             self._log("[下载] 正在取消当前扫描及未完成文件；已成功的文件不会删除\n")
@@ -4246,6 +4250,8 @@ class _App:
             self._log("[下载] 当前没有可取消的下载任务\n")
 
     def _finish_close(self) -> None:
+        if getattr(self, "_link_jobs", None):
+            return
         if self._download_future is not None and not self._download_future.done():
             return
         if getattr(self, "_shutdown_started", False):
@@ -4327,7 +4333,8 @@ class _App:
         extra_busy = any(
             runtime.active_count > 0 for runtime in getattr(self, "_extra_runtimes", {}).values()
         )
-        busy = manual_busy or monitor_busy or extra_busy
+        link_jobs = getattr(self, "_link_jobs", {})
+        busy = manual_busy or monitor_busy or extra_busy or bool(link_jobs)
         decision = True
         if busy:
             decision = self.messagebox.askyesnocancel(
@@ -4363,6 +4370,8 @@ class _App:
             self._request_primary_download_stop()
         if busy:
             if not decision:
+                for owner in tuple(link_jobs):
+                    self._cancel_link(owner)
                 if manual_busy:
                     self._download_future.cancel()
                 if monitor_busy:
