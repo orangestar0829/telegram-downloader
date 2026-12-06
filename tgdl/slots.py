@@ -110,6 +110,7 @@ class SlotCoordinator:
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
         self.file_tasks = MonitorFileTasks()
+        self._manual_waiters: set[str] = set()
         self._active: dict[object, _Permit] = {}
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even
@@ -229,6 +230,14 @@ class SlotCoordinator:
                         for slot in self._active.values())
             )
 
+    def wait_manual(self, account_id: str, waiting: bool):
+        # The GUI admits at most one single-link request per account.
+        with self._lock:
+            if waiting:
+                self._manual_waiters.add(account_id)
+            else:
+                self._manual_waiters.discard(account_id)
+
     def file_available(self, file_key: tuple[int, int], *, resuming: str | None = None) -> bool:
         with self._lock:
             suspended = self._suspended.get(file_key)
@@ -312,6 +321,8 @@ class SlotCoordinator:
                 extra: bool = False, tdln_session: tuple[object | None, str] | None = None,
                 tdln_group: object | None = None) -> object | None:
         with self._lock:
+            if scheduled_monitor and account_id in self._manual_waiters and file_key not in self._suspended:
+                return None
             if scheduled_monitor and file_key is not None and file_key[0] in self._plan.owners:
                 return None
             if realtime_item is not None and (

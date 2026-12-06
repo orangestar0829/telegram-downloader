@@ -610,7 +610,8 @@ class DownloadHistory:
             )]
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
-                  ttl: float = 600, now: float | None = None) -> str | None:
+                  ttl: float = 600, now: float | None = None,
+                  manual_link: bool = False) -> str | None:
         """Return a unique token for this acquisition, not merely for this account."""
         if not 0 < ttl < float("inf"):
             raise ValueError("Lease TTL must be finite and positive")
@@ -621,8 +622,10 @@ class DownloadHistory:
             result = self._connection.execute(
                 f"""INSERT INTO download_claims(peer_id,message_id,account_id,expires_at,claim_token)
                    SELECT ?,?,?,?,? WHERE
-                     EXISTS (SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?
-                             AND NOT (peer_id>0 AND target=('-'||peer_id)))
+                     (? OR EXISTS (SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?
+                             AND NOT (peer_id>0 AND target=('-'||peer_id))))
+                     AND NOT EXISTS (SELECT 1 FROM media_timeout_retry WHERE ?
+                             AND peer_id=? AND message_id=? AND (retry_after IS NULL OR retry_after>?))
                      AND NOT EXISTS (SELECT 1 FROM downloaded_media
                                      WHERE peer_id=? AND message_id=?)
                      AND NOT EXISTS (SELECT 1 FROM account_attempt_backoff
@@ -638,7 +641,8 @@ class DownloadHistory:
                      claim_token=excluded.claim_token,transfer_started=0
                    WHERE download_claims.expires_at<=?""",
                 (peer_id, message_id, account_id, now + ttl, token,
-                 peer_id, message_id, peer_id, message_id,
+                 manual_link, peer_id, message_id, manual_link, peer_id, message_id, now,
+                 peer_id, message_id,
                  account_id, peer_id, message_id, now,
                  account_id, peer_id, message_id, now,
                  peer_id, message_id, now, now, account_id,

@@ -482,6 +482,13 @@ def _temporary_parents(base: Path | None) -> set[Path]:
             channels.extend(namespace.iterdir())
         for channel in channels:
             if _plain_directory(channel):
+                comments = channel / "评论"
+                if _plain_directory(comments):
+                    for group in comments.iterdir():
+                        if group.name.isascii() and group.name.isdecimal() and _plain_directory(group):
+                            for leaf in ("photos", "videos"):
+                                if _plain_directory(group / leaf):
+                                    parents.add((group / leaf).resolve())
                 for media in ("photos", "videos", "parsed/direct", "parsed/torrents"):
                     folder = channel
                     for component in media.split("/"):

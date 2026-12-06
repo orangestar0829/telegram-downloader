@@ -1,0 +1,211 @@
+import asyncio
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+from telethon.errors import FileReferenceExpiredError
+from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
+from telethon.tl.types import (Channel, Document, Message, MessageFwdHeader, MessageMediaDocument,
+                               MessageReplies, MessageReplyHeader, PeerChannel)
+
+from tgdl.errors import TGDLInputError
+from tgdl.history import DownloadHistory
+from tgdl.link_download import _comment_folder, save_link
+from tgdl.message_links import MAX_MESSAGE_ID, LinkRequest, parse_message_link, resolve_link
+from tgdl.slots import SlotCoordinator, make_plan
+
+NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
+DIRECT = "https://t.me/c/333/19"
+PARENT = "https://t.me/test_channel/8?single"
+COMMENT = "https://t.me/test_channel/8?single&comment=19"
+
+
+@pytest.mark.parametrize("bad", [
+    "http://t.me/foo/1", "https://t.me.evil/foo/1", "https://t.me@evil/foo/1",
+    "https://evil@t.me/foo/1", "https://t.me:443/foo/1", "https://t.me/+invite",
+    "t.me/joinchat/123", "t.me/test_channel", "t.me/test_channel/8/19",
+    "t.me/test_channel/8?thread=19", "t.me/test_channel/0", "t.me/test_channel/-2",
+    "t.me/test_channel/2147483648", "t.me/test_channel/8?comment=0",
+    "t.me/test_channel/8?comment=19&comment=20", "t.me/test_channel/8?single=x",
+    "t.me/test_channel/8#19", "t.me/c/0/19", "file:///foo", "t.me/test%2fchannel/8",
+])
+def test_reject_bad_links(bad):
+    with pytest.raises(TGDLInputError):
+        parse_message_link(bad)
+
+
+class FakeClient:
+    def __init__(self):
+        self.source = Channel(222, "source", None, NOW, broadcast=True)
+        self.group = Channel(333, "discussion", None, NOW, megagroup=True)
+        self.post = Message(8, PeerChannel(222), NOW, "post",
+                            replies=MessageReplies(9, 1, comments=True, channel_id=333))
+        self.root = Message(12, PeerChannel(333), NOW, "root",
+                            fwd_from=MessageFwdHeader(NOW, from_id=PeerChannel(222), channel_post=8))
+        self.reply = Message(19, PeerChannel(333), NOW, "reply", media=MessageMediaDocument(
+            document=Document(100, 1, b"ref", NOW, "video/mp4", 4, 1, [])),
+            reply_to=MessageReplyHeader(reply_to_msg_id=12))
+        self.direct_group = False
+        self.calls = []
+        self.media_calls = []
+        self.expire = False
+        self.change_on_refresh = False
+
+    async def get_entity(self, key):
+        self.calls.append(("entity", key))
+        if key == "@test_channel":
+            return self.source
+        if key == PeerChannel(333) and self.direct_group:
+            return self.group
+        raise ValueError("channel not accessible")
+
+    async def get_messages(self, entity, ids):
+        self.calls.append(("message", entity.id, ids))
+        assert entity is self.source or self.direct_group
+        return self.post if entity is self.source else self.reply
+
+    async def __call__(self, request):
+        self.calls.append(request)
+        if isinstance(request, GetDiscussionMessageRequest):
+            assert request.peer is self.source and request.msg_id == 8
+            return NS(messages=[self.post, self.root], chats=[self.source, self.group])
+        assert isinstance(request, GetRepliesRequest) and request.peer is self.group
+        assert request.msg_id == 12 and request.limit == 1
+        return NS(messages=[self.reply])
+
+    async def download_media(self, target, *, file, progress_callback):
+        self.media_calls.append(target)
+        if self.expire:
+            self.expire = False
+            if self.change_on_refresh:
+                self.reply = Message(self.reply.id, self.reply.peer_id, NOW, "different", media=MessageMediaDocument(
+                    document=Document(101, 1, b"newref", NOW, "video/mp4", 4, 1, [])))
+            raise FileReferenceExpiredError(request=None)
+        Path(file).write_bytes(b"1234")
+        return str(file)
+
+
+@pytest.mark.parametrize("url,parent", [(COMMENT, ""), (DIRECT, PARENT)])
+def test_comment_via_original_only(url, parent):
+    c = FakeClient()
+    resolved = asyncio.run(resolve_link(c, LinkRequest.parse(url, parent)))
+    assert resolved.comment and resolved.peer == 333 and resolved.message.id == 19
+    assert resolved.channel is c.source
+    req = c.calls[-1]
+    assert (req.offset_id, req.min_id, req.max_id) == (20, 18, 20)
+    assert not any(t[1] == PeerChannel(333) for t in c.calls if isinstance(t, tuple))
+
+
+def test_direct_message_uses_only_accessible_peer():
+    c = FakeClient()
+    with pytest.raises(TGDLInputError, match="补充频道原帖"):
+        asyncio.run(resolve_link(c, LinkRequest.parse(DIRECT)))
+    c.direct_group = True
+    direct = asyncio.run(resolve_link(c, LinkRequest.parse(DIRECT)))
+    assert not direct.comment and direct.channel is c.group and direct.message.id == 19
+
+
+@pytest.mark.parametrize("invalid", ["group", "post", "root", "reply", "thread", "wrong_peer", "protected"])
+def test_comment_scope_must_match(invalid):
+    c = FakeClient()
+    url = DIRECT
+    if invalid == "group": url = "t.me/c/777/19"
+    if invalid == "post": c.root.fwd_from.channel_post = 99
+    if invalid == "root": c.root.fwd_from.from_id = PeerChannel(444)
+    if invalid == "reply": c.reply.id = 18
+    if invalid == "thread": c.reply.reply_to.reply_to_top_id = 99
+    if invalid == "wrong_peer": c.reply.peer_id = PeerChannel(999)
+    if invalid == "protected": c.group.noforwards = True
+    with pytest.raises(TGDLInputError):
+        asyncio.run(resolve_link(c, LinkRequest.parse(url, PARENT)))
+
+
+def test_max_reply_id_does_not_overflow_telegram_int():
+    c = FakeClient()
+    c.reply.id = MAX_MESSAGE_ID
+    asyncio.run(resolve_link(c, LinkRequest.parse(f"t.me/test_channel/8?comment={MAX_MESSAGE_ID}")))
+    req = c.calls[-1]
+    assert req.offset_id == req.max_id == 0
+    assert req.min_id == MAX_MESSAGE_ID - 1
+
+
+@pytest.mark.parametrize("outcome", ["fresh", "refresh", "changed", "held", "filtered"])
+def test_native_download_hash_scope_and_history(tmp_path, monkeypatch, outcome):
+    import tgdl.link_download as ld
+    path = tmp_path / "history.sqlite3"
+    monkeypatch.setattr(ld, "DownloadHistory", lambda: DownloadHistory(path))
+    c = FakeClient()
+    c.expire = outcome in ("refresh", "changed")
+    c.change_on_refresh = outcome == "changed"
+    settings = NS(download_dir=tmp_path / "files", temp_download_dir=None, media_concurrency=2,
+                  chunk_concurrency=1, media_retries=0)
+    slots = SlotCoordinator()
+    request = LinkRequest.parse(DIRECT, PARENT)
+    if outcome == "held":
+        with closing(DownloadHistory(path)) as h:
+            h.hold_monitor_file(333, 19, allow_unqueued=True)
+    def run(client):
+        return asyncio.run(save_link(client, request, account="B", settings=settings,
+                                     kinds={"photo"} if outcome == "filtered" else {"video"},
+                                     slots=slots, on_saved=lambda text: None,
+                                     on_progress=lambda *args: None))
+    if outcome in ("changed", "filtered"):
+        with pytest.raises(TGDLInputError):
+            run(c)
+    else:
+        status = run(c)
+        if outcome == "held": assert "暂停" in status
+        else:
+            assert "已保存" in status
+            assert "已下载过" in run(c)
+    ok = outcome in ("fresh", "refresh")
+    files = list((tmp_path / "files").rglob("*.mp4"))
+    if ok:
+        assert files[0].relative_to(settings.download_dir).as_posix() == "source/评论/333/videos/20260102_19.mp4"
+        assert files[0].read_bytes() == b"1234"
+    assert len(files) == int(ok)
+    with closing(DownloadHistory(path)) as h:
+        assert h.contains(333, 19) == ok and not h.contains(222, 19)
+        assert h.pending_count() == 0 and not h.active_claims()
+        if outcome == "held": assert h.monitor_file_hold(333, 19) == "cancelled"
+    assert len(c.media_calls) == {"fresh":1,"refresh":2,"changed":1,"held":0,"filtered":0}[outcome]
+    assert all(isinstance(m, MessageMediaDocument) for m in c.media_calls)
+    assert slots.base_in_use("B") == 0
+
+
+def test_unqueued_claim_neither_requeues_nor_bypasses_cooldown(tmp_path):
+    with closing(DownloadHistory(tmp_path / "test.db")) as h:
+        assert not h.try_claim("A", 333, 19, now=100)
+        tok = h.try_claim("A", 333, 19, manual_link=True, now=100)
+        assert tok and not h.try_claim("B", 333, 19, manual_link=True, now=100)
+        h.release_claim("A", 333, 19, token=tok)
+        assert h.pending_count() == 0
+        with h._connection:
+            h._connection.execute("INSERT INTO media_timeout_retry(peer_id,message_id,rounds,retry_after,"
+                                  "fallback_from,fallback_until) VALUES(333,19,1,400,'B',200)")
+        assert not h.try_claim("A", 333, 19, now=101, manual_link=True)
+
+
+def test_waiting_account_does_not_block_other_account_or_live_lane():
+    s = SlotCoordinator()
+    s.configure(make_plan([("A", 2, [{"mode":"realtime","peer_id":50}]), ("B", 1, [])]))
+    s.wait_manual("A", True)
+    assert not s.acquire("A", 2, file_key=(333, 19), scheduled_monitor=True)
+    assert s.acquire("B", 1, file_key=(333, 21), scheduled_monitor=True)
+    assert s.acquire("A", 2, 50, file_key=(50, 10))
+    assert s.acquire("A", 2, file_key=(333, 19))
+
+
+def test_comments_refuse_linked_directory(tmp_path):
+    external = tmp_path / "other"
+    external.mkdir()
+    source = tmp_path / "src"
+    source.mkdir()
+    try:
+        (source / "评论").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(TGDLInputError, match="目录联接"):
+        _comment_folder(source,333,"videos")
