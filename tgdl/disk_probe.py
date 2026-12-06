@@ -19,7 +19,8 @@ _MEDIA, _RECOVERY, _OWNER, _LEDGER = ({}, 2), ({}, 2), ({}, 2), ({}, 2)
 # Windows folder mount and the cache have the same lexical drive key.
 _SSD = {}, 1
 _CLAIM_RECOVERY = {}, 1
-_POOLS = (_MEDIA, _SSD, _RECOVERY, _OWNER, _LEDGER, _CLAIM_RECOVERY)
+_PROGRESS = {}, 0
+_POOLS = (_MEDIA, _SSD, _RECOVERY, _OWNER, _LEDGER, _CLAIM_RECOVERY, _PROGRESS)
 _PER_VOLUME = 2
 _TOTAL = 16
 
@@ -70,7 +71,7 @@ def _pending(group, key, volume):
                                     if k[1:] == key[1:] and _volume(k[0]) == volume), None)
 
 
-async def _run_disk(read, *args, path=None, dedupe=None, pool=_MEDIA, share=None):
+async def _run_disk(read, *args, path=None, dedupe=None, pool=_MEDIA, share=None, cap=None):
     path = args[0] if path is None else path
     await prime_disk_volume(path)
     # The operation's identity cannot change when a snapshot refreshes while
@@ -89,7 +90,8 @@ async def _run_disk(read, *args, path=None, dedupe=None, pool=_MEDIA, share=None
                         or sum(max(len(group), seats) for group, seats in _POOLS) < _TOTAL)
             # Reclassify bounded active paths too: a stalled read admitted on
             # the cold fallback still occupies a seat on its discovered GUID.
-            if capacity and sum(_volume(k[0]) == volume for k in active) < _PER_VOLUME:
+            if (capacity and (cap is None or len(active) < cap)
+                    and sum(_volume(k[0]) == volume for k in active) < _PER_VOLUME):
                 future = Future()
                 active[key] = future
                 try:
@@ -137,6 +139,18 @@ async def read_owner_marker(read, *, path, dedupe):
 async def read_ledger(read, *args):
     """Only short local SQLite metadata reads, never media or marker probes."""
     return await _run_disk(read, *args, pool=_LEDGER)
+
+
+async def ledger_step(offload, operation, *args, **kwargs):
+    """A manual request shares the GUI loop: drain its SQLite call even on cancel."""
+    if offload:
+        return await finish_file_write(operation, *args, **kwargs)
+    return operation(*args, **kwargs)
+
+
+async def read_tdln_progress(read, *args, path, dedupe):
+    """Best effort only; at most two slow reads and no reserved media seats."""
+    return await _run_disk(read, *args, path=path, dedupe=dedupe, pool=_PROGRESS, cap=2)
 
 
 async def setup_disk_folder(setup, *, root, key, ssd=False):

@@ -85,6 +85,7 @@ async def download_chunked(
     diagnostic_label: str = "",
     diagnostic_idle_seconds: float = 10.0,
     diagnostic_repeat_seconds: float = 20.0,
+    before_request: Callable[[], None] | None = None,
 ) -> Path:
     """Download exact ranges and reject any truncated part before publishing."""
     size = getattr(document, "size", None)
@@ -119,6 +120,8 @@ async def download_chunked(
         offset = start
         for attempt in range(retries + 1):
             state["attempt"] = attempt + 1
+            if before_request:
+                before_request()
             stream = client.iter_download(
                 document, offset=offset,
                 limit=math.ceil((end - offset) / REQUEST_BYTES),

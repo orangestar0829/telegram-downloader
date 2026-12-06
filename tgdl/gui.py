@@ -15,6 +15,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 import concurrent.futures
+from contextlib import closing
 from dataclasses import replace
 import os
 import queue
@@ -44,6 +45,11 @@ from tgdl.config import (
     default_download_dir,
     load_settings,
     parse_monitor_auto_throttle,
+    parse_tdln_config,
+    tdln_control_conflicts,
+    tdln_control_edits,
+    tdln_controls_locked,
+    tdln_requested,
     read_env_values,
     resolve_api_credentials,
     update_env,
@@ -51,6 +57,7 @@ from tgdl.config import (
 from tgdl.downloader import download_channel, resolve_channel, scan_monitor_slice
 from tgdl.errors import TGDLInputError
 from tgdl.history import DownloadHistory
+from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
@@ -59,11 +66,14 @@ from tgdl.monitor import (
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
-from tgdl.progress import format_transfer_rate, format_transfer_size
+from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
+from tgdl.tdln_backend import scheduled_session, session_key
+from tgdl.tdln_batch import TdlnBatches
+from tgdl.tdln_turns import TdlnChannelTurns
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
@@ -77,7 +87,9 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
-_TERMINAL_PROGRESS = frozenset(("完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用"))
+_TERMINAL_PROGRESS = frozenset((
+    "完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "等待重新调度", "tdln 无法下载",
+))
 
 class _SavedSessionMissing(TGDLInputError):
     """The stored session file no longer exists."""
@@ -195,7 +207,7 @@ def run_gui() -> None:
         messagebox.showinfo("已在运行", str(exc))
 
 
-class _App:
+class _App(LinkDownloadUI):
     # Tk publishes path edits; the asyncio thread publishes authorized settings.
     # Only immutable snapshots are exchanged under this lock, never file/network I/O.
     _default_settings_lock = threading.Lock()
@@ -295,6 +307,7 @@ class _App:
         self.type_anim = tk.BooleanVar(value=False)
         self.dl_limit = tk.StringVar()
         self._download_future = None
+        self._link_jobs = {}
         self._download_task = None
         self._stop_download = threading.Event()
         self._closing = False
@@ -354,6 +367,7 @@ class _App:
         self.p_limit = tk.StringVar()
 
         self._build_ui()
+        self._refresh_tdln_controls(env)
         self._set_main_log_account_filter("default")
         # No trace_add on numeric inputs: intermediate text (e.g. 3 -> 30 ->
         # 3096) must never cause a live bandwidth change.
@@ -552,6 +566,7 @@ class _App:
                 ("浏览媒体(选图/视频)", self._build_gallery_tab),
                 ("批量下载", self._build_download_tab),
                 ("多频道监控", self._build_monitor_tab),
+                ("按链接下载", self._build_link_tab),
                 ("下载设置", self._build_download_settings_tab),
                 ("解析链接(高级)", self._build_parse_tab),
             )
@@ -581,12 +596,8 @@ class _App:
 
         logframe = ttk.LabelFrame(log_panel, text="日志和实时进度（拖动上方分隔线调整高度）")
         logframe.pack(fill="both", expand=True, **pad)
-        progress_frame = ttk.LabelFrame(logframe, text="当前下载进度（实时）")
+        progress_frame = self._build_progress_panel(logframe)
         progress_frame.pack(fill="x", padx=4, pady=(4, 2))
-        self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
-        ttk.Label(progress_frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
-        self.progress_tree = self._build_progress_table(progress_frame)
-        self.progress_tree.pack(fill="x", padx=5, pady=(1, 4))
         toolbar = ttk.Frame(logframe)
         toolbar.pack(fill="x", padx=4, pady=(4, 0))
         self.log_tabs = ttk.Notebook(logframe)
@@ -690,9 +701,27 @@ class _App:
         self.root.bind("<FocusIn>", ensure_focused_control_visible, add="+")
         return page, content
 
+    def _build_progress_panel(self, parent):
+        ttk = self.ttk
+        frame = ttk.LabelFrame(parent, text="当前下载进度（实时）")
+        self.progress_summary = self.tk.StringVar(value="当前没有正在下载的文件")
+        ttk.Label(frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
+        table = ttk.Frame(frame)
+        table.pack(fill="x", padx=5, pady=(1, 2))
+        self.progress_tree = self._build_progress_table(table)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.progress_tree.yview)
+        self.progress_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.progress_tree.pack(side="left", fill="x", expand=True)
+        self.progress_tree.bind("<<TreeviewSelect>>", self._refresh_progress_actions)
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x", padx=5, pady=(0, 4))
+        self._build_progress_actions(controls)
+        return frame
+
     def _build_progress_table(self, parent):
         cols = ("file", "progress", "speed", "status")
-        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="none")
+        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="browse")
         for column, title, width in (
             ("file", "群组 / 文件", 270),
             ("progress", "下载进度", 240),
@@ -703,6 +732,39 @@ class _App:
             # Tk redistributes a dragged divider's width into stretchable columns on its right.
             tree.column(column, width=width, stretch=True)
         return tree
+
+    def _build_progress_actions(self, parent):
+        self._progress_actions = {}
+        for title, action in (("暂停", "paused"), ("继续", "resume"), ("取消", "cancelled")):
+            button = self.ttk.Button(
+                parent, text=title, state="disabled",
+                command=lambda op=action: self._control_monitor_file(op),
+            )
+            button.pack(side="left", padx=(4, 0))
+            self._progress_actions[action] = button
+
+    def _refresh_progress_actions(self, _event=None):
+        buttons = getattr(self, "_progress_actions", None)
+        if not buttons:
+            return
+        allowed = set()
+        selected = self.progress_tree.selection()
+        if len(selected) == 1 and not getattr(self, "_closing", False):
+            row = selected[0]
+            owner, key = self._monitor_file_key(row)
+            entry = self._progress_entries.get(row)
+            if key is not None and entry is not None and owner == self._selected_view_account():
+                tasks = self._slots.file_tasks
+                held = getattr(self, "_manual_file_status", {}).get(key)
+                if held:
+                    if not tasks.running(key):
+                        allowed.add("resume")
+                        if held == "paused":
+                            allowed.add("cancelled")
+                elif entry["status"] not in _TERMINAL_PROGRESS and tasks.running(key, owner):
+                    allowed.update(("paused", "cancelled"))
+        for action, button in buttons.items():
+            button.state(("!disabled" if action in allowed else "disabled",))
 
     def _reserve_log_space(self, progress_frame, toolbar) -> None:
         if not self.main_split.winfo_exists():
@@ -834,16 +896,104 @@ class _App:
         self._monitor_refresh()
         return frame
 
+    def _monitor_file_key(self, progress_key):
+        owner = progress_owner(progress_key, getattr(self, "_extra_runtimes", {}))
+        if owner != DEFAULT_ACCOUNT:
+            progress_key = progress_key.partition(":")[2]
+        try:
+            peer, mid, _ = progress_key.split(":", 2)
+            peer, mid = int(peer), int(mid)
+        except (TypeError, ValueError):
+            return owner, None
+        return owner, (peer, mid) if peer and mid > 0 else None
+
+    def _wake_file_control(self):
+        main = getattr(self, "_monitor_worker_wake", None)
+        signals = [main] if main else []
+        loop = getattr(getattr(self, "loop", None), "loop", None)
+        if loop is not None:
+            for runtime in getattr(self, "_extra_runtimes", {}).values():
+                dispatch = getattr(runtime, "_realtime_ready", None)
+                if isinstance(dispatch, RealtimeDispatch):
+                    signals.append((loop, dispatch.queued))
+        for loop, event in signals:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+    def _clear_file_control_progress(self, key):
+        getattr(self, "_manual_file_status", {}).pop(key, None)
+        entries = getattr(self, "_progress_entries", {})
+        for row_key in list(entries):
+            if self._monitor_file_key(row_key)[1] == key:
+                entries.pop(row_key)
+                if self.progress_tree.exists(row_key):
+                    self.progress_tree.delete(row_key)
+
+    def _control_monitor_file(self, action):
+        if getattr(self, "_closing", False):
+            return
+        selected = self.progress_tree.selection()
+        if len(selected) != 1:
+            self.messagebox.showinfo("单文件控制", "请在进度列表选中一个监控文件。", parent=self.root)
+            return
+        owner, key = self._monitor_file_key(selected[0])
+        if key is None or owner != self._selected_view_account():
+            return
+        tasks = self._slots.file_tasks
+        try:
+            with closing(DownloadHistory(busy_timeout_ms=100)) as history:
+                previous = history.monitor_file_hold(*key)
+                if action == "resume":
+                    if previous is None:
+                        self.messagebox.showinfo("继续此文件", "这条任务没有手动暂停。", parent=self.root)
+                        return
+                    if not tasks.allow_resume(key):
+                        self.messagebox.showinfo("继续此文件", "正在等待旧下载进程退出，请稍后继续。", parent=self.root)
+                        return
+                    if not history.resume_monitor_file(*key, reason=previous):
+                        return
+                    self._clear_file_control_progress(key)
+                    outcome = "继续排队"
+                else:
+                    live = tasks.running(key, owner)
+                    if previous is None and not live:
+                        self.messagebox.showinfo("单文件控制", "请选正在监控下载的任务；手动下载不在此控制。",
+                                                 parent=self.root)
+                        return
+                    push = tasks.unqueued_job(key, owner) if live else None
+                    result = history.hold_monitor_file(
+                        *key, reason=action, allow_unqueued=push is not None, unqueued_job=push,
+                    )
+                    if result not in ("paused", "cancelled"):
+                        text = "此文件正在发布成品，不能中断。" if result == "publishing" else "此任务已结束或不在监控队列。"
+                        self.messagebox.showinfo("单文件控制", text, parent=self.root)
+                        return
+                    tasks.hold(key)
+                    status = getattr(self, "_manual_file_status", None)
+                    if status is None:
+                        status = self._manual_file_status = {}
+                    status[key] = result
+                    outcome = "已暂停" if result == "paused" else "已取消并停止重试"
+        except sqlite3.Error:
+            self.messagebox.showwarning("单文件控制", "下载记录忙，请稍后再试。", parent=self.root)
+            return
+        self._refresh_progress_actions()
+        self._wake_file_control()
+        self._log_account(owner, f"[单文件控制] 消息 {key[1]}：{outcome}")
+
     def _open_stopped_downloads(self) -> None:
         def load():
             history = DownloadHistory(busy_timeout_ms=100)
             try:
-                return history.stopped_media_downloads()
+                rows = history.stopped_media_downloads()
+                return rows, history.monitor_file_holds((item.peer_id, item.message_id) for item in rows)
             finally:
                 history.close()
 
         try:
-            rows = load()
+            rows, holds = load()
         except sqlite3.Error:
             self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
             return
@@ -856,10 +1006,10 @@ class _App:
         win.transient(self.root)
         frame = self.ttk.Frame(win, padding=8)
         frame.pack(fill="both", expand=True)
-        tree = self.ttk.Treeview(frame, columns=("channel", "id", "file"),
+        tree = self.ttk.Treeview(frame, columns=("channel", "id", "file", "state"),
                                  show="headings", height=8, selectmode="browse")
         for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
-                                   ("file", "文件名", 160)):
+                                   ("file", "文件名", 160), ("state", "状态", 125)):
             tree.heading(name, text=title)
             tree.column(name, width=width)
         scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
@@ -867,13 +1017,19 @@ class _App:
         tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         for index, item in enumerate(rows):
-            tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base))
+            reason = holds.get((item.peer_id, item.message_id))
+            status = {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试")
+            tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base, status))
 
         def retry_selected():
             selection = tree.selection()
             if not selection:
                 return
             item = rows[int(selection[0])]
+            key = (item.peer_id, item.message_id)
+            if not self._slots.file_tasks.allow_resume(key):
+                self.messagebox.showinfo("下载重试", "正在等待旧下载进程退出，请稍后重试。", parent=win)
+                return
             try:
                 history = DownloadHistory(busy_timeout_ms=100)
                 try:
@@ -885,9 +1041,11 @@ class _App:
                 return
             tree.delete(selection[0])
             if reset:
+                self._clear_file_control_progress(key)
+                self._wake_file_control()
                 self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
 
-        self.ttk.Button(win, text="重试所选", command=retry_selected).pack(pady=(0, 8))
+        self.ttk.Button(win, text="继续 / 重试所选", command=retry_selected).pack(pady=(0, 8))
         self._show_centered_settings(win)
 
     def _monitor_refresh(self):
@@ -1168,6 +1326,9 @@ class _App:
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
+        if account_id in getattr(self, "_tdln_restart_pending", ()):
+            self.messagebox.showinfo("请先重启下载器", "当前账号的下载内核或保护设置已保存，重启后再启动监控。")
+            return
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
             if runtime is None or runtime.client is None or not runtime.status.startswith("已连接"):
@@ -1238,6 +1399,8 @@ class _App:
                 plan_args["extra_slots"] = extra_slots
             plan = self._slot_plan(account_id, **plan_args) if registry is not None else None
             values = read_env_values(path) if path is not None else read_env_values()
+            if tdln_controls_locked(values) and (speed != 0 or auto_throttle):
+                raise ValueError("当前账号已启用 tdln；修改总限速或自动降速前，请先关闭 tdln。")
             proposed = dict(media_concurrency=workers, media_retries=retries,
                             chunk_concurrency=chunks, media_speed_kib=speed)
             if extra_slots is not None:
@@ -1261,6 +1424,7 @@ class _App:
             return
         if plan is not None:
             self._refresh_slot_plan(plan)
+        self._refresh_tdln_controls({**values, **edits})
         self._publish_monitor_throttle_settings(account_id, auto_throttle, speed)
         auto_label = "开启" if auto_throttle else "关闭"
         if account_id != DEFAULT_ACCOUNT:
@@ -1500,6 +1664,8 @@ class _App:
         limiter = SharedSpeedLimiter()
         governor = limiter.bind_auto_throttle(log=print)
         self._monitor_throttle = governor
+        tdln_batches = TdlnBatches()
+        tdln_turns = TdlnChannelTurns()
 
         ready_dispatch = getattr(self, "_realtime_ready", None)
         self._monitor_worker_wake = (
@@ -1523,6 +1689,8 @@ class _App:
 
         def resume_scheduled(key, slot, item):
             active_slots[key] = slot
+            if monitor_tdln_session is not None:
+                tdln_turns.resumed(key, slots, tdln_batches)
             paused_since.pop(key, None)
             suspended_accounted.discard(key)
             active_started[key] = time.monotonic()
@@ -1536,9 +1704,11 @@ class _App:
             key = (job.peer_id, job.message_id)
             if not realtime and job.peer_id in slots.reserved_peers():
                 return False
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
             slot = slots.acquire("default", workers, job.peer_id if realtime else None,
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
-                                 realtime_item=item if realtime else None)
+                                 realtime_item=item if realtime else None, tdln_session=tdln_session,
+                                 tdln_group=tdln_batches if tdln_session is not None else None)
             if slot is None:
                 return False
             token = None
@@ -1563,7 +1733,7 @@ class _App:
                     cooldown = 0
                     server_wait = 0
                     unreadable_reply = False
-                    media_timeout = False
+                    retry_reason = None
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
@@ -1625,14 +1795,18 @@ class _App:
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
+                               if tdln_session is not None
+                               else {}),
                         )
-                        if stats.media_timeout:
-                            # Keep the observed timeout if metadata recheck raises or is cancelled.
-                            media_timeout = True
+                        if stats.media_retry_reason:
+                            # Keep the observed transfer failure even if its optional recheck fails.
+                            retry_reason = stats.media_retry_reason
                             unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
-                            media_timeout = not unreadable_reply
+                            if unreadable_reply:
+                                retry_reason = None
                         if stats.failed:
-                            cooldown = 60
+                            cooldown = 300 if stats.backend_setup_error else 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
                             cooldown = 300
                     except asyncio.CancelledError:
@@ -1647,13 +1821,13 @@ class _App:
                         cooldown = 60
                         print(f"[监控] 下载 {job.title}/{job.message_id} 失败：{exc}")
                     finally:
-                        if media_timeout:
+                        if retry_reason:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
                                 cooldown=server_wait,
                             )
                             if retry is not None:
-                                print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                                print(f"[{retry_reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
@@ -1666,6 +1840,7 @@ class _App:
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                slots.file_tasks.track(key, "default", active[key])
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
@@ -1675,6 +1850,8 @@ class _App:
                         burst.borrowed.add(key)
                 else:
                     burst.ordinary_started(key, time.monotonic())
+                if tdln_session is not None:
+                    tdln_turns.started(job.peer_id)
                 claims[key] = token
                 pauses[key] = pause
                 active_target[key] = item["target"]
@@ -1691,6 +1868,7 @@ class _App:
         try:
             recovery.kick(history, print)
             await self._ensure_client()
+            monitor_tdln_session = await session_key(getattr(self, "settings", None))
             last_lease_refresh = time.monotonic()
             while not self._monitor_download_stop.is_set() or active:
                 if not self._monitor_download_stop.is_set():
@@ -1884,6 +2062,7 @@ class _App:
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
+                    slots.file_tasks.track(key, "default", active[key], unqueued_job=push.job)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
@@ -1986,6 +2165,7 @@ class _App:
                         ),
                         key=lambda item: -int(item.get("priority", 0)),
                     )
+                    channel_jobs = []
                     for item in candidates:
                         suspended_jobs = [
                             active_jobs[key] for key, ctl in pauses.items()
@@ -1994,8 +2174,8 @@ class _App:
                             and (not manual_busy or key in burst.preempted)
                             and slots.file_available(key, resuming="default")
                         ]
-                        pending.extend((item, suspended) for suspended in suspended_jobs)
                         if suspended_jobs:
+                            channel_jobs.append((item, suspended_jobs))
                             continue  # Resume all paused files before new ones at this priority.
                         if not item["enabled"] or manual_busy:
                             continue  # Only finish an already-started disabled channel.
@@ -2014,13 +2194,16 @@ class _App:
                                 item["target"], limit=16, account_id="default",
                                 kinds=enabled_kinds,
                             )
-                        for job in eligible_jobs:
-                            key = (job.peer_id, job.message_id)
-                            # A push from another account can still own this file
-                            # after the realtime reservation has been removed.
-                            if job.peer_id not in reserved and key not in active and slots.file_available(key):
-                                pending.append((item, job))
-                                break
+                        jobs = [
+                            job for job in eligible_jobs if job.peer_id not in reserved
+                            and (key := (job.peer_id, job.message_id)) not in active and slots.file_available(key)
+                        ]
+                        if jobs:
+                            channel_jobs.append((item, jobs))
+                    pending = tdln_turns.candidates(
+                        channel_jobs, slots, tdln_batches, monitor_tdln_session, history, paused_since,
+                        can_fill=slots.available("default", file_cap),
+                    )
                     # Staged transfers may hold the SSD reservation for the
                     # entire file. Pausing one while starting another could
                     # make the new transfer wait for that paused reservation.
@@ -2362,6 +2545,66 @@ class _App:
         frame.columnconfigure(2, weight=1)
         return frame
 
+    def _refresh_tdln_controls(self, values):
+        widgets = getattr(self, "_tdln_incompatible_widgets", ())
+        if not widgets:
+            return
+        enabled = tdln_requested(values.get("tdln_enabled", ""), values.get("tdln_executable", ""))
+        locked = tdln_controls_locked(values)
+        for widget in widgets:
+            widget.configure(state="disabled" if locked else "normal")
+        conflicts = tdln_control_conflicts(values) if enabled else ()
+        label = "tdln：未启用"
+        if locked:
+            label = "tdln：已启用（仅定时下载，切换内核需重启）"
+        elif conflicts:
+            label = "tdln：未启用，设置冲突：" + "、".join(conflicts)
+        self._tdln_status.configure(text=label)
+
+    def _save_tdln_settings(self, path, values, parent, *, confirmed_controls=False) -> bool:
+        try:
+            saved = read_env_values(path)
+            enabled = tdln_requested(values.get("tdln_enabled", ""), values["tdln_executable"])
+            values = {**values, "tdln_enabled": "1" if enabled else "0"}
+            edits = tdln_control_edits(saved, enabled=enabled, confirmed=confirmed_controls)
+            if enabled:
+                exe, data, namespace = parse_tdln_config(
+                    values["tdln_executable"], values["tdln_data_dir"], values["tdln_namespace"],
+                )
+                if exe is None or not exe.is_file():
+                    raise ValueError("找不到 tdln 程序，请选择已解压的 tdln.exe。")
+                if data is not None and not data.is_dir():
+                    raise ValueError("找不到 tdln 数据目录，请选择已有的目录。")
+                values["tdln_namespace"] = namespace
+            update_env({**values, **edits}, path, partial=True)
+        except (ValueError, OSError) as exc:
+            self.messagebox.showwarning("tdln 下载内核", f"未保存：{exc}", parent=parent)
+            return False
+        self._refresh_tdln_controls({**saved, **values, **edits})
+        if "media_speed_kib" in edits:
+            if not hasattr(self, "_tdln_restart_pending"):
+                self._tdln_restart_pending = set()
+            self._tdln_restart_pending.add(self._selected_view_account())
+            self.media_speed_kib_var.set(edits["media_speed_kib"])
+            self.monitor_auto_throttle_var.set(parse_monitor_auto_throttle(edits["monitor_auto_throttle"]))
+            self.temp_download_dir_var.set(edits["temp_download_dir"])
+        return True
+
+    def _open_tdln_settings(self):
+        from tgdl.tdln_login_dialog import TdlnSetupDialog
+
+        if current := getattr(self, "_tdln_setup_dialog", None):
+            current.win.lift()
+            return
+        account = self._selected_view_account()
+        path = self._account_registry.env_path(account)
+        try:
+            saved = read_env_values(path)
+        except (ValueError, OSError) as exc:
+            self.messagebox.showwarning("tdln 下载内核", f"无法读取当前账号设置：{exc}")
+            return
+        self._tdln_setup_dialog = TdlnSetupDialog(self, account, path, saved)
+
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
@@ -2369,6 +2612,7 @@ class _App:
         ttk.Label(frame, text="这些设置只应用于当前账号。", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )
+        self._tdln_incompatible_widgets = []
         for row, col, title, var in (
             (1, 0, "文件并发数 (1–8)", self.media_concurrency_var),
             (1, 2, "失败重试 (0–5)", self.media_retries_var),
@@ -2377,12 +2621,15 @@ class _App:
             (3, 0, "实时额外槽位 (0–8)", self.realtime_extra_slots_var),
         ):
             ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", **pad)
-            ttk.Entry(frame, textvariable=var, width=10).grid(
-                row=row, column=col + 1, sticky="w", **pad
-            )
-        ttk.Checkbutton(
+            entry = ttk.Entry(frame, textvariable=var, width=10)
+            entry.grid(row=row, column=col + 1, sticky="w", **pad)
+            if var is self.media_speed_kib_var:
+                self._tdln_incompatible_widgets.append(entry)
+        auto = ttk.Checkbutton(
             frame, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        )
+        auto.grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        self._tdln_incompatible_widgets.append(auto)
         ttk.Label(frame, text="仅用于定时 / 实时监控下载", foreground="#555").grid(
             row=4, column=2, columnspan=2, sticky="w", **pad
         )
@@ -2393,6 +2640,11 @@ class _App:
             frame, text="保存后监控下载逐步使用新设置；已开始的手动任务不受影响。",
             foreground="#555",
         ).grid(row=5, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(frame, text="tdln 内核设置…", command=self._open_tdln_settings).grid(
+            row=6, column=0, columnspan=2, sticky="w", **pad,
+        )
+        self._tdln_status = ttk.Label(frame, foreground="#555", wraplength=440)
+        self._tdln_status.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
@@ -2573,6 +2825,7 @@ class _App:
         if extra_var is not None:
             extra_var.set(env.get("realtime_extra_slots", "3"))
         self.monitor_auto_throttle_var.set(parse_monitor_auto_throttle(env.get("monitor_auto_throttle")))
+        self._refresh_tdln_controls(env)
         self.manual_var.set("")
         self.dialog_search_var.set("")
         if account_id == "default":
@@ -2610,6 +2863,7 @@ class _App:
         self._populate_gallery([])
         self._gallery_entity = None
         self._gallery_title = ""
+        self._link_controls()
         self._set_main_log_account_filter(account_id)
         self._refresh_log_views()
         self._show_main_account_status()
@@ -2758,9 +3012,10 @@ class _App:
                 popup.insert("end", visible)
                 popup.configure(state="disabled")
 
-    def _update_download_progress(self, key: str, label: str, done: int, total: int, status: str) -> None:
+    def _update_download_progress(self, key: str, label: str, done: int, total: int,
+                                  status: str, *rate: float) -> None:
         """Called from background downloads; only enqueue, never touch Tk."""
-        self.progress_queue.put((key, label, done, total, status))
+        self.progress_queue.put((key, label, done, total, status, *rate))
 
     def _monitor_progress_state(
         self, peer_id: int, message_id: int, status: str, *, account_id: str = "default",
@@ -2788,34 +3043,39 @@ class _App:
                     else:
                         states[prefix] = event[4]
                     continue
-                if event[4] == "下载中":
+                if event[4] in ("下载中", TDLN_DOWNLOADING, TDLN_WAITING):
                     for prefix, status in list(states.items()):
                         if status == "恢复中" and event[0].startswith(prefix):
                             states.pop(prefix, None)
                 latest[event[0]] = event
         except queue.Empty:
             pass
-        for key, label, done, total, status in latest.values():
+        for key, label, done, total, status, *rate in latest.values():
             old = self._progress_entries.get(key)
             if old is None:
                 old = {"last_bytes": 0, "last_time": now, "speed": 0.0}
                 self._progress_entries[key] = old
             interval = max(now - old["last_time"], 0.001)
-            if status == "下载中" and done >= old["last_bytes"]:
+            if status in (TDLN_DOWNLOADING, TDLN_WAITING):
+                old["speed"] = rate[0] if rate else 0.0
+            elif status == "下载中" and done >= old["last_bytes"]:
                 measured = (done - old["last_bytes"]) / interval
                 old["speed"] = measured if old["speed"] == 0 else old["speed"] * 0.5 + measured * 0.5
             elif status in ("普通下载回退", "重试等待", "等待缓存", "准备文件",
                             "等待媒体数据", "已收到媒体数据"):
                 old["speed"] = 0.0
             old.update(label=label, done=done, total=total, status=status,
-                       last_bytes=done, last_time=now)
+                       last_bytes=done, last_time=now, reported_speed=bool(rate))
             if status in _TERMINAL_PROGRESS:
                 old["expires"] = now + 5
             else:
                 old.pop("expires", None)
         running, paused = [], []
+        total_speed = 0.0
         for key, entry in list(self._progress_entries.items()):
-            if entry.get("expires", float("inf")) <= now:
+            file_key = self._monitor_file_key(key)[1]
+            held = getattr(self, "_manual_file_status", {}).get(file_key)
+            if held != "paused" and entry.get("expires", float("inf")) <= now:
                 self._progress_entries.pop(key)
                 if self.progress_tree.exists(key):
                     self.progress_tree.delete(key)
@@ -2825,7 +3085,13 @@ class _App:
                     self.progress_tree.delete(key)
                 continue
             display_status = entry["status"]
-            if display_status not in _TERMINAL_PROGRESS:
+            if held in ("paused", "cancelled"):
+                draining = self._slots.file_tasks.running(file_key)
+                if held == "paused":
+                    display_status = "暂停中" if draining else "已暂停"
+                else:
+                    display_status = "取消中" if draining else "已取消"
+            elif display_status not in _TERMINAL_PROGRESS:
                 display_status = next(
                     (status for prefix, status in states.items() if key.startswith(prefix)),
                     display_status,
@@ -2838,11 +3104,11 @@ class _App:
             portion = format_transfer_size(done)
             if total:
                 portion += f" / {format_transfer_size(total)}  {ratio:.0%}"
-            speed = (
-                format_transfer_rate(entry["speed"])
-                if display_status == "下载中" and now - entry["last_time"] < 3
-                else "—"
+            fresh_speed = now - entry["last_time"] < 3 and (
+                display_status == "下载中"
+                or (display_status == TDLN_DOWNLOADING and entry.get("reported_speed"))
             )
+            speed = format_transfer_rate(entry["speed"]) if fresh_speed else "—"
             values = (entry["label"], f"{bar} {portion}", speed, display_status)
             if self.progress_tree.exists(key):
                 self.progress_tree.item(key, values=values)
@@ -2852,10 +3118,9 @@ class _App:
                 paused.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
-        total_speed = sum(
-            entry["speed"] for entry in running
-            if entry["status"] == "下载中" and now - entry["last_time"] < 3
-        )
+                if fresh_speed:
+                    total_speed += entry["speed"]
+        self._refresh_progress_actions()
         self.progress_summary.set(
             f"正在下载 {len(running)} 个文件"
             + (f"，已暂停 {len(paused)} 个" if paused else "")
@@ -3783,6 +4048,7 @@ class _App:
         pad = {"padx": 8, "pady": 6}
         path = self._account_registry.env_path(settings_account_id)
         original = read_env_values(path)
+        tdln_locked = tdln_controls_locked(original)
         fields = (
             ("api_id", "api_id", self.api_id_var, False),
             ("api_hash", "api_hash", self.api_hash_var, True),
@@ -3801,12 +4067,15 @@ class _App:
         ttk.Entry(win, textvariable=remark, width=43).grid(row=0, column=1, sticky="we", **pad)
         for row, (key, label, _main_var, secret) in enumerate(fields, start=1):
             ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
-            ttk.Entry(win, textvariable=draft[key], width=43, show="*" if secret else "").grid(
-                row=row, column=1, sticky="we", **pad
-            )
+            entry = ttk.Entry(win, textvariable=draft[key], width=43, show="*" if secret else "")
+            if key == "temp_download_dir" and tdln_locked:
+                entry.configure(state="disabled")
+            entry.grid(row=row, column=1, sticky="we", **pad)
         ttk.Label(
             win,
-            text="SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘",
+            text=("当前账号已启用 tdln；关闭 tdln 后可修改 SSD 缓存。"
+                  if tdln_locked else
+                  "SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘"),
             foreground="#555",
         ).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", **pad)
         ttk.Button(win, text="检查并清理残留缓存", command=lambda: self._manual_cache_cleanup(
@@ -3834,6 +4103,8 @@ class _App:
                         edits[key] = value if key in (
                             "proxy_username", "proxy_password", "download_dir", "temp_download_dir",
                         ) else value.strip()
+                if tdln_controls_locked(values) and edits.get("temp_download_dir"):
+                    raise ValueError("当前账号已启用 tdln；设置 SSD 缓存前，请先关闭 tdln。")
                 values.update(edits)
                 if edits:
                     host, port = values["proxy_host"], values["proxy_port"]
@@ -3851,6 +4122,7 @@ class _App:
                 if main_var is not None:
                     main_var.set(values[key])
             self._apply_storage_paths(settings_account_id, values)
+            self._refresh_tdln_controls(values)
             win.destroy()
             runtime = self._extra_runtimes.get(settings_account_id)
             connected = (self.client is not None if settings_account_id == DEFAULT_ACCOUNT
@@ -3952,17 +4224,17 @@ class _App:
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
+        cancelled = self._cancel_link(account_id)
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
             if runtime is not None and runtime.active_count:
                 runtime.cancel_transfers()
                 self._log_account(account_id, "[监控] 正在取消当前下载并暂停监控；重新启动后继续未完成项目")
                 self._monitor_refresh()
-            else:
+            elif not cancelled:
                 self._log_account(account_id, "[下载] 当前没有可取消的下载任务")
             return
         self._stop_download.set()
-        cancelled = False
         if self._download_future is not None and not self._download_future.done():
             self._download_future.cancel()
             self._log("[下载] 正在取消当前扫描及未完成文件；已成功的文件不会删除\n")
@@ -3978,6 +4250,8 @@ class _App:
             self._log("[下载] 当前没有可取消的下载任务\n")
 
     def _finish_close(self) -> None:
+        if getattr(self, "_link_jobs", None):
+            return
         if self._download_future is not None and not self._download_future.done():
             return
         if getattr(self, "_shutdown_started", False):
@@ -3985,6 +4259,9 @@ class _App:
         self._shutdown_started = True
 
         async def disconnect():
+            tdln_dialog = getattr(self, "_tdln_setup_dialog", None)
+            if tdln_dialog and tdln_dialog.future is not None:
+                await asyncio.gather(asyncio.wrap_future(tdln_dialog.future), return_exceptions=True)
             starting = getattr(self, "_client_starting_task", None)
             if starting is not None and not starting.done():
                 # Task.cancelling() was added in Python 3.11. Also track
@@ -4056,7 +4333,8 @@ class _App:
         extra_busy = any(
             runtime.active_count > 0 for runtime in getattr(self, "_extra_runtimes", {}).values()
         )
-        busy = manual_busy or monitor_busy or extra_busy
+        link_jobs = getattr(self, "_link_jobs", {})
+        busy = manual_busy or monitor_busy or extra_busy or bool(link_jobs)
         decision = True
         if busy:
             decision = self.messagebox.askyesnocancel(
@@ -4077,8 +4355,14 @@ class _App:
                 self.root.winfo_screenheight(),
             )
         self._closing = True
+        if decision:
+            for owner, job in tuple(link_jobs.items()):
+                if not job.started:
+                    self._cancel_link(owner)
         if dialog := getattr(self, "_login_dialog", None):
             dialog.cancel()
+        if tdln_dialog := getattr(self, "_tdln_setup_dialog", None):
+            tdln_dialog.cancel()
         if self._monitor_active:
             self._stop_primary_monitor()
         self._stop_download.set()
@@ -4090,6 +4374,8 @@ class _App:
             self._request_primary_download_stop()
         if busy:
             if not decision:
+                for owner in tuple(link_jobs):
+                    self._cancel_link(owner)
                 if manual_busy:
                     self._download_future.cancel()
                 if monitor_busy:

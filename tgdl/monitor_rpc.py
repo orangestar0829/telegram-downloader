@@ -1,6 +1,7 @@
 """Attribute raw media RPCs to the monitor file attempt that actually sent them."""
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,7 +68,17 @@ def capture_request(client: object, sender: object) -> MediaRequest | None:
     return None
 
 
-class MediaFetchTimeout(ValueError):
+class MediaTransferFailure(ValueError):
+    """A message's media transport failed, not its account setup or publication."""
+
+
+def exhausted_request(exc: BaseException) -> bool:
+    return type(exc) is ValueError and re.fullmatch(
+        r"Request was unsuccessful \d+ time\(s\)", str(exc),
+    ) is not None
+
+
+class MediaFetchTimeout(MediaTransferFailure):
     """A monitored Telegram media RPC exhausted Telethon's retries with a timeout."""
 
 

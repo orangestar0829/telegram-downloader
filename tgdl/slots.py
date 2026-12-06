@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
+from tgdl.file_controls import MonitorFileTasks
+
 
 @dataclass(frozen=True)
 class SlotPlan:
@@ -93,6 +95,8 @@ class _Permit:
     scheduled: bool
     borrowed_peer: int | None
     extra: bool = False
+    tdln_session: tuple[object | None, str] | None = None
+    tdln_group: object | None = None
 
 
 class SlotCoordinator:
@@ -105,6 +109,8 @@ class SlotCoordinator:
     def __init__(self):
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
+        self.file_tasks = MonitorFileTasks()
+        self._manual_waiters: set[str] = set()
         self._active: dict[object, _Permit] = {}
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even
@@ -224,6 +230,14 @@ class SlotCoordinator:
                         for slot in self._active.values())
             )
 
+    def wait_manual(self, account_id: str, waiting: bool):
+        # The GUI admits at most one single-link request per account.
+        with self._lock:
+            if waiting:
+                self._manual_waiters.add(account_id)
+            else:
+                self._manual_waiters.discard(account_id)
+
     def file_available(self, file_key: tuple[int, int], *, resuming: str | None = None) -> bool:
         with self._lock:
             suspended = self._suspended.get(file_key)
@@ -268,11 +282,47 @@ class SlotCoordinator:
                 slot.account == account_id and not slot.extra and slot.lane == peer_id for slot in active
             )
 
+    def tdln_group_keys(self, group):
+        with self._lock:
+            return {slot.key for slot in self._active.values()
+                    if slot.tdln_group is group and slot.key is not None}
+
+    def suspended_tdln_session(self, key):
+        with self._lock:
+            parked = self._suspended.get(key)
+            return parked.tdln_session if parked is not None else None
+
+    def tdln_available(self, session: tuple[object | None, str] | None, *,
+                       group=None, peer: int | None = None) -> bool:
+        with self._lock:
+            if session is None:
+                return True
+            store, namespace = session
+            matching = []
+            for slot in self._active.values():
+                if slot.tdln_session is None:
+                    continue
+                other_store, other_namespace = slot.tdln_session
+                if other_namespace == namespace and (store is None or other_store is None or store == other_store):
+                    matching.append(slot)
+            if not matching:
+                return True
+            # A runtime-local coordinator serializes its own subprocesses.
+            # Two independent coordinators sharing a login still cannot overlap.
+            from tgdl.tdln_batch import BATCH_SIZE
+            return group is not None and peer is not None and len(matching) < BATCH_SIZE and all(
+                slot.tdln_group is group and slot.key is not None and slot.key[0] == peer
+                for slot in matching
+            )
+
     def acquire(self, account_id: str, workers: int, peer_id: int | None = None, *,
                 file_key: tuple[int, int] | None = None, scheduled_monitor: bool = False,
                 borrow: bool = False, realtime_item: Mapping | None = None,
-                extra: bool = False) -> object | None:
+                extra: bool = False, tdln_session: tuple[object | None, str] | None = None,
+                tdln_group: object | None = None) -> object | None:
         with self._lock:
+            if scheduled_monitor and account_id in self._manual_waiters and file_key not in self._suspended:
+                return None
             if scheduled_monitor and file_key is not None and file_key[0] in self._plan.owners:
                 return None
             if realtime_item is not None and (
@@ -282,12 +332,17 @@ class SlotCoordinator:
             if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow,
                                   extra=extra, resuming=scheduled_monitor):
                 return None
+            if scheduled_monitor and (held := self._suspended.get(file_key)) is not None:
+                tdln_session, tdln_group = held.tdln_session, held.tdln_group
+            if not self.tdln_available(tdln_session, group=tdln_group,
+                                       peer=file_key[0] if file_key else None):
+                return None
             if scheduled_monitor:
                 self._suspended.pop(file_key, None)
             token = object()
             self._active[token] = _Permit(
                 account_id, None if borrow else peer_id, file_key, scheduled_monitor,
-                peer_id if borrow else None, extra,
+                peer_id if borrow else None, extra, tdln_session, tdln_group,
             )
             return token
 
@@ -324,7 +379,8 @@ class SlotCoordinator:
             if (self.ordinary_capacity(account_id, workers)
                     or self.scheduled_lane_removed(account_id, workers)
                     or self.base_in_use(account_id) >= min(workers, self.account_limit(account_id, workers))
-                    or not self.file_available(key, resuming=account_id)):
+                    or not self.file_available(key, resuming=account_id)
+                    or not self.tdln_available(held.tdln_session, group=held.tdln_group, peer=key[0])):
                 return None
             token = object()
             self._active[token] = self._suspended.pop(key)

@@ -9,14 +9,14 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field
 
 from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import (
-    disk_volume_view, finish_file_write, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
+    disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
     read_recovery_disk, read_ssd,
 )
 from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
@@ -154,7 +154,8 @@ async def _owned_publication(ledger, token):
 
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
-                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None, ssd_source=False):
+                         current, epoch=None, claim_token=None, on_commit=None, on_outcome=None,
+                         ssd_source=False, hold_revision=None, manual_link=False, claim_finalize=None):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -171,9 +172,10 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
         pending = None
         async with _owned_publication(ledger, token):
             while True:
-                if not current():
+                if not await ledger_step(manual_link, current):
                     raise DownloadLeaseLost("Publication owner changed")
-                snapshot = ledger.realtime_publication_state(job.peer_id, job.message_id)
+                snapshot = await ledger_step(manual_link, ledger.realtime_publication_state,
+                                             job.peer_id, job.message_id)
                 intent, completed = snapshot
                 inactive_intent = None
                 if intent is not None and intent[0] != token:
@@ -205,38 +207,50 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                         job, account, epoch, kind, token, source, identity, snapshot,
                         pending_path=pending, candidate=candidate, recovered=recovered,
                         existing=existing, publish=publish_current, claim_token=claim_token,
-                        defer_commit=True, inactive_intent=inactive_intent,
+                        defer_commit=True, inactive_intent=inactive_intent, hold_revision=hold_revision,
                     )
 
-                if pending is None:
-                    # Only local ledger metadata, no media-volume lookup or write.
-                    phase, result = step()
-                else:
-                    # Only an issued link/rename needs draining: never delete its
-                    # TemporaryDirectory early, even when stopping the monitor.
-                    def commit(outcome):
-                        if outcome[0] == "linked":
-                            outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
-                                                              pending, claim_token)
-                            if outcome[1] is not None and on_commit:
-                                on_commit()
-                        return report(outcome)
-
-                    try:
-                        phase, result = await finish_file_write(step, on_result=commit)
-                    except FileExistsError:
-                        # Someone took the candidate after the probe. No overwrite;
-                        # the next iteration selects a new path and updates the intent.
-                        pending = None
-                        continue
-                if phase == "finished":
-                    if result is None:
-                        raise DownloadLeaseLost("Publication owner changed")
+                # If a manual heartbeat sees a lost lease, it waits only for this
+                # fenced step to report whether our own commit consumed it.
+                async with claim_finalize or nullcontext():
                     if pending is None:
-                        if on_commit:
-                            on_commit()
-                        report((phase, result))
-                    return result
+                        # Only local ledger metadata, no media-volume lookup or write.
+                        phase, result = await ledger_step(manual_link, step)
+                    else:
+                        # Only an issued link/rename needs draining: never delete its
+                        # TemporaryDirectory early, even when stopping the monitor.
+                        def commit_record(outcome):
+                            if outcome[0] == "linked":
+                                outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
+                                                                  pending, claim_token, hold_revision=hold_revision)
+                            return outcome
+
+                        def notify(outcome):
+                            if outcome[0] == "finished" and outcome[1] is not None and on_commit:
+                                on_commit()
+                            return report(outcome)
+
+                        try:
+                            if manual_link:
+                                # A cancellation after a link was issued must drain its ledger commit too.
+                                phase, result = await finish_file_write(lambda: commit_record(step()), on_result=notify)
+                            else:
+                                phase, result = await finish_file_write(
+                                    step, on_result=lambda v: notify(commit_record(v)) if v[0] == "linked" else report(v),
+                                )
+                        except FileExistsError:
+                            # Someone took the candidate after the probe. No overwrite;
+                            # the next iteration selects a new path and updates the intent.
+                            pending = None
+                            continue
+                    if phase == "finished":
+                        if result is None:
+                            raise DownloadLeaseLost("Publication owner changed")
+                        if pending is None:
+                            if on_commit:
+                                on_commit()
+                            report((phase, result))
+                        return result
                 if phase == "busy":
                     # Different loop/process owns the final write. Recheck on
                     # release, cancel immediately if no longer wanted.
@@ -330,6 +344,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
                 ledger, job, account, kind_dir, staged, size, folder, suffix,
                 current=watch.current,
                 epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
+                hold_revision=hold_revision,
             )
 
         try:
@@ -362,8 +377,8 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         started = time.time()
         expected_size, _ = _media_variant(download_target(push.message))
         try:
-            eligible, saved_path = await read_ledger(
-                DownloadHistory.realtime_push_status, path, account, job.peer_id, job.message_id,
+            eligible, saved_path, hold_revision = await read_ledger(
+                DownloadHistory.realtime_push_admission, path, account, job.peer_id, job.message_id,
             )
             if eligible and saved_path:
                 eligible = not await read_disk(DownloadHistory._completed_path, saved_path, expected_size)
@@ -373,21 +388,30 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         if (not eligible or not watch.current() or watch.draining.is_set()
                 or not ready.valid(push) or not slots.matches(account, push.item)):
             return
+        def begin_transport():
+            # Cache preparation can await after admission. Check the local
+            # manual gate at first dispatch without blocking the event loop on disk.
+            key = job.peer_id, job.message_id
+            return slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
+
         stats = DownloadStats()
         await _download_with_retry(
             client, push.message, Path(root) / kind_dir, job.base, stats,
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
-            realtime_begin=lambda: slots.begin_push_transport(watch),
+            realtime_begin=begin_transport,
         )
-        if stats.media_timeout:
+        if stats.media_retry_reason:
             if watch.current():
                 await finish_push_timeout(
                     push, slots, client, account, path, started, log, current=watch.current,
+                    reason=stats.media_retry_reason,
                     wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
+                    hold_revision=hold_revision,
                 )
         elif stats.failed and watch.current():
-            await record_push_backoff(path, account, job, 60, current=watch.current)
+            await record_push_backoff(path, account, job, 60, current=watch.current,
+                                      hold_revision=hold_revision)
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
         ready.queued.set()
@@ -401,7 +425,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
 
 async def finish_push_timeout(push, slots, client, account, path, started, log, *,
-                              current=lambda: True, wait_durable=None):
+                              current=lambda: True, wait_durable=None, hold_revision=None, reason="下载超时"):
     """Use the durable retry rules only after a speculative transfer stalls."""
     from telethon.errors import FloodPremiumWaitError, FloodWaitError
     from tgdl.downloader import recheck_missing_media
@@ -419,6 +443,12 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
         return  # No confirmed queue entry to retry.
     if not eligible():
         return
+    if hold_revision is not None:
+        try:
+            if not await read_ledger(DownloadHistory.realtime_push_current, path, *key, hold_revision):
+                return
+        except (OSError, sqlite3.Error):
+            return
 
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
@@ -427,7 +457,7 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                 return None
             return ledger.record_realtime_failure(
                 account, *key, epoch=str(push.item.get("realtime_epoch") or ""),
-                started=started, missing=missing, cooldown=wait,
+                started=started, missing=missing, cooldown=wait, hold_revision=hold_revision,
             )
         finally:
             ledger.close()
@@ -456,15 +486,16 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                               else f"{retry.delay_seconds // 3600} 小时后可重试")
                     log(f"[实时下载·消息不可读取] {job.title}/{job.message_id}｜第{retry.misses}次｜{suffix}")
                 else:
-                    log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                    log(f"[{reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
 
 
-async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True):
+async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True, hold_revision=None):
     def write():
         ledger = DownloadHistory(path, busy_timeout_ms=1000)
         try:
             if current():
-                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown)
+                ledger.defer_realtime_push(account, job.peer_id, job.message_id, cooldown,
+                                           hold_revision=hold_revision)
         finally:
             ledger.close()
     await asyncio.to_thread(write)

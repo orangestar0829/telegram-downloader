@@ -127,7 +127,7 @@ def test_gui_progress_updates_multiple_files_and_removes_terminal(monkeypatch):
     assert "b" in app.progress_tree.rows
 
 
-@pytest.mark.parametrize("status", ["已跳过", "等待刷新引用"])
+@pytest.mark.parametrize("status", ["已跳过", "等待刷新引用", "等待重新调度"])
 def test_gui_finished_attempt_is_terminal_even_with_stale_pause_state(monkeypatch, status):
     app = object.__new__(gui._App)
     app.progress_queue = queue.Queue()
@@ -151,3 +151,38 @@ def test_gui_finished_attempt_is_terminal_even_with_stale_pause_state(monkeypatc
     now[0] = 106.0
     app._drain_progress()
     assert key not in app.progress_tree.rows
+
+
+def test_tdln_progress_gui_shows_measured_rate_not_initial_resume_bytes(monkeypatch):
+    from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING
+
+    app = object.__new__(gui._App)
+    app.progress_queue = queue.Queue()
+    app._progress_entries = {}
+    app.progress_tree = FakeTree()
+    app.progress_summary = FakeVar()
+    app._extra_runtimes = {"b": object()}
+    selected = ["default"]
+    app._selected_view_account = lambda: selected[0]
+    now = [100.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+
+    a, b = "42:7:file", "b:42:7:file"
+    app._update_download_progress(a, "A / file", 70, 100, TDLN_DOWNLOADING)
+    app._update_download_progress(b, "B / file", 82, 100, TDLN_DOWNLOADING, 2 * 1024)
+    app._drain_progress()
+    assert "70%" in app.progress_tree.rows[a][1]
+    assert app.progress_tree.rows[a][2] == "—" and b not in app.progress_tree.rows
+
+    now[0] = 101.0
+    app._update_download_progress(a, "A / file", 74, 100, TDLN_DOWNLOADING, 512.0)
+    app._drain_progress()
+    assert app.progress_tree.rows[a][2] == "512.00 B/s"
+    assert "512.00 B/s" in app.progress_summary.value
+
+    selected[0] = "b"
+    app._drain_progress()
+    assert app.progress_tree.rows[b][2] == "2.00 KiB/s" and a not in app.progress_tree.rows
+    app._update_download_progress(b, "B / file", 82, 100, TDLN_WAITING)
+    app._drain_progress()
+    assert app.progress_tree.rows[b][2:] == ("—", TDLN_WAITING)

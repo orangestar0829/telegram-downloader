@@ -93,17 +93,13 @@ def test_change_mode_with_video_in_flight(tmp_path, monkeypatch, at):
                     self.downloads.append(document.id)
                     yield payload(document.id)[offset:]
 
-            class ChildTimeout:
-                def __getattr__(self, name):
-                    return getattr(asyncio, name)
-
-                async def wait_for(self, awaitable, timeout):
+            class DispatchIdle(monitor_flow.MediaIdle):
+                async def run(self, awaitable):
                     queue_mode_change()
-                    # Python 3.10's wait_for runs anext in a separate task.
-                    # Exercise that same scheduling boundary on all versions.
-                    return await asyncio.wait_for(asyncio.ensure_future(awaitable), timeout)
+                    # Schedule before MediaIdle creates its child network task.
+                    return await super().run(awaitable)
 
-            monkeypatch.setattr(monitor_flow, "asyncio", ChildTimeout())
+            monkeypatch.setattr(monitor_flow, "MediaIdle", DispatchIdle)
             client = ChunkClient({1: video(1)})
         else:
             client = Client({1: video(1)})

@@ -34,6 +34,14 @@ _ENV_KEYS = {
     "MEDIA_SPEED_KIB": "media_speed_kib",
     "REALTIME_EXTRA_SLOTS": "realtime_extra_slots",
     "MONITOR_AUTO_THROTTLE": "monitor_auto_throttle",
+    "TGDL_TDLN_ENABLED": "tdln_enabled",
+    "TGDL_TDLN_CONTROLS_SAVED": "tdln_controls_saved",
+    "TGDL_TDLN_PREVIOUS_SPEED": "tdln_previous_speed",
+    "TGDL_TDLN_PREVIOUS_AUTO": "tdln_previous_auto",
+    "TGDL_TDLN_PREVIOUS_CACHE": "tdln_previous_cache",
+    "TGDL_TDLN_EXE": "tdln_executable",
+    "TGDL_TDLN_DATA": "tdln_data_dir",
+    "TGDL_TDLN_NAMESPACE": "tdln_namespace",
 }
 
 
@@ -69,6 +77,81 @@ class Settings:
     temp_download_dir: Path | None = None
     session_path: Path | None = None
     monitor_auto_throttle: bool = False
+    tdln_executable: Path | None = None
+    tdln_data_dir: Path | None = None
+    tdln_namespace: str = "default"
+
+
+def tdln_requested(enabled: str, executable: str) -> bool:
+    # Existing installations used the mere presence of an exe as opt-in.
+    return parse_monitor_auto_throttle(enabled) if enabled.strip() else bool(executable.strip())
+
+
+def tdln_control_conflicts(values: dict[str, str]) -> tuple[str, ...]:
+    conflicts = []
+    try:
+        speed_is_off = int(values.get("media_speed_kib", "") or "0") == 0
+    except ValueError:
+        speed_is_off = False
+    if not speed_is_off:
+        conflicts.append("监控总限速")
+    if parse_monitor_auto_throttle(values.get("monitor_auto_throttle")):
+        conflicts.append("自动降速降流")
+    if values.get("temp_download_dir"):
+        conflicts.append("SSD 分块临时目录")
+    return tuple(conflicts)
+
+
+def tdln_controls_locked(values: dict[str, str]) -> bool:
+    return (tdln_requested(values.get("tdln_enabled", ""), values.get("tdln_executable", ""))
+            and bool(values.get("tdln_executable", "").strip())
+            and not tdln_control_conflicts(values))
+
+
+_TDLN_CONTROL_PRESET = (
+    ("media_speed_kib", "tdln_previous_speed", "0"),
+    ("monitor_auto_throttle", "tdln_previous_auto", "0"),
+    ("temp_download_dir", "tdln_previous_cache", ""),
+)
+
+
+def tdln_control_edits(saved: dict[str, str], *, enabled: bool, confirmed: bool) -> dict[str, str]:
+    """Apply or restore the account preset in the same atomic save as the engine switch."""
+    has_snapshot = saved.get("tdln_controls_saved") == "1"
+    if enabled:
+        conflicts = tdln_control_conflicts(saved)
+        if not conflicts:
+            return {}
+        if not confirmed:
+            raise TGDLInputError("请先确认暂停：" + "、".join(conflicts) + "。当前设置未更改。")
+        edits = {key: inactive for key, _backup, inactive in _TDLN_CONTROL_PRESET}
+        if not has_snapshot:
+            edits["tdln_controls_saved"] = "1"
+            for key, backup, inactive in _TDLN_CONTROL_PRESET:
+                edits[backup] = saved.get(key, inactive)
+        return edits
+    if not has_snapshot:
+        return {}
+    edits = {"tdln_controls_saved": "0"}
+    for key, backup, inactive in _TDLN_CONTROL_PRESET:
+        edits[key] = saved.get(backup, inactive)
+        edits[backup] = ""
+    return edits
+
+
+def parse_tdln_config(exe: str, data: str, namespace: str) -> tuple[Path | None, Path | None, str]:
+    def absolute(raw: str, label: str) -> Path | None:
+        if not raw.strip():
+            return None
+        path = Path(raw.strip()).expanduser()
+        if not path.is_absolute() or "\x00" in raw:
+            raise TGDLInputError(f"{label} 必须是绝对路径。")
+        return path
+
+    namespace = namespace.strip() or "default"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", namespace) or ".." in namespace:
+        raise TGDLInputError("tdln 账号名格式无效；请填写 account ls 中的 namespace。")
+    return absolute(exe, "tdln 程序"), absolute(data, "tdln 数据目录"), namespace
 
 
 def default_download_dir() -> Path:
@@ -145,6 +228,8 @@ def read_env_values(path: Path | None = None, *, include_process: bool = True) -
         "media_concurrency": "3", "media_retries": "2",
         "chunk_concurrency": "1", "media_speed_kib": "0",
         "monitor_auto_throttle": "0", "realtime_extra_slots": "3",
+        "tdln_enabled": "", "tdln_executable": "", "tdln_data_dir": "", "tdln_namespace": "default",
+        "tdln_controls_saved": "", "tdln_previous_speed": "", "tdln_previous_auto": "", "tdln_previous_cache": "",
     }
     source_path = Path(path) if path is not None else ENV_PATH
     source = _account_env(source_path) if include_process else _file_env(source_path)
@@ -297,6 +382,14 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         raise TGDLInputError("SOCKS5_PORT requires SOCKS5_HOST.")
     proxy_port = _bounded_int(raw_port or "1080", "SOCKS5_PORT", 1, 65535) if host else None
 
+    tdln_executable, tdln_data_dir, tdln_namespace = None, None, "default"
+    if tdln_requested(raw("TGDL_TDLN_ENABLED", ""), raw("TGDL_TDLN_EXE", "")):
+        tdln_executable, tdln_data_dir, tdln_namespace = parse_tdln_config(
+            raw("TGDL_TDLN_EXE", ""), raw("TGDL_TDLN_DATA", ""), raw("TGDL_TDLN_NAMESPACE", ""),
+        )
+        if tdln_executable is None:
+            raise TGDLInputError("启用 tdln 时必须提供 tdln 程序路径。")
+
     return Settings(
         api_id=api_id,
         api_hash=api_hash,
@@ -321,6 +414,9 @@ def load_settings(*, env_path: Path | None = None, session_path: Path | None = N
         temp_download_dir=staging_dir,
         session_path=session_path if session_path is not None else SESSION_PATH,
         monitor_auto_throttle=parse_monitor_auto_throttle(raw("MONITOR_AUTO_THROTTLE")),
+        tdln_executable=tdln_executable,
+        tdln_data_dir=tdln_data_dir,
+        tdln_namespace=tdln_namespace,
     )
 
 

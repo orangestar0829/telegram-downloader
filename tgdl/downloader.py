@@ -24,6 +24,7 @@ from telethon.errors import (
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
+    FilerefUpgradeNeededError,
     FloodPremiumWaitError,
     FloodWaitError,
     UserAlreadyParticipantError,
@@ -60,14 +61,19 @@ from tgdl.chunked import (
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
-from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
+from tgdl.monitor_rpc import (
+    MediaFetchTimeout, MediaTransferFailure, exhausted_request, monitor_media_requests,
+)
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
-from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read_ssd, setup_disk_folder
+from tgdl.disk_probe import ensure_directory, finish_file_write, ledger_step, read_disk, read_ssd, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
-from tgdl.progress import ProgressCallback, TransferProgress, format_transfer_size
+from tgdl.progress import (
+    TDLN_DOWNLOADING, TDLN_WAITING, ProgressCallback, TransferProgress,
+    format_transfer_rate, format_transfer_size,
+)
 from tgdl.stream_writer import StreamWriter
 from tgdl.temp_cleanup import (
     CACHE_DIR, PEER_DOWNLOADS_DIR, UnsafeStagingRoot, check_private_cache, enqueue_staging_reclamation,
@@ -180,6 +186,16 @@ def download_target(message: Message):
         if document is not None:
             return document
     return message
+
+
+def _download_media_identity(message):
+    target = download_target(message)
+    media = getattr(target, "media", target)
+    if not isinstance(media, (Document, Photo)):
+        media = getattr(media, "document", None) or getattr(media, "photo", None)
+    if isinstance(media, (Document, Photo)):
+        return type(media), media.id, _media_variant(target)
+    return None
 
 
 def _selected_photo_size(photo: Photo):
@@ -633,11 +649,19 @@ async def recheck_missing_media(client, entity, message_id: int, *, log=print) -
 
 
 class DownloadStats:
+    @property
+    def media_retry_reason(self) -> str | None:
+        if self.media_timeout:
+            return "下载超时"
+        return "媒体传输失败" if self.media_failure else None
+
     def __init__(self) -> None:
         self.saved = 0
         self.skipped = 0
         self.failed = 0
         self.media_timeout = False
+        self.media_failure = False
+        self.backend_setup_error = False
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -1088,9 +1112,9 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
 
 
 async def _publish_on_destination(source, folder, size, suffix, publish, *, require_current,
-                                  committed, fresh_root=None, ssd_source=False):
+                                  committed, fresh_root=None, ssd_source=False, manual_link=False):
     """Publish once from local bytes, staging on the actual destination if needed."""
-    require_current()
+    await ledger_step(manual_link, require_current)
     same = await same_volume(source, folder, ssd_source=ssd_source)
     # Fresh pushes allocate in the controlled global cache before the channel
     # binding is known. On SMB there may be no volume ID even on the same
@@ -1099,7 +1123,7 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
     root = Path(fresh_root).absolute() if fresh_root is not None else None
     if same is True or (same is None and root is not None and _in_private_cache(source, root)
                         and folder.absolute().is_relative_to(root)):
-        require_current()
+        await ledger_step(manual_link, require_current)
         try:
             return await publish(source)
         except _CrossVolumePublication:
@@ -1107,7 +1131,7 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
             # Only the atomic publication operation raises this exception.
             if committed():
                 raise
-    require_current()
+    await ledger_step(manual_link, require_current)
     # This second stage has no source SSD reservation. Only reclaim it in
     # the background after a confirmed commit and after closing its owner.
     async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
@@ -1116,12 +1140,12 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
         # the same actual volume identity as the publication decision.
         device = (await read_disk(_volume_identity, folder)) or None
         async with _copy_lock(device):
-            require_current()
+            await ledger_step(manual_link, require_current)
             stop = threading.Event()
             await finish_file_write(_copy_staged_media, source, partial, stop, on_cancel=stop.set)
         if await read_disk(_regular_media_size, partial) != size:
             raise IOError("Staged media copy size mismatch")
-        require_current()
+        await ledger_step(manual_link, require_current)
         return await publish(partial)
 
 
@@ -1147,6 +1171,11 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    scheduled_tdln_settings=None,
+    tdln_batches=None,
+    thread_reference: bool = False,
+    manual_link: Callable | None = None,
+    claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1166,7 +1195,7 @@ async def _download_one(
 
         assert history is not None and peer_id is not None and account_id and claim_token
         while True:
-            intent = history.publication_intent(peer_id, message.id)
+            intent = await ledger_step(manual_link, history.publication_intent, peer_id, message.id)
             if intent is not None and await publication_is_active(history, intent):
                 return None
             recovered = (await read_disk(history._verify_local_intent, intent, path=intent[1],
@@ -1175,17 +1204,15 @@ async def _download_one(
             if (existing is not None and recovered is None
                     and await read_disk(_regular_media_size, existing[0]) != existing[1]):
                 return None
-            matched, result = history.finish_claimed_publication(
-                peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
-                intent=intent, recovered=recovered, inactive_intent=intent,
-            )
-            if matched:
-                break
-        if result is not None and on_claim_committed is not None:
-            # The renewer must know this worker consumed its own claim before
-            # async cache-reservation cleanup gives another task a turn.
-            on_claim_committed()
-        return result
+            async with claim_finalize or nullcontext():
+                matched, result = await ledger_step(manual_link, history.finish_claimed_publication,
+                    peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
+                    intent=intent, recovered=recovered, inactive_intent=intent,
+                )
+                if matched:
+                    if result is not None and on_claim_committed is not None:
+                        on_claim_committed()
+                    return result
 
     transfer_started = False
 
@@ -1206,17 +1233,24 @@ async def _download_one(
         if on_preflight_skip is not None:
             on_preflight_skip()
 
-    require_claim()
+    await ledger_step(manual_link, require_claim)
     if skip_existing and history is not None and peer_id is not None:
-        if history.contains(peer_id, message.id):
+        if await ledger_step(manual_link, history.contains, peer_id, message.id):
             preflight_skip()
             return None
     target = download_target(message)
-    expected_size, expected_suffix = _media_variant(target)
+    tdln = None
+    if has_claim and scheduled_tdln_settings is not None and realtime_publish is None:
+        from tgdl.tdln_backend import select_tdln_media
+
+        tdln = select_tdln_media(scheduled_tdln_settings, message, peer_id, account_id,
+                                 dest_dir, monitor_flow)
+    expected_size, expected_suffix = ((tdln.size, tdln.suffix) if tdln is not None else _media_variant(target))
+
     async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
         result = await record_claimed(lambda: (path, False), existing=(path, size))
         if result is None:
-            require_claim()
+            await ledger_step(manual_link, require_claim)
         return result
 
     if skip_existing and expected_size is not None and expected_suffix is not None:
@@ -1248,7 +1282,7 @@ async def _download_one(
     document = chunkable_document(
         target, max(2, chunk_concurrency) if monitor_flow is not None else chunk_concurrency
     )
-    use_chunks = document is not None and callable(getattr(client, "iter_download", None))
+    use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
     transfer = TransferProgress(
         f"{peer_id or 0}:{message.id}:{base}",
         f"{dest_dir.parent.name} / {base}",
@@ -1280,13 +1314,20 @@ async def _download_one(
         int(document.size) if use_chunks else 0,
     ) as cache_lease:
         transfer.emit("准备文件")
-        async with _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
-                                  cache_lease=cache_lease) as temporary:
-            require_claim()
+        if tdln is not None and tdln_batches is not None:
+            tdln = await tdln_batches.select(tdln)
+        stage = (tdln.staging(committed) if tdln is not None else
+                 _owned_staging(cache_parent, prefix, defer_delete=defer_source_delete,
+                                cache_lease=cache_lease))
+        async with stage as temporary:
+            await ledger_step(manual_link, require_claim)
             if cache_lease is not None:
                 cache_lease.track(Path(temporary))
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
+            if manual_link:
+                await ledger_step(True, begin_transport)
+            tdln_resumed = None
             with (
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
@@ -1297,18 +1338,19 @@ async def _download_one(
                     bar.refresh()
                     transfer.emit("下载中", done=current, total=total)
 
-                last_monitored_bytes = 0
+                last_monitored_bytes: int | None = None
                 idle = MediaIdle(client) if monitor_flow is not None else None
 
                 async def monitored_progress(current: int, total: int) -> None:
                     nonlocal last_monitored_bytes
-                    with idle.local_wait() if idle is not None else nullcontext():
-                        if current > 0 and last_monitored_bytes == 0:
+                    advanced = current > (last_monitored_bytes or 0)
+                    with idle.local_wait(progress=advanced) if idle is not None else nullcontext():
+                        if current > 0 and not last_monitored_bytes:
                             transfer.emit("已收到媒体数据", done=current, total=total)
                         if monitor_flow is not None:
                             await monitor_flow.pause.checkpoint()
                             await monitor_flow.limiter.consume(
-                                max(0, current - last_monitored_bytes),
+                                max(0, current - (last_monitored_bytes or 0)),
                                 pause=monitor_flow.pause,
                             )
                         last_monitored_bytes = current
@@ -1316,21 +1358,25 @@ async def _download_one(
 
                 def reset_monitored_progress() -> None:
                     nonlocal last_monitored_bytes
-                    last_monitored_bytes = 0
+                    last_monitored_bytes = None
 
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
                     # MediaIdle starts this coroutine in its own task. A live
                     # mode change can still land after the caller queued it.
                     begin_transport()
+                    if manual_link:
+                        manual_link()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
                     media = getattr(target, "media", target)
+                    # A discussion viewer may not have standalone group history access.
+                    wire_target = media if thread_reference and isinstance(target, Message) else target
                     document = media if isinstance(media, Document) else getattr(media, "document", None)
                     photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
                     if not (isinstance(client, DiagnosticTelegramClient) and expected_suffix is not None
                             and isinstance(document if document is not None else photo, (Document, Photo))):
-                        return await client.download_media(target, file=file, progress_callback=callback)
+                        return await client.download_media(wire_target, file=file, progress_callback=callback)
 
                     sink = StreamWriter(Path(file), idle, on_restart=reset_monitored_progress)
                     if isinstance(photo, Photo) and isinstance(
@@ -1339,12 +1385,12 @@ async def _download_one(
                         # These variants are already inline with the message,
                         # and Telethon writes them synchronously. Fetch only
                         # this bounded inline payload in memory without pacing.
-                        cached = await client.download_media(target, file=bytes)
+                        cached = await client.download_media(wire_target, file=bytes)
                         if not cached:
                             return None
                         await sink.write(cached)
                     else:
-                        result = await client.download_media(target, file=sink, progress_callback=callback)
+                        result = await client.download_media(wire_target, file=sink, progress_callback=callback)
                         if result is None:
                             return None
                     return sink.path
@@ -1357,13 +1403,38 @@ async def _download_one(
                             await monitor_flow.pause.checkpoint()
                         if idle is not None:
                             transfer.emit("等待媒体数据", done=0, force=True)
-                            return await idle.run(direct_transfer(file, monitored_progress))
+                            try:
+                                return await idle.run(direct_transfer(file, monitored_progress))
+                            except ValueError as exc:
+                                # An alternate Telethon client can expose the same
+                                # generic error without DiagnosticTelegramClient.
+                                if exhausted_request(exc):
+                                    raise MediaTransferFailure("Telegram 媒体请求重试耗尽（底层原因未知）") from exc
+                                raise
                         return await direct_transfer(file, progress)
                     finally:
                         if monitor_flow is not None:
                             monitor_flow.pause.unregister()
 
-                if use_chunks and monitor_flow is not None:
+                if tdln is not None:
+                    mode = "tdln（定时下载）"
+                    transfer.emit(TDLN_DOWNLOADING, done=0, force=True)
+                    def begin_tdln():
+                        require_claim()
+                        begin_transport()
+
+                    def tdln_progress(current, total, waiting, rate):
+                        transfer.emit(TDLN_WAITING if waiting else TDLN_DOWNLOADING,
+                                      done=current, total=total, rate=rate)
+
+                    download, args = ((tdln.download, ()) if tdln_batches is None
+                                      else (tdln_batches.download, (tdln,)))
+                    saved, tdln_resumed = await download(
+                        *args, client, message, monitor_flow, begin_tdln,
+                        lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
+                        live_progress=tdln_progress if on_progress is not None else None,
+                    )
+                elif use_chunks and monitor_flow is not None:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
                     try:
                         saved = await monitor_download_document(
@@ -1390,6 +1461,7 @@ async def _download_one(
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
+                            **({"before_request": manual_link} if manual_link else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
                     except ChunkDownloadStalled as exc:
@@ -1411,8 +1483,10 @@ async def _download_one(
                         file /= "normal" + expected_suffix
                     saved = await monitored_direct_download(str(file))
             media_elapsed = max(time.monotonic() - media_started, 0.001)
-            require_claim()
+            await ledger_step(manual_link, require_claim)
             if not saved:
+                if transfer_started and monitor_flow is not None:
+                    raise MediaTransferFailure("媒体传输结束，但没有返回文件")
                 stats.failed += 1
                 transfer.emit("失败", force=True)
                 return None
@@ -1421,6 +1495,13 @@ async def _download_one(
             # When the variant has no exact size metadata, use the actual
             # direct transfer's authoritative callback total if available.
             transfer_size = expected_size if expected_size is not None else transfer.total or None
+            # Require two independent facts before charging a short payload:
+            # Telegram's final byte progress and the staging file agree. A
+            # disk/stat/publish failure by itself is not evidence against media.
+            if (monitor_flow is not None and last_monitored_bytes is not None
+                    and transfer_size is not None and size == last_monitored_bytes
+                    and size != transfer_size):
+                raise MediaTransferFailure(f"媒体传输字节数不符：{size} / {transfer_size}")
             if size is None or size <= 0:
                 raise IOError("Telegram download did not produce a non-empty regular file")
             if transfer_size is not None and size != transfer_size:
@@ -1447,7 +1528,14 @@ async def _download_one(
                 detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
                           f"{elapsed:.1f}秒 | 全程均速{size_mib / elapsed:.2f} MiB/s | {mode}"
                           f" | 传输阶段{media_elapsed:.1f}秒，均速{size_mib / media_elapsed:.2f} MiB/s")
-                if flood_before is not None and callable(flood_snapshot):
+                if tdln_resumed is not None:
+                    # Exclude resumed bytes; elapsed includes queue and publication time.
+                    new_bytes = max(0, size_bytes - tdln_resumed)
+                    detail = (f"[下载完成] {final_path.name} | {format_transfer_size(size_bytes)} | "
+                              f"{elapsed:.1f}秒 | {mode} | 已复用 {format_transfer_size(tdln_resumed)}"
+                              f" | 本次新增 {format_transfer_size(new_bytes)}"
+                              f" | 全程均速 {format_transfer_rate(new_bytes / elapsed)}")
+                if tdln_resumed is None and flood_before is not None and callable(flood_snapshot):
                     flood_after = flood_snapshot()
                     changes = []
                     for kind in ("FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"):
@@ -1458,7 +1546,7 @@ async def _download_one(
                             changes.append(f"{kind}={count}次/{seconds}s")
                     if changes:
                         detail += " | 同期全局限流响应：" + "，".join(changes) + "（并发任务可能重叠，非实际总停顿）"
-                if rpc_before is not None and callable(rpc_snapshot):
+                if tdln_resumed is None and rpc_before is not None and callable(rpc_snapshot):
                     rpc_after = rpc_snapshot()
                     changes = {
                         kind: count - rpc_before.get(kind, 0)
@@ -1512,6 +1600,7 @@ async def _download_one(
                     current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
                     claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
                     ssd_source=ssd_parent is not None and source == saved_path,
+                    **({"manual_link": True, "claim_finalize": claim_finalize} if manual_link else {}),
                 )
                 return final_path if published else None
 
@@ -1524,6 +1613,7 @@ async def _download_one(
             return await _publish_on_destination(
                 saved_path, dest_dir, size, suffix, publish_ready,
                 require_current=require_claim, committed=committed, ssd_source=ssd_parent is not None,
+                **({"manual_link": True} if manual_link else {}),
             )
 
 
@@ -1549,16 +1639,21 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    scheduled_tdln_settings=None,
+    tdln_batches=None,
+    refresh_message: Callable | None = None,
+    manual_link: Callable | None = None,
+    claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
     finalized = False
     last_progress = None
 
-    def progress(key, label, done, total, state):
+    def progress(key, label, done, total, state, *rate):
         nonlocal finalized, last_progress
         last_progress = (key, label, done, total)
         if state in ("完成", "已跳过"):
             finalized = True
-        on_progress(*last_progress, state)
+        on_progress(*last_progress, state, *rate)
 
     def report(state, *, existing_only=False):
         if on_progress is None or finalized or (existing_only and last_progress is None):
@@ -1569,7 +1664,8 @@ async def _download_with_retry(
         progress(*row, state)
 
     delay = 0
-    for attempt in range(retries + 1):
+    refreshed = False
+    for attempt in range(retries + 1 + int(refresh_message is not None)):
         try:
             if delay:
                 # Backoff is part of this file's visible lifetime; cancellation
@@ -1598,11 +1694,39 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
+                **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
+                **({"thread_reference": True} if refresh_message is not None else {}),
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            if refresh_message is not None and isinstance(exc, (
+                FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+                FilerefUpgradeNeededError,
+            )):
+                if not refreshed:
+                    refreshed = True
+                    try:
+                        updated = await refresh_message()
+                    except asyncio.CancelledError:
+                        report("已取消", existing_only=True)
+                        raise
+                    except (FloodWaitError, FloodPremiumWaitError):
+                        report("限流等待")
+                        raise
+                    except Exception:
+                        report("失败")
+                        raise
+                    identity = _download_media_identity(message)
+                    if (identity is not None and updated.id == message.id
+                            and updated.peer_id == message.peer_id and _download_media_identity(updated) == identity):
+                        message, delay = updated, 0
+                        continue
+                stats.failed += 1
+                report("失败")
+                return None
             if realtime_publish is not None and isinstance(
                 exc, (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError),
             ):
@@ -1610,15 +1734,34 @@ async def _download_with_retry(
                 report("等待刷新引用", existing_only=True)
                 raise
             if isinstance(exc, FloodWaitError) or (
-                monitor_flow is not None and isinstance(exc, FloodPremiumWaitError)
+                (monitor_flow is not None or manual_link) and isinstance(exc, FloodPremiumWaitError)
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
                 report("限流等待")
                 raise
+            if scheduled_tdln_settings is not None:
+                from tgdl.tdln_backend import (
+                    TdlnUnconfirmed, TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia,
+                )
+
+                if isinstance(exc, TdlnUnconfirmed):
+                    # Not a failed file. Both workers use their ordinary deferred
+                    # cooldown when there is no saved path or history record.
+                    report("等待重新调度")
+                    print(f"[tdln] 消息 {message.id}：{exc}；稍后重新调度，不计入文件失败轮次")
+                    return None
+
+                if isinstance(exc, (TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia)):
+                    stats.backend_setup_error = True
+                    stats.failed += 1
+                    report("tdln 无法下载")
+                    print(f"[tdln] 消息 {message.id} 未下载：{exc}")
+                    return None
             # Do not keep a slot through multiple long local idle deadlines.
-            if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
+            if attempt >= retries + int(refreshed) or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
+                stats.media_failure = monitor_flow is not None and isinstance(exc, MediaTransferFailure)
                 stats.failed += 1
                 report("失败")
                 print(f"Failed message {getattr(message, 'id', '?')}: {exc}")

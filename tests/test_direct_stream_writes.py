@@ -158,7 +158,8 @@ def test_telethon_late_cdn_redirect_discards_original_prefix(tmp_path, monkeypat
             client = Redirected(expected)
             msg = tl_message(message(len(expected)).media)
             if short_cdn:
-                with pytest.raises(OSError, match="size mismatch"):
+                from tgdl.monitor_rpc import MediaTransferFailure
+                with pytest.raises(MediaTransferFailure, match="媒体传输字节数不符"):
                     await download(client, msg, tmp_path / "video", history=history, peer_id=PEER)
                 assert not history.contains(PEER, 12)
                 assert not list((tmp_path / "video").glob("*.mp4"))
