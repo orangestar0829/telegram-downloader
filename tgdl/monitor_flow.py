@@ -16,6 +16,7 @@ from pathlib import Path
 from collections.abc import Callable
 
 from tgdl.auto_throttle import MonitorAutoThrottle
+from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
@@ -247,7 +248,10 @@ async def monitor_download_document(
                                 handed_off = True
                                 break
                             try:
-                                block = await asyncio.wait_for(next_block(), timeout=CHUNK_IDLE_TIMEOUT)
+                                # Only clock the next network block. Telethon can
+                                # receive a short server wait late in the block;
+                                # don't consume a chunk retry while honoring it.
+                                block = await MediaIdle(client, CHUNK_IDLE_TIMEOUT).run(next_block())
                             except StopAsyncIteration as exc:
                                 raise ChunkDownloadStalled(
                                     f"Monitor window {start}:{end} ended at {position}"
@@ -262,7 +266,7 @@ async def monitor_download_document(
                                 on_bytes(count)
                     except ChunkWriteError:
                         raise
-                    except (TimeoutError, OSError, ChunkDownloadStalled) as exc:
+                    except (TimeoutError, OSError, ChunkDownloadStalled, MediaIdleTimeout) as exc:
                         if attempt >= CHUNK_RETRIES:
                             raise ChunkDownloadStalled(
                                 f"Monitor window {start}:{end} stalled at {position}"

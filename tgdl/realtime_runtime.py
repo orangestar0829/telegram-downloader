@@ -388,10 +388,11 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
             realtime_begin=begin_transport,
         )
-        if stats.media_timeout:
+        if stats.media_retry_reason:
             if watch.current():
                 await finish_push_timeout(
                     push, slots, client, account, path, started, log, current=watch.current,
+                    reason=stats.media_retry_reason,
                     wait_durable=lambda: _await_push_durable(push, slots, watch, account, path),
                     hold_revision=hold_revision,
                 )
@@ -411,7 +412,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
 
 async def finish_push_timeout(push, slots, client, account, path, started, log, *,
-                              current=lambda: True, wait_durable=None, hold_revision=None):
+                              current=lambda: True, wait_durable=None, hold_revision=None, reason="下载超时"):
     """Use the durable retry rules only after a speculative transfer stalls."""
     from telethon.errors import FloodPremiumWaitError, FloodWaitError
     from tgdl.downloader import recheck_missing_media
@@ -472,7 +473,7 @@ async def finish_push_timeout(push, slots, client, account, path, started, log, 
                               else f"{retry.delay_seconds // 3600} 小时后可重试")
                     log(f"[实时下载·消息不可读取] {job.title}/{job.message_id}｜第{retry.misses}次｜{suffix}")
                 else:
-                    log(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                    log(f"[{reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
 
 
 async def record_push_backoff(path, account, job, cooldown, *, current=lambda: True, hold_revision=None):

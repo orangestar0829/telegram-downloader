@@ -86,7 +86,9 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
-_TERMINAL_PROGRESS = frozenset(("完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "tdln 无法下载"))
+_TERMINAL_PROGRESS = frozenset((
+    "完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "等待重新调度", "tdln 无法下载",
+))
 
 class _SavedSessionMissing(TGDLInputError):
     """The stored session file no longer exists."""
@@ -1728,7 +1730,7 @@ class _App:
                     cooldown = 0
                     server_wait = 0
                     unreadable_reply = False
-                    media_timeout = False
+                    retry_reason = None
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
@@ -1794,11 +1796,12 @@ class _App:
                                if tdln_session is not None
                                else {}),
                         )
-                        if stats.media_timeout:
-                            # Keep the observed timeout if metadata recheck raises or is cancelled.
-                            media_timeout = True
+                        if stats.media_retry_reason:
+                            # Keep the observed transfer failure even if its optional recheck fails.
+                            retry_reason = stats.media_retry_reason
                             unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
-                            media_timeout = not unreadable_reply
+                            if unreadable_reply:
+                                retry_reason = None
                         if stats.failed:
                             cooldown = 300 if stats.backend_setup_error else 60
                         elif path is None and not history.contains(job.peer_id, job.message_id):
@@ -1815,13 +1818,13 @@ class _App:
                         cooldown = 60
                         print(f"[监控] 下载 {job.title}/{job.message_id} 失败：{exc}")
                     finally:
-                        if media_timeout:
+                        if retry_reason:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
                                 cooldown=server_wait,
                             )
                             if retry is not None:
-                                print(f"[下载超时] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                                print(f"[{retry_reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,

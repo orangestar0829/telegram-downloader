@@ -2,29 +2,33 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import sys
 import time
 from urllib.parse import quote
 
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from telethon.tl.types import (
     Document, MessageMediaDocument, MessageMediaPhoto, MessageMediaWebPage,
     PeerChannel, PeerChat, Photo, PhotoSize, PhotoSizeProgressive,
 )
 
+from tgdl.monitor_rpc import MediaTransferFailure
 from tgdl.chunked import document_suffix
 
 from tgdl.disk_probe import read_disk
-from tgdl.tdln_progress import watch_transfer
+from tgdl.tdln_progress import _SCHEMA, _key, watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
+VERBATIM = chr(92) * 2 + "?" + chr(92)
 _STATUS_LIMIT = 64 * 1024
 
 
@@ -32,8 +36,24 @@ class TdlnError(RuntimeError):
     """Safe to report without exposing child output, credentials or arguments."""
 
 
+class TdlnCommandError(TdlnError):
+    """The CLI timed out or returned a non-setup error (command context matters)."""
+
+
+class TdlnTransferFailure(TdlnError, MediaTransferFailure):
+    """A confirmed dl command failed to transfer this member."""
+
+
+class TdlnUnconfirmed(TdlnError):
+    """The process failed, but there is no proof it attempted this member."""
+
+
 class TdlnSetupError(TdlnError):
     """A launcher, CLI configuration or login error that cannot heal in seconds."""
+
+
+class TdlnStorageError(TdlnSetupError):
+    """The local tdln store or destination failed, not the requested media."""
 
 
 class TdlnUnsupportedMedia(TdlnError):
@@ -173,15 +193,21 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
                 return False, None
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                raise TdlnError("tdln 执行超时")
+                raise TdlnCommandError("tdln 执行超时")
             await asyncio.wait({reader}, timeout=min(remaining, 0.1))
         returncode, output = reader.result()
         if returncode == 2:
             raise TdlnSetupError("tdln 拒绝命令或配置，请确认使用兼容的 tdln 版本（退出码 2）")
         if returncode == 3:
             raise TdlnSetupError("tdln 登录已失效，请重新登录对应账号（退出码 3）")
+        if returncode == 5:
+            raise TdlnStorageError("tdln 本地存储或目录不可用（退出码 5）")
+        if returncode in (4, 6):
+            raise TdlnCommandError(f"tdln 命令未完成（退出码 {returncode}）")
         if returncode and not (allow_partial and returncode == 1 and output):
-            raise TdlnError(f"tdln 未完成下载或登录检查（退出码 {returncode}）")
+            # A general CLI failure, signal, or unknown exit code is not proof
+            # of a media error. Do not spend a file's shared retry budget.
+            raise TdlnError(f"tdln 命令未完成（退出码 {returncode}）")
         try:
             return True, json.loads(output)
         except (ValueError, UnicodeError, RecursionError):
@@ -208,6 +234,14 @@ async def _run(exe: Path, args: tuple[str, ...], env: dict[str, str], *,
             raise asyncio.CancelledError
 
 
+async def run_media_command(*args, **kwargs):
+    # The same exit code from account ls is NOT evidence against a file.
+    try:
+        return await _run(*args, **kwargs)
+    except TdlnCommandError as exc:
+        raise TdlnTransferFailure(str(exc)) from exc
+
+
 def _same_output(path: object, expected: Path) -> bool:
     if not isinstance(path, str) or not Path(path).is_absolute():
         return False
@@ -223,11 +257,17 @@ def _same_output(path: object, expected: Path) -> bool:
         return False
 
 
-def _result_path(result: object, expected: Path, size: int, *, partial=False) -> int:
-    if not isinstance(result, dict) or (not partial and any(result.get(k) for k in (
+def _failed_summary(result: object) -> bool:
+    return isinstance(result, dict) and any(result.get(k) for k in (
         "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids",
-    ))):
-        raise TdlnError("tdln 未完成指定的媒体")
+    ))
+
+
+def _result_path(result: object, expected: Path, size: int, *, partial=False) -> int:
+    if not isinstance(result, dict):
+        raise TdlnError("tdln 没有返回完成记录")
+    if not partial and _failed_summary(result):
+        raise TdlnTransferFailure("tdln 未完成指定的媒体")
     items = result.get("completed")
     if partial and isinstance(items, list):
         items = [item for item in items if isinstance(item, dict)
@@ -359,7 +399,127 @@ class TdlnMedia:
                 {"id": self.mid, "type": "message", "file": self.payload.name},
             ]}, stream)
 
+    def _tdln_rows(self, threshold, *, causes=False):
+        database = self.state / "tdln.sqlite"
+        if not database.is_file() or is_link_or_reparse_point(database):
+            return []
+        windows = os.name == "nt"
+        raw_paths = {str(self.payload), str(self.directory.resolve() / self.payload.name)}
+        if windows:
+            slash = chr(92)
+            for path in tuple(raw_paths):
+                if path.startswith(VERBATIM + "UNC" + slash):
+                    raw_paths.add(slash * 2 + path[len(VERBATIM) + 4:])
+                elif path.startswith(VERBATIM):
+                    raw_paths.add(path[len(VERBATIM):])
+                elif path.startswith(slash * 2):
+                    raw_paths.add(VERBATIM + "UNC" + slash + path[2:])
+                else:
+                    raw_paths.add(VERBATIM + path)
+        expected = {_key(path, windows=windows) for path in raw_paths}
+        bind = ",".join("?" for _ in raw_paths)
+        collation = " COLLATE NOCASE" if windows else ""
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.08)) as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_SCHEMA,):
+                return []
+            # Read the original typed display only when adjudicating a
+            # failure. Do not print it: it can contain paths and identifiers.
+            extra = ""
+            if causes:
+                columns = {column[1] for column in db.execute("PRAGMA table_info(tasks)")}
+                extra = (",last_error,updated_at_ms" if "last_error" in columns
+                         else ",NULL,updated_at_ms")
+            rows = db.execute(f"""
+                SELECT destination,total_size,state,media_json,rate_limit_until_ms{extra} FROM tasks
+                WHERE namespace=? AND kind='download' AND updated_at_ms>=?
+                  AND destination{collation} IN ({bind})
+            """, (self.settings.tdln_namespace, threshold, *raw_paths))
+            return [row[1:] for row in rows
+                    if isinstance(row[0], str) and _key(row[0], windows=windows) in expected]
+
+    def _matches_media(self, raw):
+        # tdln updates its task metadata when resuming, so check the identity
+        # both before handing it a partial and after it reports success.
+        try:
+            data = json.loads(raw)
+            origin = data["origin"]["Message"]
+            peer = origin["peer"]
+            if (origin["message_id"] != self.mid or peer["id"] != abs(self.peer)
+                    or peer["kind"] != ("Channel" if self.peer > 0 else "Chat")):
+                return False
+            loc = data["location"]
+            photo = len(self.variant.identity) == 5
+            media = loc.get("Photo" if photo else "Document")
+            return (media["id"] == self.variant.identity[1 if photo else 0]
+                    and (not photo or media["thumb_size"] == self.variant.identity[3]))
+        except (AttributeError, ValueError, TypeError, KeyError):
+            return False
+
+    def confirmed_failure(self, summary, since, *, known_wait=0):
+        """Raise a known wait/local error; otherwise charge only proven media failure.
+
+        tdln v0.1.6 emits EngineError's Display (not a machine error code) in
+        failed[].error and tasks.last_error. Only recognize exact known forms;
+        never include the engine's raw detail in user-visible output.
+        """
+        now = time.time_ns() // 1_000_000
+        # Labels use raw positive peer IDs; a manifest contains one typed peer.
+        source = f"{abs(self.peer)}/{self.mid}"
+        media_failed = False
+        causes = {}
+        if isinstance(summary, dict):
+            deleted = summary.get("deleted_ids")
+            media_failed = isinstance(deleted, list) and source in deleted
+            failed = summary.get("failed")
+            if isinstance(failed, list):
+                causes.update((entry["error"], now) for entry in failed
+                              if isinstance(entry, dict) and entry.get("source") == source
+                              and isinstance(entry.get("error"), str))
+        try:
+            rows = self._tdln_rows(since, causes=True)
+        except (OSError, sqlite3.Error):
+            rows = []  # Missing evidence cannot turn a backend error into a file failure.
+        # Keep the event timestamp, not just the error text: a persisted rate
+        # limit describes the wait from the failure, not from this later read.
+        for _, state, raw, _, err, stamp in rows:
+            if (state == "failed" and self._matches_media(raw)
+                    and isinstance(err, str) and type(stamp) is int):
+                causes[err] = min(now, stamp)
+        wait = known_wait
+        premium = False
+        waiting = bool(known_wait)
+        storage = False
+        for cause, stamp in causes.items():
+            if match := re.fullmatch(r"rate limited for ([0-9]{1,10})s \(premium=(true|false)\)", cause):
+                seconds = int(match.group(1))
+                if seconds <= 0xffff_ffff:
+                    waiting = True
+                    wait = max(wait, (stamp + 1000 * seconds - now + 999) // 1000)
+                    premium |= match.group(2) == "true"
+            elif cause.startswith(("storage error: ", "disk full or insufficient space at '",
+                                   "disk I/O error: ", "permission denied: ", "path safety violation: ")):
+                storage = True
+            elif cause.startswith("checksum or integrity verification failed: "):
+                media_failed = True
+        if waiting:
+            error = FloodPremiumWaitError if premium else FloodWaitError
+            raise error(request=None, capture=max(0, wait))
+        if storage:
+            raise TdlnStorageError("tdln 报告本地存储或目录错误")
+        return media_failed
+
+    def _retry_after(self, threshold):
+        try:
+            rows = self._tdln_rows(threshold) if threshold is not None else []
+        except (OSError, sqlite3.Error):
+            return 0
+        now = time.time_ns() // 1_000_000
+        return max(((deadline - now + 999) // 1000 for _, _, raw, deadline in rows
+                    if type(deadline) is int and deadline > now and self._matches_media(raw)), default=0)
+
     def _check_completed(self, summary):
+        if _failed_summary(summary):
+            raise TdlnTransferFailure("tdln 未完成指定的媒体")
         stamp = _plain_stamp(self.payload, self.size)
         if stamp is None:
             raise TdlnError("tdln 暂存文件不是预期大小的普通文件")
@@ -436,6 +596,10 @@ class TdlnMedia:
                 await pause.checkpoint()
                 if controlled():
                     raise TdlnControlsChanged("账号启用了原生限速")
+                # Legacy/private single-file stages have a variant-specific
+                # path. Only a matching row with a still-future deadline counts.
+                if wait := await read_disk(self._retry_after, 0, path=self.state):
+                    raise FloodWaitError(request=None, capture=wait)
                 before_request()
                 observer = None
                 if live_progress is not None:
@@ -443,18 +607,27 @@ class TdlnMedia:
                         self.state / "tdln.sqlite", self.payload, namespace,
                         time.time_ns() // 1_000_000, self.size, live_progress,
                     ))
+                since = time.time_ns() // 1_000_000
+                summary = None
                 try:
-                    done, summary = await _run(exe, args, env, timeout=6 * 3600,
-                                               stop=lambda: pause.requested or controlled())
+                    done, summary = await run_media_command(
+                        exe, args, env, timeout=6 * 3600, allow_partial=True,
+                        stop=lambda: pause.requested or controlled(),
+                    )
+                    if done:
+                        stamp, resumed = await read_disk(lambda: self._check_completed(summary), path=self.directory)
+                except TdlnTransferFailure as exc:
+                    if await read_disk(lambda: self.confirmed_failure(
+                        summary, since, known_wait=self._retry_after(0),
+                    ), path=self.state):
+                        raise
+                    raise TdlnUnconfirmed(f"{exc}；未确认该文件下载失败") from None
                 finally:
                     if observer is not None:
                         observer.cancel()
                         await asyncio.gather(observer, return_exceptions=True)
                 if not done:
                     continue
-                # Rust canonicalizes the directory, so Windows may report a
-                # volume/extended-length alias for the same destination.
-                stamp, resumed = await read_disk(lambda: self._check_completed(summary), path=self.directory)
                 # CLI resolves the message itself. If media was edited meanwhile,
                 # do not accept an equally sized replacement as this attempt.
                 latest = await client.get_messages(message.peer_id, ids=self.mid)

@@ -7,7 +7,7 @@ its file slot on cancellation.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -16,18 +16,17 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from tgdl import tdln_backend as backend
 from tgdl.disk_probe import read_disk
 from tgdl.publication_marker import defer_marker_removal, marker_identity
-from tgdl.tdln_progress import _SCHEMA, _key, watch_transfer
+from tgdl.tdln_progress import watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
 BATCH_SIZE = 4
 BATCH_WINDOW = .18
 _FILE_LIMIT = 2
-VERBATIM = chr(92) * 2 + "?" + chr(92)
 
 
 class _DifferentVariant(backend.TdlnError):
@@ -117,55 +116,6 @@ class BatchMedia(backend.TdlnMedia):
             os.fsync(f.fileno())
         tmp.replace(self.attempt)
 
-    def _tdln_rows(self, threshold):
-        database = self.state / "tdln.sqlite"
-        if not database.is_file() or is_link_or_reparse_point(database):
-            return []
-        windows = os.name == "nt"
-        raw_paths = {str(self.payload), str(self.directory.resolve() / self.payload.name)}
-        if windows:
-            slash = chr(92)
-            for path in tuple(raw_paths):
-                if path.startswith(VERBATIM + "UNC" + slash):
-                    raw_paths.add(slash * 2 + path[len(VERBATIM) + 4:])
-                elif path.startswith(VERBATIM):
-                    raw_paths.add(path[len(VERBATIM):])
-                elif path.startswith(slash * 2):
-                    raw_paths.add(VERBATIM + "UNC" + slash + path[2:])
-                else:
-                    raw_paths.add(VERBATIM + path)
-        expected = {_key(path, windows=windows) for path in raw_paths}
-        bind = ",".join("?" for _ in raw_paths)
-        collation = " COLLATE NOCASE" if windows else ""
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.08)) as db:
-            if db.execute("PRAGMA user_version").fetchone() != (_SCHEMA,):
-                return []
-            rows = db.execute(f"""
-                SELECT destination, total_size, state, media_json, rate_limit_until_ms FROM tasks
-                WHERE namespace=? AND kind='download' AND updated_at_ms>=?
-                  AND destination{collation} IN ({bind})
-            """, (self.settings.tdln_namespace, threshold, *raw_paths))
-            return [(total, state, data, deadline) for target, total, state, data, deadline in rows
-                    if isinstance(target, str) and _key(target, windows=windows) in expected]
-
-    def _matches_media(self, raw):
-        # tdln updates its task metadata when resuming, so check the identity
-        # both before handing it a partial and after it reports success.
-        try:
-            data = json.loads(raw)
-            origin = data["origin"]["Message"]
-            peer = origin["peer"]
-            if (origin["message_id"] != self.mid or peer["id"] != abs(self.peer)
-                    or peer["kind"] != ("Channel" if self.peer > 0 else "Chat")):
-                return False
-            loc = data["location"]
-            photo = len(self.variant.identity) == 5
-            media = loc.get("Photo" if photo else "Document")
-            return (media["id"] == self.variant.identity[1 if photo else 0]
-                    and (not photo or media["thumb_size"] == self.variant.identity[3]))
-        except (AttributeError, ValueError, TypeError, KeyError):
-            return False
-
     def _attempt_since(self):
         if not self.attempt.exists():
             return None
@@ -182,14 +132,7 @@ class BatchMedia(backend.TdlnMedia):
             raise _DifferentVariant("无法核对上一批的暂存身份")
 
     def retry_after(self):
-        try:
-            threshold = self._attempt_since()
-            rows = self._tdln_rows(threshold) if threshold is not None else []
-        except (OSError, sqlite3.Error):
-            return 0
-        now = time.time_ns() // 1_000_000
-        return max(((deadline - now + 999) // 1000 for _, _, raw, deadline in rows
-                    if type(deadline) is int and deadline > now and self._matches_media(raw)), default=0)
+        return self._retry_after(self._attempt_since())
 
     def verified_completed(self):
         """Recover only an engine-confirmed exact file, never a preallocated .part."""
@@ -445,12 +388,19 @@ class TdlnBatches:
                 except Exception as exc:
                     obsolete = True
                     item.result.set_exception(exc)
+            transfer_error = None
             if obsolete:
                 done, summary = False, None
             else:
-                done, summary = await backend._run(exe, args, env, timeout=6 * 3600,
-                                                    stop=lambda: any(item.stopped() for item in items),
-                                                    allow_partial=True)
+                try:
+                    done, summary = await backend.run_media_command(
+                        exe, args, env, timeout=6 * 3600, allow_partial=True,
+                        stop=lambda: any(item.stopped() for item in items),
+                    )
+                except (backend.TdlnTransferFailure, backend.TdlnStorageError) as exc:
+                    # The process is already reaped. A batch-level exit code
+                    # cannot overrule a proven completion or a member's wait.
+                    done, summary, transfer_error = True, None, exc
             for item in items:
                 if item.result.done():
                     continue
@@ -461,12 +411,21 @@ class TdlnBatches:
                 def match():
                     stamp = item.media.verified_completed()
                     if stamp is None:
-                        raise backend.TdlnError("tdln 本批未完成该文件")
-                    resumed = backend._result_path(summary, item.media.payload, stamp[2], partial=True)
+                        confirmed = item.media.confirmed_failure(
+                            summary, since, known_wait=item.media.retry_after(),
+                        )
+                        if isinstance(transfer_error, backend.TdlnStorageError):
+                            raise backend.TdlnStorageError(str(transfer_error))
+                        if confirmed:
+                            detail = str(transfer_error) if transfer_error else "tdln 本批未完成该文件"
+                            raise backend.TdlnTransferFailure(detail)
+                        raise backend.TdlnUnconfirmed("批次结束，未确认该文件曾下载失败")
+                    resumed = (stamp[2] if transfer_error is not None else
+                               backend._result_path(summary, item.media.payload, stamp[2], partial=True))
                     return stamp, resumed
                 try:
                     result = await read_disk(match, path=item.media.dest)
-                except (OSError, sqlite3.Error, backend.TdlnError) as exc:
+                except (OSError, sqlite3.Error, backend.TdlnError, FloodWaitError, FloodPremiumWaitError) as exc:
                     item.result.set_exception(exc)
                 else:
                     item.result.set_result(result)

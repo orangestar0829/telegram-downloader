@@ -1,4 +1,4 @@
-"""Idle deadline for one monitored ordinary media transfer, not its wall time."""
+"""Idle deadline for a monitored media read, excluding explicit/local waits."""
 from __future__ import annotations
 
 import asyncio
@@ -42,10 +42,10 @@ class MediaIdle:
         if self.active and not self.expired.done():
             self.expired.set_result(None)
 
-    def _arm(self) -> None:
+    def _arm(self, remaining: float | None = None) -> None:
         self._disarm()
         if self.active and not self.in_local_wait and not self.expired.done():
-            at = max(self.loop.time(), self.server_wait_until) + self.seconds
+            at = max(self.loop.time(), self.server_wait_until) + (self.seconds if remaining is None else remaining)
             self.timer = self.loop.call_at(at, self._expire)
 
     def server_wait(self, seconds: float) -> None:
@@ -54,16 +54,20 @@ class MediaIdle:
             self._arm()
 
     @contextmanager
-    def local_wait(self) -> Iterator[None]:
+    def local_wait(self, *, progress: bool = True) -> Iterator[None]:
         # The normal Telethon path invokes this sequentially. It has already
         # delivered these bytes; a cooperative pause or pacing is not idle.
+        # Duplicate / zero-byte callbacks may pause locally, but cannot buy
+        # another full network deadline without delivering additional bytes.
+        remaining = (None if progress or self.timer is None else
+                     max(0.0, self.timer.when() - max(self.loop.time(), self.server_wait_until)))
         self.in_local_wait = True
         self._disarm()
         try:
             yield
         finally:
             self.in_local_wait = False
-            self._arm()
+            self._arm(remaining)
 
     async def run(self, download: Awaitable[T]) -> T:
         self.active = True
@@ -74,7 +78,7 @@ class MediaIdle:
             await asyncio.wait((task, self.expired), return_when=asyncio.FIRST_COMPLETED)
             if task.done():
                 return task.result()
-            raise MediaIdleTimeout(f"普通下载等待媒体数据超过 {self.seconds:g} 秒（本地空闲超时）")
+            raise MediaIdleTimeout(f"等待媒体数据超过 {self.seconds:g} 秒（本地空闲超时）")
         finally:
             self.active = False
             self._disarm()

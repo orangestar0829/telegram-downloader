@@ -60,7 +60,9 @@ from tgdl.chunked import (
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
-from tgdl.monitor_rpc import MediaFetchTimeout, monitor_media_requests
+from tgdl.monitor_rpc import (
+    MediaFetchTimeout, MediaTransferFailure, exhausted_request, monitor_media_requests,
+)
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError
 from tgdl.disk_probe import ensure_directory, finish_file_write, read_disk, read_ssd, setup_disk_folder
@@ -636,11 +638,18 @@ async def recheck_missing_media(client, entity, message_id: int, *, log=print) -
 
 
 class DownloadStats:
+    @property
+    def media_retry_reason(self) -> str | None:
+        if self.media_timeout:
+            return "下载超时"
+        return "媒体传输失败" if self.media_failure else None
+
     def __init__(self) -> None:
         self.saved = 0
         self.skipped = 0
         self.failed = 0
         self.media_timeout = False
+        self.media_failure = False
         self.backend_setup_error = False
         self.more_pending = False
         self.matched = 0
@@ -1315,18 +1324,19 @@ async def _download_one(
                     bar.refresh()
                     transfer.emit("下载中", done=current, total=total)
 
-                last_monitored_bytes = 0
+                last_monitored_bytes: int | None = None
                 idle = MediaIdle(client) if monitor_flow is not None else None
 
                 async def monitored_progress(current: int, total: int) -> None:
                     nonlocal last_monitored_bytes
-                    with idle.local_wait() if idle is not None else nullcontext():
-                        if current > 0 and last_monitored_bytes == 0:
+                    advanced = current > (last_monitored_bytes or 0)
+                    with idle.local_wait(progress=advanced) if idle is not None else nullcontext():
+                        if current > 0 and not last_monitored_bytes:
                             transfer.emit("已收到媒体数据", done=current, total=total)
                         if monitor_flow is not None:
                             await monitor_flow.pause.checkpoint()
                             await monitor_flow.limiter.consume(
-                                max(0, current - last_monitored_bytes),
+                                max(0, current - (last_monitored_bytes or 0)),
                                 pause=monitor_flow.pause,
                             )
                         last_monitored_bytes = current
@@ -1334,7 +1344,7 @@ async def _download_one(
 
                 def reset_monitored_progress() -> None:
                     nonlocal last_monitored_bytes
-                    last_monitored_bytes = 0
+                    last_monitored_bytes = None
 
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
                     # MediaIdle starts this coroutine in its own task. A live
@@ -1375,7 +1385,14 @@ async def _download_one(
                             await monitor_flow.pause.checkpoint()
                         if idle is not None:
                             transfer.emit("等待媒体数据", done=0, force=True)
-                            return await idle.run(direct_transfer(file, monitored_progress))
+                            try:
+                                return await idle.run(direct_transfer(file, monitored_progress))
+                            except ValueError as exc:
+                                # An alternate Telethon client can expose the same
+                                # generic error without DiagnosticTelegramClient.
+                                if exhausted_request(exc):
+                                    raise MediaTransferFailure("Telegram 媒体请求重试耗尽（底层原因未知）") from exc
+                                raise
                         return await direct_transfer(file, progress)
                     finally:
                         if monitor_flow is not None:
@@ -1449,6 +1466,8 @@ async def _download_one(
             media_elapsed = max(time.monotonic() - media_started, 0.001)
             require_claim()
             if not saved:
+                if transfer_started and monitor_flow is not None:
+                    raise MediaTransferFailure("媒体传输结束，但没有返回文件")
                 stats.failed += 1
                 transfer.emit("失败", force=True)
                 return None
@@ -1457,6 +1476,13 @@ async def _download_one(
             # When the variant has no exact size metadata, use the actual
             # direct transfer's authoritative callback total if available.
             transfer_size = expected_size if expected_size is not None else transfer.total or None
+            # Require two independent facts before charging a short payload:
+            # Telegram's final byte progress and the staging file agree. A
+            # disk/stat/publish failure by itself is not evidence against media.
+            if (monitor_flow is not None and last_monitored_bytes is not None
+                    and transfer_size is not None and size == last_monitored_bytes
+                    and size != transfer_size):
+                raise MediaTransferFailure(f"媒体传输字节数不符：{size} / {transfer_size}")
             if size is None or size <= 0:
                 raise IOError("Telegram download did not produce a non-empty regular file")
             if transfer_size is not None and size != transfer_size:
@@ -1663,7 +1689,16 @@ async def _download_with_retry(
                 report("限流等待")
                 raise
             if scheduled_tdln_settings is not None:
-                from tgdl.tdln_backend import TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia
+                from tgdl.tdln_backend import (
+                    TdlnUnconfirmed, TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia,
+                )
+
+                if isinstance(exc, TdlnUnconfirmed):
+                    # Not a failed file. Both workers use their ordinary deferred
+                    # cooldown when there is no saved path or history record.
+                    report("等待重新调度")
+                    print(f"[tdln] 消息 {message.id}：{exc}；稍后重新调度，不计入文件失败轮次")
+                    return None
 
                 if isinstance(exc, (TdlnControlsChanged, TdlnSetupError, TdlnUnsupportedMedia)):
                     stats.backend_setup_error = True
@@ -1674,6 +1709,7 @@ async def _download_with_retry(
             # Do not keep a slot through multiple long local idle deadlines.
             if attempt >= retries or isinstance(exc, (MediaIdleTimeout, UnsafeStagingRoot)):
                 stats.media_timeout = monitor_flow is not None and isinstance(exc, MediaFetchTimeout)
+                stats.media_failure = monitor_flow is not None and isinstance(exc, MediaTransferFailure)
                 stats.failed += 1
                 report("失败")
                 print(f"Failed message {getattr(message, 'id', '?')}: {exc}")

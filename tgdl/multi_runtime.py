@@ -317,7 +317,7 @@ class AccountMonitorRuntime:
         cooldown = 0
         server_wait = 0
         unreadable_reply = False
-        media_timeout = False
+        retry_reason = None
         alternate = False
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
@@ -389,12 +389,13 @@ class AccountMonitorRuntime:
                 **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
                    if tdln_batches is not None else {}),
             )
-            if stats.media_timeout:
-                # Keep the observed timeout if metadata recheck raises or is cancelled.
-                media_timeout = True
+            if stats.media_retry_reason:
+                # Keep the observed transfer failure even if its optional recheck fails.
+                retry_reason = stats.media_retry_reason
                 unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
-                media_timeout = not unreadable_reply
-            if stats.failed and not stats.media_timeout:
+                if unreadable_reply:
+                    retry_reason = None
+            if stats.failed and not stats.media_retry_reason:
                 cooldown = 300 if stats.backend_setup_error else 60
                 self.log(f"[下载失败] {target} 消息 {mid}；稍后重试")
             elif path is None and not history.contains(peer, mid):
@@ -436,12 +437,12 @@ class AccountMonitorRuntime:
             else:
                 self.log(f"[下载异常] {target} 消息 {mid}: {exc}")
         finally:
-            if media_timeout:
+            if retry_reason:
                 retry = history.finish_media_timeout(
                     self.account.id, peer, mid, token=claim_token, cooldown=server_wait,
                 )
                 if retry is not None:
-                    self.log(f"[下载超时] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
+                    self.log(f"[{retry_reason}] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
             elif unreadable_reply:
                 retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
                 if retry is not None and on_unreadable is not None:
