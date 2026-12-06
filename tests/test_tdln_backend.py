@@ -708,3 +708,42 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
             ledger.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["login-exit", "dl-exit", "dl-failed", "dl-wait", "dl-storage"])
+def test_single_file_exit_distinguishes_account_media_and_wait(tmp_path, monkeypatch, case):
+    import time
+    from telethon.errors import FloodWaitError
+    from tests.test_tdln_batch import task_row
+
+    settings, flow, msg, media = fixture(tmp_path)
+    started = []
+    real_run = tdln._run
+
+    async def run(exe, args, env, **kw):
+        if "account" in args and case != "login-exit":
+            return True, [{"namespace": "default", "user_id": USER}]
+        if "dl" in args:
+            started.append(True)
+            if case in ("dl-failed", "dl-storage"):
+                task_row(media.state, media.payload, peer=PEER, mid=MID, identity=41,
+                         size=len(DATA), state="failed", error="checksum or integrity verification failed: size")
+            if case == "dl-storage":
+                return await real_run(exe, ("-c", "import sys; sys.exit(5)"), env, timeout=5)
+            if case == "dl-wait":
+                task_row(media.state, media.payload, peer=PEER, mid=MID, identity=41,
+                         size=len(DATA), state="waiting_rate_limit",
+                         deadline=time.time_ns() // 1_000_000 + 120_000)
+        raise tdln.TdlnCommandError("退出码 4")
+    monkeypatch.setattr(tdln, "_run", run)
+    with closing(DownloadHistory(tmp_path / "history.db")) as history:
+        if case == "dl-wait":
+            for _ in range(2):
+                with pytest.raises(FloodWaitError) as wait:
+                    run_download(history, Client(), msg, media.dest, settings, flow)
+                assert 115 <= wait.value.seconds <= 120
+            assert started == [True]
+        else:
+            path, stats = run_download(history, Client(), msg, media.dest, settings, flow)
+            assert path is None and stats.failed == (0 if case == "dl-exit" else 1)
+            assert bool(stats.media_retry_reason) == (case == "dl-failed")

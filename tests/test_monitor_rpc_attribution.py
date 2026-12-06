@@ -253,7 +253,9 @@ def test_retry_exhaustion_is_attributed_with_auto_throttle_off(monkeypatch):
             )
         assert isinstance(results[0], MediaFetchTimeout)
         assert results[1].bytes == b"recovered"
-        assert type(results[2]) is ValueError
+        from tgdl.monitor_rpc import MediaTransferFailure
+        assert isinstance(results[2], MediaTransferFailure)
+        assert "RpcCallFailError" in str(results[2])
         assert type((await asyncio.gather(client._call(sender, request(12288)),
                                           return_exceptions=True))[0]) is ValueError
 

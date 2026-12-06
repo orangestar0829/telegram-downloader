@@ -16,21 +16,21 @@ from tests.test_tdln_backend import DATA, PEER, USER, Client, fixture
 
 
 def task_row(state_dir, destination, *, peer, mid, identity, size, state="completed", thumb=None,
-             deadline=None):
+             deadline=None, error=None):
     with closing(sqlite3.connect(state_dir / "tdln.sqlite")) as db, db:
         db.execute("PRAGMA user_version=3")
         db.execute("""CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY, destination TEXT, total_size INTEGER, state TEXT,
-            media_json TEXT, rate_limit_until_ms INTEGER, namespace TEXT, kind TEXT, updated_at_ms INTEGER
+            media_json TEXT, rate_limit_until_ms INTEGER, namespace TEXT, kind TEXT, updated_at_ms INTEGER, last_error TEXT
         )""")
         where = {"peer": {"id": abs(peer), "kind": "Channel" if peer > 0 else "Chat"}, "message_id": mid}
         loc = {"id": identity}
         if thumb is not None:
             loc["thumb_size"] = thumb
         media = {"origin": {"Message": where}, "location": {"Photo" if thumb is not None else "Document": loc}}
-        db.execute("INSERT OR REPLACE INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT OR REPLACE INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
                    (str(destination), str(destination.resolve()), size, state, json.dumps(media),
-                    deadline, "default", "download", time.time_ns() // 1_000_000))
+                    deadline, "default", "download", time.time_ns() // 1_000_000, error))
 
 
 def batch_paths(args):
@@ -222,3 +222,92 @@ def test_recorded_service_wait_still_applies_after_restart(tmp_path):
             await TdlnBatches().download(selected, client, msg, flow, lambda: None, lambda *_: None)
         assert info.value.seconds >= 20
     asyncio.run(scenario())
+
+
+def test_dl_exit_is_settled_per_member_not_per_process(tmp_path, monkeypatch):
+    from telethon.errors import FloodWaitError
+
+    client, items = jobs(tmp_path, 4)
+
+    async def run(exe, args, env, **kw):
+        if "account" in args:
+            return True, [{"namespace": "default", "user_id": USER}]
+        peer, paths = batch_paths(args)
+        state = Path(env["TDLN_DATA_DIR"])
+        success(paths[1], mid=1, peer=peer, state_dir=state)
+        task_row(state, paths[2], peer=peer, mid=2, identity=41, size=len(DATA),
+                 state="waiting_rate_limit", deadline=time.time_ns() // 1_000_000 + 120_000)
+        # A different message's deadline at this path must not get attributed.
+        task_row(state, paths[3], peer=peer, mid=42, identity=41, size=len(DATA),
+                 state="waiting_rate_limit", deadline=time.time_ns() // 1_000_000 + 120_000)
+        task_row(state, paths[4], peer=peer, mid=4, identity=41, size=len(DATA), state="failed",
+                 error="checksum or integrity verification failed: size mismatch")
+        raise backend.TdlnCommandError("退出码 4")
+
+    monkeypatch.setattr(backend, "_run", run)
+
+    async def scenario():
+        tasks = await start(TdlnBatches(window=.35), client, items)
+        good, waiting, unknown, failed = await asyncio.gather(*tasks, return_exceptions=True)
+        assert good[0].read_bytes() == DATA
+        assert isinstance(waiting, FloodWaitError) and 115 <= waiting.seconds <= 120
+        assert isinstance(unknown, backend.TdlnUnconfirmed)
+        assert isinstance(failed, backend.TdlnTransferFailure)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("key,peer", [("failed", PEER), ("failed", -PEER), ("deleted_ids", -PEER)])
+def test_summary_uses_raw_peer_id_within_one_typed_manifest(tmp_path, key, peer):
+    _, items = jobs(tmp_path, 1)
+    media = replace(items[0][0], peer=peer)
+    source = f"{abs(peer)}/{media.mid}"
+    reason = ({"source": source, "error": "checksum or integrity verification failed: size"}
+              if key == "failed" else source)
+    assert media.confirmed_failure({key: [reason]}, 0)
+    assert not media.confirmed_failure({key: [source + "0"]}, 0)
+    assert not media.confirmed_failure({"skipped_deleted": 1}, 0)
+
+
+@pytest.mark.parametrize("cause", [
+    "disk full or insufficient space at '/example': no space",
+    "storage error: offline", "disk I/O error: write failed",
+])
+def test_partial_summary_excludes_local_storage_without_exposing_path(tmp_path, cause):
+    _, items = jobs(tmp_path, 1)
+    media = items[0][0]
+    summary = {"failed": [{"source": f"{abs(media.peer)}/{media.mid}", "error": cause}]}
+    with pytest.raises(backend.TdlnStorageError) as caught:
+        media.confirmed_failure(summary, 0)
+    assert cause not in str(caught.value)
+
+
+@pytest.mark.parametrize("premium", [False, True])
+@pytest.mark.parametrize("persisted", [0, 90])
+def test_typed_wait_uses_remaining_or_longer_explicit_deadline(tmp_path, monkeypatch, premium, persisted):
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+    _, items = jobs(tmp_path, 1)
+    media = items[0][0]
+    now = 1230000000
+    monkeypatch.setattr(backend.time, "time_ns", lambda: now * 1_000_000)
+    cause = f"rate limited for 75s (premium={str(premium).lower()})"
+    task_row(media.state, media.payload, peer=media.peer, mid=media.mid, identity=41,
+             size=len(DATA), state="failed", error=cause)
+    with closing(sqlite3.connect(media.state / "tdln.sqlite")) as db, db:
+        db.execute("UPDATE tasks SET updated_at_ms=?", (now - 5000,))
+    summary = {"failed": [{"source": f"{abs(media.peer)}/{media.mid}", "error": cause}]}
+    with pytest.raises(FloodPremiumWaitError if premium else FloodWaitError) as wait:
+        media.confirmed_failure(summary, now - 10000, known_wait=persisted)
+    assert wait.value.seconds == max(70, persisted)
+
+
+@pytest.mark.parametrize("cause", [None, "network/protocol error: disconnected", "unrecognized"])
+def test_exact_member_with_ambiguous_cause_is_not_spent(tmp_path, cause):
+    _, items = jobs(tmp_path, 1)
+    media = items[0][0]
+    task_row(media.state, media.payload, peer=media.peer, mid=media.mid, identity=41,
+             size=len(DATA), state="failed", error=cause)
+    assert not media.confirmed_failure(
+        {"failed": [{"source": f"{abs(media.peer)}/{media.mid}", "error": cause}]}, 0,
+    )

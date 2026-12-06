@@ -127,7 +127,7 @@ def test_gui_progress_updates_multiple_files_and_removes_terminal(monkeypatch):
     assert "b" in app.progress_tree.rows
 
 
-@pytest.mark.parametrize("status", ["已跳过", "等待刷新引用"])
+@pytest.mark.parametrize("status", ["已跳过", "等待刷新引用", "等待重新调度"])
 def test_gui_finished_attempt_is_terminal_even_with_stale_pause_state(monkeypatch, status):
     app = object.__new__(gui._App)
     app.progress_queue = queue.Queue()
