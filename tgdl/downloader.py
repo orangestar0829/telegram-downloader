@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
-    ChannelPrivateError,
+    AuthKeyError, AuthKeyNotFound, ChannelPrivateError, ForbiddenError, UnauthorizedError,
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
@@ -56,6 +56,7 @@ from telethon.tl.types import (
 from tqdm import tqdm
 
 from tgdl.client import DiagnosticTelegramClient
+from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
@@ -1702,6 +1703,16 @@ async def _download_with_retry(
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            # Retrying more files with a denied session or unwritable destination
+            # cannot repair this one-off job. Surface the cause to its caller.
+            if manual_link and (
+                isinstance(exc, (UnauthorizedError, AuthKeyError, AuthKeyNotFound, ForbiddenError,
+                                 ChannelPrivateError, UnsafeStagingRoot, ChunkWriteError,
+                                 PermissionError, sqlite3.DatabaseError))
+                or isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS)
+            ):
+                report("失败")
+                raise
             if refresh_message is not None and isinstance(exc, (
                 FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
                 FilerefUpgradeNeededError,

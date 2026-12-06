@@ -1,4 +1,4 @@
-"""The single-link GUI uses the selected account's live client, not a new session."""
+"""The manual-link GUI uses the selected account's live client, not a new session."""
 import asyncio
 from dataclasses import dataclass, field
 import threading
@@ -9,7 +9,7 @@ from tgdl.account_context import current_account_id
 from tgdl.accounts import DEFAULT_ACCOUNT
 from tgdl.config import load_settings
 from tgdl.errors import TGDLInputError
-from tgdl.link_download import save_link
+from tgdl.link_download import LINK_SCOPES, save_link, validate_link_scope
 from tgdl.message_links import LinkRequest
 
 
@@ -22,6 +22,9 @@ class _LinkJob:
 
     def mark_started(self):
         self.started = True
+
+    def mark_idle(self):
+        self.started = False
 
     def cancel(self, loop):
         if self.cancelled.is_set():
@@ -40,15 +43,26 @@ class LinkDownloadUI:
         frame = ttk.Frame(parent)
         self._link_url = tk.StringVar()
         self._link_origin = tk.StringVar()
+        self._link_scope = tk.StringVar(value="single")
         for i, (label, var) in enumerate((("消息链接", self._link_url), ("频道原帖（可选）", self._link_origin))):
             ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=3)
-            ttk.Entry(frame, textvariable=var).grid(row=i, column=1, sticky="ew", padx=6)
+            entry = ttk.Entry(frame, textvariable=var)
+            entry.grid(row=i, column=1, sticky="ew", padx=6)
+            if i == 1:
+                self._link_origin_entry = entry
         frame.columnconfigure(1, weight=1)
-        ttk.Label(frame, text="只下载指定消息。私有讨论组链接无法直接读取时，请同时粘贴频道原帖。",
-                  wraplength=500).grid(row=2, columnspan=2, sticky="w", padx=6)
+        scopes = ttk.Frame(frame)
+        scopes.grid(row=2, columnspan=2, sticky="w", padx=6)
+        ttk.Label(scopes, text="下载范围：").pack(side="left")
+        for key, label in LINK_SCOPES.items():
+            ttk.Radiobutton(scopes, text=label, variable=self._link_scope, value=key,
+                            command=self._link_scope_changed).pack(side="left", padx=3)
+        self._link_hint = ttk.Label(frame, wraplength=540)
+        self._link_hint.grid(row=3, columnspan=2, sticky="w", padx=6)
+        self._link_scope_changed()
         bar = ttk.Frame(frame)
-        bar.grid(row=3, columnspan=2, sticky="w", padx=6, pady=3)
-        self._link_start = ttk.Button(bar, text="下载此条", command=self._start_link_download)
+        bar.grid(row=4, columnspan=2, sticky="w", padx=6, pady=3)
+        self._link_start = ttk.Button(bar, text="开始下载", command=self._start_link_download)
         self._link_start.pack(side="left")
         self._link_stop = ttk.Button(bar, text="取消本次", state="disabled",
                                      command=lambda: self._cancel_link(self._selected_view_account()))
@@ -57,6 +71,15 @@ class LinkDownloadUI:
         for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
             ttk.Checkbutton(bar, text=label, variable=variable).pack(side="left")
         return frame
+
+    def _link_scope_changed(self):
+        scope = self._link_scope.get()
+        self._link_origin_entry.configure(state="disabled" if scope == "thread" else "normal")
+        self._link_hint.configure(text={
+            "single": "只下载链接指向的消息。讨论组链接无法直接读取时，可在第二栏补充频道原帖。",
+            "album": "下载链接所属相册的媒体；不是相册时只下载该条。若链接来自评论，可补充频道原帖。",
+            "thread": "第一栏粘贴频道原帖。下载原帖（含同组相册）及可读取评论中的所选媒体，不扫描其他帖子。",
+        }[scope])
 
     def _link_controls(self):
         if not hasattr(self, "_link_start"):
@@ -77,7 +100,12 @@ class LinkDownloadUI:
         if self._closing or account in self._link_jobs:
             return
         try:
-            request = LinkRequest.parse(self._link_url.get(), self._link_origin.get())
+            scope_var = getattr(self, "_link_scope", None)
+            scope = scope_var.get() if scope_var is not None else "single"
+            # The disabled secondary entry belongs only to single/album modes.
+            origin = "" if scope == "thread" else self._link_origin.get()
+            request = LinkRequest.parse(self._link_url.get(), origin)
+            validate_link_scope(request, scope)
             kinds = set(filter(None, self._types_string().split(",")))
             if not kinds:
                 raise TGDLInputError("请至少勾选一种媒体类型")
@@ -119,10 +147,10 @@ class LinkDownloadUI:
                                                    done, total, state, *rate)
 
                 log = lambda s: self._log_account(account, "[链接下载] " + s)
-                log("正在读取指定消息")
-                result = await save_link(client, request, account=account, settings=settings, kinds=kinds,
+                log(f"正在读取{LINK_SCOPES[scope]}")
+                result = await save_link(client, request, scope=scope, account=account, settings=settings, kinds=kinds,
                                          slots=self._slots, is_current=current, stopping=stopping,
-                                         on_start=job.mark_started, on_status=log, on_progress=progress,
+                                         on_start=job.mark_started, on_idle=job.mark_idle, on_status=log, on_progress=progress,
                                          on_saved=lambda text: self._log_download_account(account, text))
                 log(result)
             except asyncio.CancelledError:
