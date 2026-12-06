@@ -19,6 +19,7 @@ from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, Flood
 
 from tgdl.accounts import Account, AccountRegistry
 from tgdl.account_context import current_account_id
+from tgdl.manual_action import ManualAction
 from tgdl.account_identity import account_identity
 from tgdl.client import build_client, validate_login_phone
 from tgdl.config import load_settings, parse_monitor_auto_throttle, read_env_values
@@ -135,6 +136,8 @@ class AccountMonitorRuntime:
         self._blocked: set[str] = set()
         self.client = None
         self.link_task = None
+        self.manual_actions: set[ManualAction] = set()
+        self._manual_drain_requested = False
         self._run_task: asyncio.Task | None = None
         self._download_task: asyncio.Task | None = None
         self._interrupt_requested = False
@@ -184,6 +187,7 @@ class AccountMonitorRuntime:
 
     def stop(self, *, cancel: bool = False) -> None:
         """Stop the account itself (application shutdown), not just monitoring."""
+        self._manual_drain_requested = not cancel
         self.stop_event.set()
         self.stop_monitoring()
         task = self._run_task
@@ -193,6 +197,11 @@ class AccountMonitorRuntime:
             task.get_loop().call_soon_threadsafe(self._interrupt_for_stop, cancel)
 
     def _interrupt_for_stop(self, cancel: bool) -> None:
+        for action in tuple(self.manual_actions):
+            if cancel or not action.transfer:
+                action.cancel()
+            else:
+                action.stop.set()
         if cancel and self.link_task is not None and not self.link_task.done():
             if not getattr(self.link_task, "cancelling", lambda: 0)():
                 self.link_task.cancel()
@@ -1051,6 +1060,12 @@ class AccountMonitorRuntime:
             # While draining, UI operations must no longer treat this client
             # as available. Explicit cancel can still interrupt the drain.
             self.status = error_status or "正在停止"
+            owned_manual = [action.task for action in self.manual_actions if action.task is not None]
+            for action in tuple(self.manual_actions):
+                if not self._manual_drain_requested or error_status or not action.transfer:
+                    action.cancel()
+                else:
+                    action.stop.set()
             try:
                 if scan is not None:
                     if not scan.done():
@@ -1061,6 +1076,8 @@ class AccountMonitorRuntime:
                 if watch is not None:
                     watch.cancel()
                     await asyncio.gather(watch, return_exceptions=True)
+                if owned_manual:
+                    await asyncio.gather(*owned_manual, return_exceptions=True)
                 if self.link_task is not None:
                     await asyncio.gather(self.link_task, return_exceptions=True)
                 if self.client is not None:
