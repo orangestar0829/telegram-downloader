@@ -81,7 +81,7 @@ def _make_app(tmp_path):
     runtime_b = SimpleNamespace(
         client=object(), status="已连接：测试 B", active_count=1,
         _next_at={"-10022": 4102444800.0},
-        stop_event=threading.Event(), manual_tasks=set(),
+        stop_event=threading.Event(), manual_actions=set(),
     )
     app = _App.__new__(_App)
     app._account_registry = registry

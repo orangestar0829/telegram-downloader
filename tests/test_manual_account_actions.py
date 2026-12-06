@@ -19,7 +19,7 @@ def manual_app(tmp_path):
     app, b, pump = parse_app(tmp_path)
     runtime = app._extra_runtimes[b.id]
     runtime.stop_event = threading.Event()
-    runtime.manual_tasks = set()
+    runtime.manual_actions = set()
     runtime.active_count = 0
     app._link_jobs = {}
     app._download_future = app._download_task = None
@@ -331,3 +331,69 @@ def test_bulk_and_gallery_share_channel_success_but_not_private_group_ids(tmp_pa
         assert paths[0] != paths[1] and all(p.read_bytes() == b"1234" for p in paths)
 
     asyncio.run(case())
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["drain", "cancel"])
+def test_runtime_disconnect_waits_for_secondary_manual_cleanup(tmp_path, monkeypatch, cancel):
+    from tgdl import multi_runtime
+    from tgdl.account_identity import AccountIdentity
+
+    app, b, _, pump, _ = manual_app(tmp_path)
+
+    async def scenario():
+        connected, entered, finish, cleaned, disconnected = (asyncio.Event() for _ in range(5))
+        client = NS()
+
+        async def disconnect():
+            assert cleaned.is_set(), "secondary client was closed before manual file cleanup finished"
+            disconnected.set()
+
+        client.disconnect = disconnect
+
+        async def authenticate(*_args):
+            return NS(id=55, first_name="Secondary")
+
+        monkeypatch.setattr(multi_runtime, "account_identity", AccountIdentity())
+        monkeypatch.setattr(multi_runtime, "build_client", lambda _settings: client)
+        runtime = multi_runtime.AccountMonitorRuntime(
+            b, app._account_registry, ask=None, authenticate=authenticate,
+            on_log=lambda *_: None, on_progress=lambda *_: None, on_saved=lambda *_: None,
+            on_authenticated=connected.set,
+        )
+        app._extra_runtimes[b.id] = runtime
+        stop_flags = []
+
+        async def transfer(actual_client, **opts):
+            assert actual_client is client
+            stop_flags.append(opts["stop_event"])
+            entered.set()
+            try:
+                await finish.wait()
+            finally:
+                await finish.wait()  # Explicit cancel must also join asynchronous cleanup.
+                cleaned.set()
+
+        monkeypatch.setattr(gui, "download_channel", transfer)
+        owner = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.wait_for(connected.wait(), 2)
+            app.on_download()
+            await asyncio.wait_for(entered.wait(), 2)
+            app._switch_main_account("default")
+            runtime.stop(cancel=cancel)
+            await asyncio.sleep(0)
+            assert stop_flags[0].is_set()
+            assert not disconnected.is_set()
+            finish.set()
+            await asyncio.wait_for(owner, 3)
+            await app.loop.drain()
+            pump()
+            assert disconnected.is_set()
+        finally:
+            finish.set()
+            if not owner.done():
+                runtime.stop(cancel=True)
+            await asyncio.wait_for(owner, 3)
+            await app.loop.close()
+
+    asyncio.run(scenario())
