@@ -318,3 +318,88 @@ def test_graceful_stop_during_staging_never_starts_media(tmp_path, monkeypatch, 
     assert not c.media_calls and not list((tmp_path/"out").rglob("*.mp4"))
     with closing(DownloadHistory(db)) as h:
         assert not h.active_claims() and not h.contains(333,19)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_lease_heartbeat_during_own_final_commit_is_not_external_loss(tmp_path, monkeypatch, existing):
+    import threading
+    import tgdl.link_download as ld
+    db = tmp_path / "race.sqlite"
+    saved, renewed, resume = (threading.Event() for _ in range(3))
+    class Delayed(DownloadHistory):
+        def __init__(self):
+            super().__init__(db)
+
+        def commit_published(self, *args, **kwargs):
+            result = super().commit_published(*args, **kwargs)
+            if result[0] == "finished":
+                saved.set()
+                assert resume.wait(3)
+            return result
+
+        def finish_claimed_publication(self, *args, **kwargs):
+            matched, result = super().finish_claimed_publication(*args, **kwargs)
+            if matched and result:
+                saved.set()
+                assert resume.wait(3)
+            return matched, result
+
+        def renew_claim(self, *args, **kwargs):
+            result = super().renew_claim(*args, **kwargs)
+            if not result and saved.is_set():
+                renewed.set()
+            return result
+
+    monkeypatch.setattr(ld, "DownloadHistory", Delayed)
+    monkeypatch.setattr(ld, "_CLAIM_RENEW_SECONDS", .01)
+    out = tmp_path / "out"
+    async def run():
+        client, slots = FakeClient(), SlotCoordinator()
+        if existing:
+            source = await ld.monitor_download_folder(out, "source", client.source, account_id="B")
+            file = source / "评论/333/videos/20260102_19.mp4"
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"1234")
+        task = asyncio.create_task(save_link(client, LinkRequest.parse(COMMENT), account="B",
+            settings=NS(download_dir=out, temp_download_dir=None, media_concurrency=2,
+                        media_retries=0, chunk_concurrency=1), kinds={"video"}, slots=slots,
+            on_saved=lambda s: None, on_progress=None))
+        try:
+            assert await asyncio.to_thread(saved.wait, 2)
+            assert await asyncio.to_thread(renewed.wait, 2)
+            await asyncio.sleep(.02)
+            assert not task.done()
+        finally:
+            resume.set()
+        msg = await task
+        assert ("跳过" if existing else "已保存") in msg
+        assert len(client.media_calls) == (0 if existing else 1)
+        with closing(DownloadHistory(db)) as history:
+            assert history.contains(333,19) and not history.active_claims()
+        assert len(list(out.rglob("*.mp4"))) == 1 and slots.base_in_use("B") == 0
+    asyncio.run(run())
+
+
+def test_other_owner_revoking_lease_still_interrupts_manual_transfer(tmp_path, monkeypatch):
+    import tgdl.link_download as ld
+    db = tmp_path / "revoked.sqlite"
+    monkeypatch.setattr(ld, "_CLAIM_RENEW_SECONDS", .02)
+    monkeypatch.setattr(ld, "DownloadHistory", lambda: DownloadHistory(db))
+    async def run():
+        client = FakeClient()
+        running = asyncio.Event()
+        async def blocked(*args, **kwargs):
+            running.set()
+            await asyncio.Event().wait()
+        client.download_media = blocked
+        task = asyncio.create_task(save_link(client, LinkRequest.parse(COMMENT), account="B",
+            settings=NS(download_dir=tmp_path/"out", temp_download_dir=None, media_concurrency=1,
+                        media_retries=0, chunk_concurrency=1), kinds={"video"}, slots=SlotCoordinator(),
+            on_saved=lambda s:None, on_progress=None))
+        await asyncio.wait_for(running.wait(), 2)
+        with closing(DownloadHistory(db)) as other:
+            other.hold_monitor_file(333,19,allow_unqueued=True)
+        with pytest.raises(ld.DownloadLeaseLost):
+            await asyncio.wait_for(task, 2)
+        assert not list((tmp_path/"out").rglob("*.mp4"))
+    asyncio.run(run())

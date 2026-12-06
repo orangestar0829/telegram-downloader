@@ -470,7 +470,16 @@ def temporary_root(parent: Path, *, create: bool = False) -> Path:
     return root
 
 
-def _temporary_parents(base: Path | None) -> set[Path]:
+@contextmanager
+def _scan_at(path, errors):
+    """One unreadable subtree must not discard candidates from another volume."""
+    try:
+        yield
+    except OSError as exc:
+        errors.append(f"扫描目录失败 {path}: {exc}")
+
+
+def _temporary_parents(base: Path | None, errors) -> set[Path]:
     """Enumerate strictly non-reparse descendants of the admitted download root."""
     parents = set()
     if base is not None:
@@ -483,12 +492,14 @@ def _temporary_parents(base: Path | None) -> set[Path]:
         for channel in channels:
             if _plain_directory(channel):
                 comments = channel / "评论"
-                if _plain_directory(comments):
-                    for group in comments.iterdir():
-                        if group.name.isascii() and group.name.isdecimal() and _plain_directory(group):
-                            for leaf in ("photos", "videos"):
-                                if _plain_directory(group / leaf):
-                                    parents.add((group / leaf).resolve())
+                with _scan_at(comments, errors):
+                    if _plain_directory(comments):
+                        for group in comments.iterdir():
+                            with _scan_at(group, errors):
+                                if group.name.isascii() and group.name.isdecimal() and _plain_directory(group):
+                                    for leaf in ("photos", "videos"):
+                                        if _plain_directory(group / leaf):
+                                            parents.add((group / leaf).resolve())
                 for media in ("photos", "videos", "parsed/direct", "parsed/torrents"):
                     folder = channel
                     for component in media.split("/"):
@@ -504,7 +515,7 @@ def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_
     base = Path(download_dir) if download_dir is not None else None
     if base is not None and not (_plain_directory(base) or is_registered_windows_mount(base)):
         base = None
-    parents = _temporary_parents(base)
+    parents = _temporary_parents(base, errors)
     roots = {temporary_root(parent) for parent in parents}
     # Admission of a configured mount never extends to its managed children.
     if base is not None:
@@ -528,17 +539,18 @@ def _candidates(ssd_dir: Path | None, download_dir: Path | None, *, include_old_
     if include_old_layout:
         roots.update(parents)
     for root in sorted(roots):
-        if not _plain_directory(root):
-            continue
-        for child in root.iterdir():
-            # Legacy scans may encounter many finished files. Filter by
-            # name before asking the filesystem about an entry's attributes.
-            directory_name = child.name.startswith(CANDIDATE_PREFIXES)
-            legacy_file = include_old_layout and _LEGACY_PUBLISH.fullmatch(child.name)
-            if not (directory_name or legacy_file) or is_link_or_reparse_point(child):
+        with _scan_at(root, errors):
+            if not _plain_directory(root):
                 continue
-            if (directory_name and child.is_dir()) or (legacy_file and child.is_file()):
-                yield child
+            for child in root.iterdir():
+                # Legacy scans may encounter many finished files. Filter by
+                # name before asking the filesystem about an entry's attributes.
+                directory_name = child.name.startswith(CANDIDATE_PREFIXES)
+                legacy_file = include_old_layout and _LEGACY_PUBLISH.fullmatch(child.name)
+                if not (directory_name or legacy_file) or is_link_or_reparse_point(child):
+                    continue
+                if (directory_name and child.is_dir()) or (legacy_file and child.is_file()):
+                    yield child
 
 
 def _legacy_parts(candidate: Path) -> tuple[Path, ...]:

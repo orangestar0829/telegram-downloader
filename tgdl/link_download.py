@@ -12,6 +12,8 @@ from tgdl.history import DownloadHistory
 from tgdl.message_links import resolve_link
 from tgdl.temp_cleanup import is_link_or_reparse_point
 
+_CLAIM_RENEW_SECONDS = 30
+
 
 def _comment_folder(channel, group, leaf):
     location = channel
@@ -98,6 +100,7 @@ async def save_link(client, request, *, account, settings, kinds, slots, on_save
                     started = True
 
             stats = DownloadStats()
+            claim_finalize = asyncio.Lock()
             committed = False
             def mark_committed():
                 nonlocal committed
@@ -119,6 +122,7 @@ async def save_link(client, request, *, account, settings, kinds, slots, on_save
                     peer_id=item.peer, account_id=account, claim_token=claim, on_claim_committed=mark_committed,
                     on_progress=on_progress, on_saved=lambda detail: on_saved(f"[链接下载] [{title}] {detail}"),
                     refresh_message=refresh if item.comment else None, manual_link=permit_network,
+                    claim_finalize=claim_finalize,
                 )
                 if path is not None:
                     return f"已保存：{path}"
@@ -129,13 +133,17 @@ async def save_link(client, request, *, account, settings, kinds, slots, on_save
             async def watch():
                 # Never cancel a completed publication only because it consumed its lease.
                 while True:
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(_CLAIM_RENEW_SECONDS)
                     if not is_current():
                         raise asyncio.CancelledError()
                     if (not committed and not await finish_file_write(
                         history.renew_claim, account, *key, token=claim,
-                    ) and not committed):
-                        raise DownloadLeaseLost("此文件的下载已取消或由其他任务完成")
+                    )):
+                        # The worker may already have consumed our lease, but its
+                        # event-loop callback has not reported the commit yet.
+                        async with claim_finalize:
+                            if not committed:
+                                raise DownloadLeaseLost("此文件的下载已取消或由其他任务完成")
 
             job, guard = asyncio.create_task(transfer()), asyncio.create_task(watch())
             try:

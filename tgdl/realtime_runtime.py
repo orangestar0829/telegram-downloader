@@ -9,7 +9,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -155,7 +155,7 @@ async def _owned_publication(ledger, token):
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
                          current, epoch=None, claim_token=None, on_commit=None, on_outcome=None,
-                         ssd_source=False, hold_revision=None, manual_link=False):
+                         ssd_source=False, hold_revision=None, manual_link=False, claim_finalize=None):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -210,44 +210,47 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                         defer_commit=True, inactive_intent=inactive_intent, hold_revision=hold_revision,
                     )
 
-                if pending is None:
-                    # Only local ledger metadata, no media-volume lookup or write.
-                    phase, result = await ledger_step(manual_link, step)
-                else:
-                    # Only an issued link/rename needs draining: never delete its
-                    # TemporaryDirectory early, even when stopping the monitor.
-                    def commit_record(outcome):
-                        if outcome[0] == "linked":
-                            outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
-                                                              pending, claim_token, hold_revision=hold_revision)
-                        return outcome
-
-                    def notify(outcome):
-                        if outcome[0] == "finished" and outcome[1] is not None and on_commit:
-                            on_commit()
-                        return report(outcome)
-
-                    try:
-                        if manual_link:
-                            # A cancellation after a link was issued must drain its ledger commit too.
-                            phase, result = await finish_file_write(lambda: commit_record(step()), on_result=notify)
-                        else:
-                            phase, result = await finish_file_write(
-                                step, on_result=lambda v: notify(commit_record(v)) if v[0] == "linked" else report(v),
-                            )
-                    except FileExistsError:
-                        # Someone took the candidate after the probe. No overwrite;
-                        # the next iteration selects a new path and updates the intent.
-                        pending = None
-                        continue
-                if phase == "finished":
-                    if result is None:
-                        raise DownloadLeaseLost("Publication owner changed")
+                # If a manual heartbeat sees a lost lease, it waits only for this
+                # fenced step to report whether our own commit consumed it.
+                async with claim_finalize or nullcontext():
                     if pending is None:
-                        if on_commit:
-                            on_commit()
-                        report((phase, result))
-                    return result
+                        # Only local ledger metadata, no media-volume lookup or write.
+                        phase, result = await ledger_step(manual_link, step)
+                    else:
+                        # Only an issued link/rename needs draining: never delete its
+                        # TemporaryDirectory early, even when stopping the monitor.
+                        def commit_record(outcome):
+                            if outcome[0] == "linked":
+                                outcome = ledger.commit_published(job, account, epoch, kind, snapshot,
+                                                                  pending, claim_token, hold_revision=hold_revision)
+                            return outcome
+
+                        def notify(outcome):
+                            if outcome[0] == "finished" and outcome[1] is not None and on_commit:
+                                on_commit()
+                            return report(outcome)
+
+                        try:
+                            if manual_link:
+                                # A cancellation after a link was issued must drain its ledger commit too.
+                                phase, result = await finish_file_write(lambda: commit_record(step()), on_result=notify)
+                            else:
+                                phase, result = await finish_file_write(
+                                    step, on_result=lambda v: notify(commit_record(v)) if v[0] == "linked" else report(v),
+                                )
+                        except FileExistsError:
+                            # Someone took the candidate after the probe. No overwrite;
+                            # the next iteration selects a new path and updates the intent.
+                            pending = None
+                            continue
+                    if phase == "finished":
+                        if result is None:
+                            raise DownloadLeaseLost("Publication owner changed")
+                        if pending is None:
+                            if on_commit:
+                                on_commit()
+                            report((phase, result))
+                        return result
                 if phase == "busy":
                     # Different loop/process owns the final write. Recheck on
                     # release, cancel immediately if no longer wanted.

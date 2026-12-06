@@ -198,3 +198,29 @@ def test_startup_does_not_follow_cache_junction(tmp_path, monkeypatch):
     assert (orphan / "data.jpg").read_bytes() == b"untouched"
     with pytest.raises(OSError, match="Unsafe download cache"):
         temporary_root(media, create=True)
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_unreadable_comment_tree_does_not_hide_other_orphans(tmp_path, monkeypatch, startup):
+    from tgdl.temp_cleanup import temporary_root
+    base = tmp_path / "downloads"
+    broken = base / "channel" / "评论"
+    broken.mkdir(parents=True)
+    ssd = tmp_path / "ssd"
+    roots = [ssd, base / "channel" / "videos", base / "other" / "评论" / "123" / "photos"]
+    orphans = []
+    for item in roots:
+        stage = temporary_root(item, create=True) / "tgdl-crash"
+        stage.mkdir()
+        with own_temporary(stage):
+            (stage / "data.mp4").write_bytes(b"old")
+        orphans.append(stage)
+    original = Path.iterdir
+    def sometimes_unreadable(path):
+        if path == broken:
+            raise PermissionError("access denied")
+        return original(path)
+    monkeypatch.setattr(Path, "iterdir", sometimes_unreadable)
+    report = inspect_cleanup(ssd, base, include_old_layout=not startup)
+    assert report.deleted == 3 and not any(p.exists() for p in orphans)
+    assert any(str(broken) in issue and "access denied" in issue for issue in report.failed)

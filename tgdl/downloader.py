@@ -1175,6 +1175,7 @@ async def _download_one(
     tdln_batches=None,
     thread_reference: bool = False,
     manual_link: Callable | None = None,
+    claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
@@ -1203,17 +1204,15 @@ async def _download_one(
             if (existing is not None and recovered is None
                     and await read_disk(_regular_media_size, existing[0]) != existing[1]):
                 return None
-            matched, result = await ledger_step(manual_link, history.finish_claimed_publication,
-                peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
-                intent=intent, recovered=recovered, inactive_intent=intent,
-            )
-            if matched:
-                break
-        if result is not None and on_claim_committed is not None:
-            # The renewer must know this worker consumed its own claim before
-            # async cache-reservation cleanup gives another task a turn.
-            on_claim_committed()
-        return result
+            async with claim_finalize or nullcontext():
+                matched, result = await ledger_step(manual_link, history.finish_claimed_publication,
+                    peer_id, message.id, account_id, claim_token, dest_dir.name, publish,
+                    intent=intent, recovered=recovered, inactive_intent=intent,
+                )
+                if matched:
+                    if result is not None and on_claim_committed is not None:
+                        on_claim_committed()
+                    return result
 
     transfer_started = False
 
@@ -1601,7 +1600,7 @@ async def _download_one(
                     current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
                     claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
                     ssd_source=ssd_parent is not None and source == saved_path,
-                    **({"manual_link": True} if manual_link else {}),
+                    **({"manual_link": True, "claim_finalize": claim_finalize} if manual_link else {}),
                 )
                 return final_path if published else None
 
@@ -1644,6 +1643,7 @@ async def _download_with_retry(
     tdln_batches=None,
     refresh_message: Callable | None = None,
     manual_link: Callable | None = None,
+    claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
     finalized = False
     last_progress = None
@@ -1695,7 +1695,7 @@ async def _download_with_retry(
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
-                **({"manual_link": manual_link} if manual_link else {}),
+                **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
             )
         except (asyncio.CancelledError, DownloadLeaseLost):
