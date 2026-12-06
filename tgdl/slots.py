@@ -110,7 +110,7 @@ class SlotCoordinator:
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
         self.file_tasks = MonitorFileTasks()
-        self._manual_waiters: set[str] = set()
+        self._manual_waiters: dict[str, int] = {}
         self._active: dict[object, _Permit] = {}
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even
@@ -231,12 +231,13 @@ class SlotCoordinator:
             )
 
     def wait_manual(self, account_id: str, waiting: bool):
-        # The GUI admits at most one single-link request per account.
+        # A link request and several manual files can all await the same account.
         with self._lock:
-            if waiting:
-                self._manual_waiters.add(account_id)
+            count = self._manual_waiters.get(account_id, 0) + (1 if waiting else -1)
+            if count > 0:
+                self._manual_waiters[account_id] = count
             else:
-                self._manual_waiters.discard(account_id)
+                self._manual_waiters.pop(account_id, None)
 
     def file_available(self, file_key: tuple[int, int], *, resuming: str | None = None) -> bool:
         with self._lock:
