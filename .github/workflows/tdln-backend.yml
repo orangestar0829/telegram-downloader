@@ -2,7 +2,7 @@ name: Test experimental tdln backend
 
 on:
   push:
-    branches: [feat/tdln-history-backend]
+    branches: [feat/tdln-history-backend, feat/message-link-scopes]
   workflow_dispatch:
 
 permissions:
