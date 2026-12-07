@@ -253,7 +253,7 @@ class TdlnBatches:
                         continue
                 else:
                     resumed = stamp[2]
-                latest = await client.get_messages(message.peer_id, ids=media.mid)
+                latest = await backend._recheck_transferred_message(client, message.peer_id, media.mid)
                 if (getattr(latest, "id", None) != media.mid
                         or getattr(latest, "peer_id", None) != message.peer_id
                         or backend._variant(latest) != media.variant):

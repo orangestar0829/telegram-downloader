@@ -24,8 +24,8 @@ from telethon.tl.types import (
 from tgdl.monitor_rpc import MediaTransferFailure
 from tgdl.chunked import document_suffix
 
-from tgdl.disk_probe import read_disk
-from tgdl.tdln_progress import _SCHEMA, _key, watch_transfer
+from tgdl.disk_probe import read_disk, read_tdln_progress
+from tgdl.tdln_progress import _SCHEMA, _key, read_sample, watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
 VERBATIM = chr(92) * 2 + "?" + chr(92)
@@ -246,6 +246,16 @@ async def run_media_command(*args, **kwargs):
         raise TdlnTransferFailure(str(exc)) from exc
 
 
+async def _recheck_transferred_message(client, peer, mid):
+    try:
+        return await client.get_messages(peer, ids=mid)
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        # The subprocess finished; this service wait came from a metadata RPC.
+        # Preserve the public wait type and its original cooldown.
+        exc.tgdl_tdln_recheck_wait = True
+        raise
+
+
 def _same_output(path: object, expected: Path) -> bool:
     if not isinstance(path, str) or not Path(path).is_absolute():
         return False
@@ -459,6 +469,28 @@ class TdlnMedia:
         except (AttributeError, ValueError, TypeError, KeyError):
             return False
 
+    async def deferral_bytes(self) -> int | None:
+        """Best-effort final evidence, not the size of a preallocated .part."""
+        database = self.state / "tdln.sqlite"
+
+        def verified_sample():
+            partial = self.payload.with_name(self.payload.name + ".part")
+            if (is_link_or_reparse_point(database) or is_link_or_reparse_point(partial)
+                    or not partial.is_file()):
+                return None
+            return read_sample(database, self.payload, self.settings.tdln_namespace, 0,
+                               self.size, self._matches_media)
+
+        try:
+            # A slow state disk should not keep this file's slot after FloodWait.
+            sample = await asyncio.wait_for(read_tdln_progress(
+                verified_sample, path=database,
+                dedupe=("tdln-deferral-bytes", self.settings.tdln_namespace, self.payload, self.variant),
+            ), 0.2)
+        except (OSError, sqlite3.Error, TimeoutError):
+            return None
+        return sample.written if sample is not None else None
+
     def confirmed_failure(self, summary, since, *, known_wait=0):
         """Raise a known wait/local error; otherwise charge only proven media failure.
 
@@ -634,7 +666,7 @@ class TdlnMedia:
                     continue
                 # CLI resolves the message itself. If media was edited meanwhile,
                 # do not accept an equally sized replacement as this attempt.
-                latest = await client.get_messages(message.peer_id, ids=self.mid)
+                latest = await _recheck_transferred_message(client, message.peer_id, self.mid)
                 if (getattr(latest, "id", None) != self.mid
                         or getattr(latest, "peer_id", None) != message.peer_id
                         or _variant(latest) != self.variant):

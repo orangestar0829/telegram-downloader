@@ -687,6 +687,9 @@ class DownloadStats:
         self.media_timeout = False
         self.media_failure = False
         self.backend_setup_error = False
+        self.attempt_bytes = 0
+        self.media_server_wait = False
+        self.media_variant_key: str | None = None
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -696,6 +699,10 @@ class DownloadStats:
         self.scan_paused = False
         self.queued = 0
         self.scanned_messages = 0
+
+    def observe_transfer_bytes(self, written: int) -> None:
+        # No lifecycle status (including synthesized 100%) is transfer evidence.
+        self.attempt_bytes = max(self.attempt_bytes, int(written))
 
 
 class DownloadLeaseLost(RuntimeError):
@@ -1312,6 +1319,11 @@ async def _download_one(
         tdln = select_tdln_media(scheduled_tdln_settings, message, peer_id, account_id,
                                  dest_dir, monitor_flow)
     expected_size, expected_suffix = ((tdln.size, tdln.suffix) if tdln is not None else _media_variant(target))
+    track_deferral = has_claim and monitor_flow is not None and not manual_link
+    if track_deferral and (identity := _download_media_identity(message)) is not None:
+        media_class, media_id, variant = identity
+        stats.media_variant_key = repr((media_class.__name__, media_id, variant))
+
 
     async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
         result = await record_claimed(lambda: (path, False), existing=(path, size))
@@ -1399,6 +1411,8 @@ async def _download_one(
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):
                 def progress(current: int, total: int) -> None:
+                    if track_deferral:
+                        stats.observe_transfer_bytes(current)
                     bar.total = total or bar.total
                     bar.n = current
                     bar.refresh()
@@ -1425,6 +1439,12 @@ async def _download_one(
                 def reset_monitored_progress() -> None:
                     nonlocal last_monitored_bytes
                     last_monitored_bytes = None
+
+                def chunk_bytes(amount: int) -> None:
+                    bar.update(amount)
+                    transfer.advance(amount)
+                    if track_deferral:
+                        stats.observe_transfer_bytes(transfer.done)
 
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
                     # MediaIdle starts this coroutine in its own task. A live
@@ -1495,17 +1515,26 @@ async def _download_one(
 
                     download, args = ((tdln.download, ()) if tdln_batches is None
                                       else (tdln_batches.download, (tdln,)))
-                    saved, tdln_resumed = await download(
-                        *args, client, message, monitor_flow, begin_tdln,
-                        lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
-                        live_progress=tdln_progress if on_progress is not None else None,
-                    )
+                    try:
+                        saved, tdln_resumed = await download(
+                            *args, client, message, monitor_flow, begin_tdln,
+                            lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
+                            live_progress=tdln_progress if on_progress is not None else None,
+                        )
+                    except (FloodWaitError, FloodPremiumWaitError) as exc:
+                        if track_deferral and not getattr(exc, "tgdl_tdln_recheck_wait", False):
+                            # Use verified disk checkpoint evidence, independent
+                            # of the best-effort UI samples emitted by the child.
+                            written = await tdln.deferral_bytes()
+                            if written is not None:
+                                stats.observe_transfer_bytes(written)
+                        raise
                 elif use_chunks and monitor_flow is not None:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
                     try:
                         saved = await monitor_download_document(
                             client, document, chunk_output, monitor_flow,
-                            on_bytes=lambda n: (bar.update(n), transfer.advance(n)),
+                            on_bytes=chunk_bytes,
                             before_request=begin_transport,
                         )
                         mode = "监控动态分块"
@@ -1814,6 +1843,9 @@ async def _download_with_retry(
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
+                # A comment-reference refresh raises above; a finished tdln
+                # item's metadata recheck likewise must not count as a media wait.
+                stats.media_server_wait = not getattr(exc, "tgdl_tdln_recheck_wait", False)
                 report("限流等待")
                 raise
             if scheduled_tdln_settings is not None:

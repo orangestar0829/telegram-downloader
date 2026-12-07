@@ -341,6 +341,8 @@ class AccountMonitorRuntime:
         server_wait = 0
         unreadable_reply = False
         retry_reason = None
+        pending_transfer = None
+        deferred = None
         alternate = False
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
@@ -403,6 +405,7 @@ class AccountMonitorRuntime:
                     limiter.auto_throttle.effective_chunks if limiter.auto_throttle is not None else chunks
                 ),
             )
+            pending_transfer = stats
             path = await _download_with_retry(
                 self.client, message, folder,
                 job.base or f"{message.date.strftime('%Y%m%d')}_{mid}",
@@ -423,6 +426,7 @@ class AccountMonitorRuntime:
                 **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
                    if tdln_batches is not None and not is_comment else {}),
             )
+            pending_transfer = None  # The optional metadata recheck is not a transfer.
             if stats.media_retry_reason:
                 # Keep the observed transfer failure even if its optional recheck fails.
                 retry_reason = stats.media_retry_reason
@@ -448,6 +452,8 @@ class AccountMonitorRuntime:
                 self._blocked.add(target)
                 self.log(f"[监控已暂停] {item.get('name') or '该目标'}：{exc}")
         except (FloodWaitError, FloodPremiumWaitError) as exc:
+            deferred = (pending_transfer if pending_transfer is not None
+                        and pending_transfer.media_server_wait else None)
             server_wait = max(0, int(exc.seconds))
             cooldown = max(60, server_wait)
             self.log(f"[账号限流] {target} 消息 {mid}；等待{cooldown}秒")
@@ -478,6 +484,14 @@ class AccountMonitorRuntime:
                 )
                 if retry is not None:
                     self.log(f"[{retry_reason}] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
+            elif deferred is not None:
+                result = history.finish_server_deferral(
+                    self.account.id, peer, mid, token=claim_token,
+                    cooldown=cooldown, downloaded=deferred.attempt_bytes,
+                    variant=deferred.media_variant_key,
+                )
+                if result is not None and result.stopped:
+                    self.log(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
             elif unreadable_reply:
                 retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
                 if retry is not None and on_unreadable is not None:

@@ -45,6 +45,11 @@ _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
 _MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _MEDIA_ALTERNATE_SECONDS = 90
+_SERVER_DEFERRAL_LIMIT = 3
+_SERVER_DEFERRAL_NOT_HELD = """
+    AND NOT EXISTS (SELECT 1 FROM media_server_deferrals s
+         WHERE s.peer_id={peer} AND s.message_id={message} AND s.stopped=1)
+"""
 _MONITOR_HOLD_REASONS = frozenset(("paused", "cancelled"))
 _MONITOR_NOT_HELD = """
     AND NOT EXISTS (SELECT 1 FROM monitor_file_controls h
@@ -90,6 +95,12 @@ class MediaRetry:
             return "已停止自动重试，可在「下载重试」手动重试"
         delay = f"{self.delay_seconds // 3600} 小时后重试"
         return "允许已配置的备用账号尝试一次，否则 " + delay if self.alternate_window else delay
+
+
+@dataclass(frozen=True)
+class ServerDeferral:
+    streak: int
+    stopped: bool
 
 
 class DownloadHistory:
@@ -302,6 +313,21 @@ class DownloadHistory:
                     fallback_token TEXT,
                     PRIMARY KEY(peer_id, message_id)
                 )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS media_server_deferrals (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    streak INTEGER NOT NULL, high_water INTEGER NOT NULL,
+                    variant TEXT, stopped INTEGER NOT NULL,
+                    PRIMARY KEY(peer_id, message_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS remove_server_deferrals
+                   AFTER DELETE ON pending_media BEGIN
+                       DELETE FROM media_server_deferrals
+                       WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id;
+                   END"""
             )
             # Retain each manually controlled key's generation after Resume:
             # a live push from before the hold must not be able to publish.
@@ -692,6 +718,7 @@ class DownloadHistory:
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
+                   {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (target, realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
@@ -731,6 +758,7 @@ class DownloadHistory:
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
+                   {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (peer_id, *((comment_route,) if comment_route is not None else ()), realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
@@ -763,6 +791,8 @@ class DownloadHistory:
                                        AND (retry_after IS NULL OR retry_after>?))
                      {_MEDIA_NOT_READY.format(peer="?", message="?")}
                      {_MONITOR_NOT_HELD.format(peer="?", message="?")}
+                     AND (? OR NOT EXISTS (SELECT 1 FROM media_server_deferrals s
+                           WHERE s.peer_id=? AND s.message_id=? AND s.stopped=1))
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
                      claim_token=excluded.claim_token,transfer_started=0
@@ -773,7 +803,7 @@ class DownloadHistory:
                  account_id, peer_id, message_id, now,
                  account_id, peer_id, message_id, now,
                  peer_id, message_id, now, now, account_id,
-                 peer_id, message_id, now),
+                 peer_id, message_id, manual_link, peer_id, message_id, now),
             )
             return token if result.rowcount == 1 else None
 
@@ -818,6 +848,67 @@ class DownloadHistory:
             if owned:
                 self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
             return owned
+
+    def finish_server_deferral(self, account_id: str, peer: int, mid: int, *,
+                               token: str, cooldown: float, downloaded: int, variant: str | None,
+                               now: float | None = None) -> ServerDeferral | None:
+        """Release one whole-file attempt and record its service wait atomically.
+
+        A typed rate limit is not a bad file. Retain the existing account
+        deadline, but stop handing out this task after repeated no-progress
+        waits. Do not fence an already-admitted realtime publication.
+        """
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            attempt = self._connection.execute(
+                """SELECT transfer_started FROM download_claims
+                   WHERE peer_id=? AND message_id=? AND claim_token=?""", (peer, mid, token),
+            ).fetchone()
+            if not self._release_claim_locked(account_id, peer, mid, token, now):
+                return None
+            self._set_attempt_backoff_locked(account_id, peer, mid, cooldown, now)
+            key = peer, mid
+            # A tdln deadline from a previous invocation can postpone this
+            # claim before any new media request. Do not count the old wait again.
+            if not attempt or not attempt[0]:
+                return None
+            if not self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?", key,
+            ).fetchone() or self.contains(*key):
+                return None
+            previous = self._connection.execute(
+                """SELECT streak,high_water,variant FROM media_server_deferrals
+                   WHERE peer_id=? AND message_id=?""", key,
+            ).fetchone()
+            streak, high_water, previous_variant = previous or (0, 0, None)
+            if variant is not None and previous_variant is not None and variant != previous_variant:
+                # An edited post can carry a different file at the same message ID.
+                streak, high_water = 0, 0
+            if downloaded > high_water:
+                streak, high_water = 0, downloaded
+            else:
+                streak = min(streak + 1, _SERVER_DEFERRAL_LIMIT)
+            stopped = streak >= _SERVER_DEFERRAL_LIMIT
+            self._connection.execute(
+                """INSERT INTO media_server_deferrals VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(peer_id,message_id) DO UPDATE SET
+                       streak=excluded.streak,high_water=excluded.high_water,
+                       variant=excluded.variant,stopped=excluded.stopped""",
+                (*key, streak, high_water, variant or previous_variant, stopped),
+            )
+            return ServerDeferral(streak, stopped)
+
+    def server_deferral_stops(self, keys: Iterable[tuple[int, int]]) -> set[tuple[int, int]]:
+        with self._lock:
+            return {key for key in keys if self._server_deferral_stopped(self._connection, *key)}
+
+    @staticmethod
+    def _server_deferral_stopped(db, peer, mid) -> bool:
+        return db.execute(
+            "SELECT 1 FROM media_server_deferrals WHERE peer_id=? AND message_id=? AND stopped=1",
+            (peer, mid),
+        ).fetchone() is not None
 
     def _set_attempt_backoff_locked(self, account_id: str, peer_id: int, message_id: int,
                                    cooldown: float, now: float) -> None:
@@ -900,6 +991,12 @@ class DownloadHistory:
     def _record_media_timeout_locked(self, account: str, peer: int, mid: int, now: float,
                                      *, token: str | None = None,
                                      concurrent: str | None = None) -> MediaRetry:
+        # A proven non-rate transfer failure breaks the consecutive wait
+        # sequence. It never clears an established stop or its high water.
+        self._connection.execute(
+            """UPDATE media_server_deferrals SET streak=0
+               WHERE peer_id=? AND message_id=? AND stopped=0""", (peer, mid),
+        )
         previous = self._connection.execute(
             "SELECT rounds,fallback_token FROM media_timeout_retry WHERE peer_id=? AND message_id=?",
             (peer, mid),
@@ -1074,6 +1171,8 @@ class DownloadHistory:
                        WHERE h.peer_id=p.peer_id AND h.message_id=p.message_id AND h.reason IS NOT NULL)
                    OR EXISTS (SELECT 1 FROM media_timeout_retry r
                        WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.retry_after IS NULL)
+                   OR EXISTS (SELECT 1 FROM media_server_deferrals s
+                       WHERE s.peer_id=p.peer_id AND s.message_id=p.message_id AND s.stopped=1)
                    ORDER BY p.rowid DESC LIMIT ?""", (limit,),
             )]
 
@@ -1083,12 +1182,16 @@ class DownloadHistory:
             now = time.time() if now is None else now
             if self._has_live_claim_locked(peer_id, message_id, now):
                 return False
-            if self._resume_monitor_file_locked(peer_id, message_id, None):
-                return True
-            return self._connection.execute(
+            resumed = self._resume_monitor_file_locked(peer_id, message_id, None)
+            server_deferred = self._connection.execute(
+                "DELETE FROM media_server_deferrals WHERE peer_id=? AND message_id=? AND stopped=1",
+                (peer_id, message_id),
+            ).rowcount == 1
+            timeout_stopped = self._connection.execute(
                 """DELETE FROM media_timeout_retry WHERE peer_id=? AND message_id=?
                    AND retry_after IS NULL""", (peer_id, message_id),
             ).rowcount == 1
+            return resumed or server_deferred or timeout_stopped
 
     def finish_unreadable_claim(self, account_id: str, peer_id: int, message_id: int, *,
                                 token: str, now: float | None = None) -> UnreadableRetry | None:
@@ -1195,7 +1298,8 @@ class DownloadHistory:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if (not self._has_live_claim_locked(peer_id, message_id, now)
-                    and self._monitor_file_current_locked(peer_id, message_id)):
+                    and self._monitor_file_current_locked(peer_id, message_id)
+                    and not self._server_deferral_stopped(self._connection, peer_id, message_id)):
                 self._connection.execute(
                     "DELETE FROM pending_media WHERE peer_id=? AND message_id=?",
                     (peer_id, message_id),
@@ -1207,7 +1311,8 @@ class DownloadHistory:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if (self._has_live_claim_locked(peer_id, message_id, now) or self.contains(peer_id, message_id)
-                    or not self._monitor_file_current_locked(peer_id, message_id)):
+                    or not self._monitor_file_current_locked(peer_id, message_id)
+                    or self._server_deferral_stopped(self._connection, peer_id, message_id)):
                 return
             self._connection.execute(
                 "INSERT OR IGNORE INTO scan_failures(peer_id, message_id) VALUES (?, ?)",
@@ -1397,7 +1502,7 @@ class DownloadHistory:
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                      uri=True, timeout=0.025)) as db:
             reason, revision = DownloadHistory._monitor_file_control(db, peer, mid)
-            if reason is not None:
+            if reason is not None or DownloadHistory._server_deferral_stopped(db, peer, mid):
                 return False, None, revision
             if db.execute(
                 """SELECT 1 FROM account_attempt_backoff

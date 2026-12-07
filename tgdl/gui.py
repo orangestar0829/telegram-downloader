@@ -999,12 +999,13 @@ class _App(LinkDownloadUI):
             history = DownloadHistory(busy_timeout_ms=100)
             try:
                 rows = history.stopped_media_downloads()
-                return rows, history.monitor_file_holds((item.peer_id, item.message_id) for item in rows)
+                keys = [(item.peer_id, item.message_id) for item in rows]
+                return rows, history.monitor_file_holds(keys), history.server_deferral_stops(keys)
             finally:
                 history.close()
 
         try:
-            rows, holds = load()
+            rows, holds, deferrals = load()
         except sqlite3.Error:
             self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
             return
@@ -1020,7 +1021,7 @@ class _App(LinkDownloadUI):
         tree = self.ttk.Treeview(frame, columns=("channel", "id", "file", "state"),
                                  show="headings", height=8, selectmode="browse")
         for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
-                                   ("file", "文件名", 160), ("state", "状态", 125)):
+                                   ("file", "文件名", 160), ("state", "状态", 165)):
             tree.heading(name, text=title)
             tree.column(name, width=width)
         scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
@@ -1028,8 +1029,10 @@ class _App(LinkDownloadUI):
         tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         for index, item in enumerate(rows):
-            reason = holds.get((item.peer_id, item.message_id))
-            status = {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试")
+            key = item.peer_id, item.message_id
+            reason = holds.get(key)
+            status = ("多次限流等待、未完成" if key in deferrals else
+                      {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试"))
             tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base, status))
 
         def retry_selected():
@@ -1779,6 +1782,8 @@ class _App(LinkDownloadUI):
                     server_wait = 0
                     unreadable_reply = False
                     retry_reason = None
+                    pending_transfer = None
+                    deferred = None
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
@@ -1840,6 +1845,7 @@ class _App(LinkDownloadUI):
                         async def refresh_comment():
                             return (await resolve_comment())[1]
                         stats = DownloadStats()
+                        pending_transfer = stats
                         path = await _download_with_retry(
                             self.client, message, folder,
                             job.base or f"{message.date.strftime('%Y%m%d')}_{message.id}",
@@ -1857,6 +1863,7 @@ class _App(LinkDownloadUI):
                                if tdln_session is not None
                                else {}),
                         )
+                        pending_transfer = None  # The optional metadata recheck is not a transfer.
                         if stats.media_retry_reason:
                             # Keep the observed transfer failure even if its optional recheck fails.
                             retry_reason = stats.media_retry_reason
@@ -1873,6 +1880,8 @@ class _App(LinkDownloadUI):
                     except DownloadLeaseLost:
                         print(f"[监控] 下载租约已失效，放弃保存 {job.title}/{job.message_id}")
                     except (FloodWaitError, FloodPremiumWaitError) as exc:
+                        deferred = (pending_transfer if pending_transfer is not None
+                                    and pending_transfer.media_server_wait else None)
                         server_wait = max(0, int(exc.seconds))
                         cooldown = max(60, server_wait)
                         print(f"[账号限流] {target}/{job.message_id}；等待{cooldown}秒")
@@ -1887,6 +1896,14 @@ class _App(LinkDownloadUI):
                             )
                             if retry is not None:
                                 print(f"[{retry_reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                        elif deferred is not None:
+                            result = history.finish_server_deferral(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                                cooldown=cooldown, downloaded=deferred.attempt_bytes,
+                                variant=deferred.media_variant_key,
+                            )
+                            if result is not None and result.stopped:
+                                print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
