@@ -1,5 +1,7 @@
 """Telegram objects + real SQLite, with no network or logged-in Telegram session."""
 import asyncio
+import sqlite3
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
@@ -593,3 +595,82 @@ def test_foreign_thread_reply_is_neither_queued_nor_refreshed(local_history):
     server.reply_pages[2] = [message(6, reply=3)]
     with pytest.raises(TGDLInputError, match="原帖"):
         asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["resume", "cancel"])
+def test_locked_comment_db_does_not_stall_other_tasks_or_leak(tmp_path, monkeypatch, cancel):
+    db = tmp_path / "history.sqlite3"
+    DownloadHistory(db).close()
+    server = Server()
+    lane = cm.monitor_rows([source_row(types="photo")])[1]
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+        entered, closed = asyncio.Event(), []
+        with sqlite3.connect(db) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+
+            class History(DownloadHistory):
+                def __init__(self):
+                    assert threading.get_ident() != owner
+                    loop.call_soon_threadsafe(entered.set)
+                    super().__init__(db)  # Wait for the real competing SQLite writer.
+
+                def close(self):
+                    assert threading.get_ident() != owner
+                    super().close()
+                    closed.append(True)
+
+            monkeypatch.setattr(cm, "DownloadHistory", History)
+            scan_task = asyncio.create_task(cm.scan_comments(
+                server, item=lane, bind=lambda *_: None, types={"photo"}))
+            try:
+                # This coroutine (like another download) still runs while SQLite is busy.
+                await asyncio.wait_for(entered.wait(), 2)
+                assert not scan_task.done()
+                if cancel:
+                    scan_task.cancel()
+                    await asyncio.sleep(0)
+            finally:
+                blocker.rollback()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await scan_task
+                assert not server.windows  # No discovery after cancelling during open.
+            else:
+                assert (await scan_task).queued == 1
+            assert closed == [True]
+
+    asyncio.run(run())
+
+
+def test_comment_history_operations_do_not_run_on_shared_loop(tmp_path, monkeypatch):
+    db = tmp_path / "history.sqlite3"
+    owner = threading.get_ident()
+    methods = {"comment_discovery", "register_comment_posts", "due_comment_thread",
+               "contains", "commit_comment_page", "comment_parent_post", "close"}
+    seen = set()
+
+    class History(DownloadHistory):
+        def __getattribute__(self, name):
+            value = super().__getattribute__(name)
+            if name not in methods:
+                return value
+
+            def checked(*args, **kwargs):
+                assert threading.get_ident() != owner, name
+                seen.add(name)
+                return value(*args, **kwargs)
+            return checked
+
+    server, row = Server(), source_row(types="photo")
+    monkeypatch.setattr(cm, "DownloadHistory", lambda: History(db))
+    assert scan(server, row).queued == 1
+    lane = cm.monitor_rows([row])[1]
+    lane["source_peer"] = SOURCE
+    history = History(db)
+    try:
+        assert asyncio.run(cm.transfer_comment(server, history, lane, "default", GROUP, 6))[1].id == 6
+    finally:
+        DownloadHistory.close(history)
+    assert methods <= seen

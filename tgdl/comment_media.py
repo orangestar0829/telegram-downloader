@@ -12,7 +12,8 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
 from telethon.tl.types import Channel, Message, MessageEmpty, MessageService, PeerChannel
 
-from tgdl.downloader import DownloadStats, monitor_media
+from tgdl.disk_probe import finish_file_write
+from tgdl.downloader import DownloadStats, manual_history_scope, monitor_media
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.realtime import resolve_realtime_peer
 from tgdl.link_thread import thread_member
@@ -56,7 +57,6 @@ def route_filter(item, account_id):
     if "comment_parent" not in item:
         return {}
     return {"comment_route": route_key(item, account_id, item["source_peer"])}
-
 
 
 def scan_retry_delay(exc):
@@ -110,7 +110,8 @@ async def transfer_comment(client, history, item, account_id, expected_group, mi
     source, group_id = await discussion_group(client, item)
     if group_id != expected_group or source.id != item.get("source_peer"):
         raise ValueError("关联讨论组已变动，等待下次评论扫描")
-    post = history.comment_parent_post(route_key(item, account_id, source.id), group_id, mid)
+    post = await finish_file_write(history.comment_parent_post, route_key(item, account_id, source.id),
+                                   group_id, mid)
     if post is None:
         return source, None
     try:
@@ -153,9 +154,12 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
     # cursors; queued work stays tied to its actual discussion peer.
     route = route_key(item, account_id, source.id)
     state = f"{route}/group/{group_id}"
-    history = DownloadHistory()
-    try:
-        discovered = history.comment_discovery(state)
+    # SQLite may wait for another process or a slow disk. Drain in-flight work
+    # before closing the connection, including when the scanner is cancelled.
+    async with manual_history_scope(DownloadHistory, offload=True) as history:
+        discovered = await finish_file_write(history.comment_discovery, state)
+        if interrupted():
+            return paused()
         posts = []
         async for msg in client.iter_messages(source, reverse=True, min_id=discovered, limit=slice_size):
             if interrupted():
@@ -163,9 +167,13 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
             if msg.id <= discovered or (posts and msg.id <= posts[-1]):
                 raise ValueError("频道原帖扫描未向前推进")
             posts.append(msg.id)
-        history.register_comment_posts(state, posts)
+        if interrupted():
+            return paused()
+        await finish_file_write(history.register_comment_posts, state, posts)
         now = time.time()
-        thread = history.due_comment_thread(state, now)
+        thread = await finish_file_write(history.due_comment_thread, state, now)
+        if interrupted():
+            return paused()
         if thread:
             post, completed, upper, offset = thread
             next_poll = now + max(60, 60 * int(item.get("minutes", 5)))
@@ -206,28 +214,30 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
                         if not media:
                             continue
                         stats.matched += 1
-                        if history.contains(group_id, msg.id):
-                            stats.skipped += 1
-                        else:
-                            seen.append(PendingMedia(group_id, msg.id, str(utils.get_peer_id(group)),
-                                                     source.title, *media))
+                        seen.append(PendingMedia(group_id, msg.id, str(utils.get_peer_id(group)),
+                                                 source.title, *media))
                     more = bool(rows)
                     # Store the lookup route and the thread cursor atomically.
-                    stats.queued = history.commit_comment_page(
-                        route, post, seen, state=state, completed=completed if more else upper,
+                    stats.queued, stats.skipped = await finish_file_write(
+                        _commit_media, history, route, post, seen, state=state, completed=completed if more else upper,
                         upper=upper if more else 0, offset=rows[-1].id if more else 0,
                         due=now if more else next_poll,
                     )
                 else:
-                    _defer_thread(history, route, state, thread, next_poll)
+                    await finish_file_write(_defer_thread, history, route, state, thread, next_poll)
             except _DEFER_THREAD_ERRORS:
                 # Continue with other threads; do not advance this thread's floor.
-                _defer_thread(history, route, state, thread, next_poll)
+                await finish_file_write(_defer_thread, history, route, state, thread, next_poll)
         stats.more_pending = (len(posts) >= slice_size
-                              or history.due_comment_thread(state, now) is not None)
+                              or await finish_file_write(history.due_comment_thread, state, now) is not None)
         return stats
-    finally:
-        history.close()
+
+
+def _commit_media(history, route, post, items, **cursor):
+    # One worker handoff per page, not per reply; the final enqueue rechecks
+    # the shared history atomically so a concurrent link download still wins.
+    remaining = [item for item in items if not history.contains(item.peer_id, item.message_id)]
+    return history.commit_comment_page(route, post, remaining, **cursor), len(items) - len(remaining)
 
 
 def _defer_thread(history, route, state, thread, next_poll):
