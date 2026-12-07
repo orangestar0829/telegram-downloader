@@ -837,7 +837,16 @@ def test_direction_change_during_two_gaps_finds_all_sparse_and_new_posts(local_h
     scan(server, oldest, slice_size=1)
     assert local_history.comment_discovery(state).discovered == 7
     scan(server, oldest, slice_size=1)
-    assert local_history.comment_discovery(state).latest == 1001
+    assert server.windows[-1] == (1, True, 7, 480)
+    current = local_history.comment_discovery(state)
+    assert (current.discovered, current.latest, current.live_upper) == (48, 990, 1238)
+    # Once the older gap is closed, switching to oldest-first also resumes
+    # the still-open recent gap from its low edge, not from a reset cursor.
+    while local_history.comment_discovery(state).historical_before:
+        scan(server, oldest, slice_size=1)
+    scan(server, oldest, slice_size=1)
+    current = local_history.comment_discovery(state)
+    assert (current.latest, current.live_upper) == (1001, 1238)
     drain(server, row, slice_size=2)
     assert set(pending(local_history, types="photo")) == set(original.values()) | set(arrivals.values())
     current = local_history.comment_discovery(state)
@@ -908,3 +917,43 @@ def test_cancelled_discovery_page_does_not_move_either_frontier(local_history):
     server.iter_messages = enumerated
     assert scan(server, row, slice_size=1).queued == 1
     assert local_history.comment_discovery(state).latest == 100
+
+
+
+def test_newest_peeks_above_large_frozen_wave_without_skipping_it(local_history):
+    server = Server()
+    server.posts.clear()
+    numbered_posts(server, 10)
+    row = source_row(direction="newest", types="photo")
+    lane = cm.monitor_rows([row])[1]
+    state = f"{cm.route_key(lane, 'default', SOURCE)}/group/{GROUP}"
+    scan(server, row, slice_size=1)  # Establish initial bound.
+    after = numbered_posts(server, *range(1000, 1060))
+    for _ in range(3):
+        scan(server, row, slice_size=1)
+    live = local_history.comment_discovery(state)
+    assert live.live_upper == 1059 and live.live_before > live.latest + 1
+    # While in oldest mode and working on this multi-page wave, brand-new posts
+    # may arrive above the frozen upper bound. Newest mode should surface them
+    # again promptly, rather than when the old wave is completely exhausted.
+    oldest = {**row, "direction": "oldest"}
+    scan(server, oldest, slice_size=1)
+    final = numbered_posts(server, 1400, 2000)
+    assert final[2000] not in pending(local_history, types="photo")
+    for _ in range(4):
+        scan(server, row, slice_size=1)
+        if final[2000] in pending(local_history, types="photo"):
+            break
+    else:
+        pytest.fail("newest head was not scanned while processing the older wave")
+    current = local_history.comment_discovery(state)
+    assert current.live_upper == 1059  # Peek is not evidence of contiguous coverage.
+    assert current.discovered < 1059
+    for _ in range(180):
+        if not scan(server, row, slice_size=20).more_pending:
+            break
+    else:
+        pytest.fail("bounded head peeks prevented finishing normal waves")
+    found = set(pending(local_history, types="photo", limit=200))
+    assert found >= set(after.values()) | set(final.values())
+    assert local_history.comment_discovery(state).discovered == 2000

@@ -138,8 +138,14 @@ async def _discover_posts(client, source, state, slice_size, *, newest, interrup
     # Legacy state only knows the covered lower prefix. The first descending
     # page snapshots existing history; future posts above it use their own wave.
     snapshot = newest and not state.latest
-    historical = state.historical_before and state.cycle % 2 == 1
-    if historical:
+    historical = state.historical_before and (not newest or state.cycle % 2 == 1)
+    # A large descending live wave has a fixed upper bound. Occasionally
+    # admit the newest arrivals above it without advancing any coverage:
+    # the regular waves will still register everything between those posts.
+    peek = newest and state.live_upper and state.cycle % 4 == 0
+    if peek:
+        lower, before = state.live_upper, 0
+    elif historical:
         lower, before = state.discovered, state.historical_before
     else:
         lower, before = state.latest or state.discovered, state.live_before
@@ -159,6 +165,8 @@ async def _discover_posts(client, source, state, slice_size, *, newest, interrup
         return None
 
     changed = replace(state, cycle=state.cycle + 1)
+    if peek:
+        return posts, changed
     if snapshot:
         if posts:
             changed = replace(changed, latest=posts[0], historical_before=posts[-1])
