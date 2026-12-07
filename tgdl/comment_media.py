@@ -1,6 +1,7 @@
 """Optional scheduled discovery of media in verified broadcast comment threads."""
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 
 from telethon import utils
@@ -43,7 +44,7 @@ def monitor_rows(rows, bindings=None):
         source, group = (bindings or {}).get(key, (None, None))
         result.append({**row, "target": key, "comment_parent": row["target"],
                        "expected_source": row.get("peer_id"), "source_peer": source,
-                       "peer_id": group, "mode": "scheduled", "direction": "oldest",
+                       "peer_id": group, "mode": "scheduled",
                        "name": f"{row.get('name') or row['target']}（评论）"})
     return result
 
@@ -132,6 +133,83 @@ async def transfer_comment(client, history, item, account_id, expected_group, mi
     return source, msg
 
 
+async def _discover_posts(client, source, state, slice_size, *, newest, interrupted):
+    """Fetch at most one source page, preserving every still-unscanned interval."""
+    # Legacy state only knows the covered lower prefix. The first descending
+    # page snapshots existing history; future posts above it use their own wave.
+    snapshot = newest and not state.latest
+    historical = state.historical_before and state.cycle % 2 == 1
+    if historical:
+        lower, before = state.discovered, state.historical_before
+    else:
+        lower, before = state.latest or state.discovered, state.live_before
+
+    posts = []
+    if lower < MAX_MESSAGE_ID and (not before or before > lower + 1):
+        async for msg in client.iter_messages(source, reverse=not newest, min_id=lower,
+                                              max_id=before, limit=slice_size):
+            if interrupted():
+                return None
+            mid = msg.id
+            if (not lower < mid <= MAX_MESSAGE_ID or (before and mid >= before)
+                    or (posts and (mid >= posts[-1] if newest else mid <= posts[-1]))):
+                raise ValueError("频道原帖扫描未向前推进")
+            posts.append(mid)
+    if interrupted():
+        return None
+
+    changed = replace(state, cycle=state.cycle + 1)
+    if snapshot:
+        if posts:
+            changed = replace(changed, latest=posts[0], historical_before=posts[-1])
+    elif historical:
+        # Switching direction merely changes which side of the same gap
+        # shrinks. Do not discard the other side's boundary or registered posts.
+        if posts:
+            changed = (replace(changed, historical_before=posts[-1]) if newest else
+                       replace(changed, discovered=posts[-1]))
+        else:
+            changed = replace(changed, historical_before=0)
+    elif changed.live_upper:
+        if not posts:
+            changed = replace(changed, latest=changed.live_upper, live_upper=0, live_before=0)
+        elif newest:
+            changed = replace(changed, live_before=posts[-1])
+        else:
+            changed = replace(changed, latest=posts[-1])
+    elif posts:
+        if newest:
+            changed = replace(changed, live_upper=posts[0], live_before=posts[-1])
+        elif changed.latest:
+            changed = replace(changed, latest=posts[-1])
+        else:
+            changed = replace(changed, discovered=posts[-1])
+
+    # Bounds are exclusive on both sides. If there are no possible IDs between
+    # them, complete the interval without an extra RPC (including MAX_INT).
+    if changed.live_upper and changed.live_before <= changed.latest + 1:
+        changed = replace(changed, latest=changed.live_upper, live_upper=0, live_before=0)
+    if changed.historical_before and changed.historical_before <= changed.discovered + 1:
+        changed = replace(changed, historical_before=0)
+    if not changed.historical_before and changed.latest:
+        changed = replace(changed, discovered=changed.latest)
+    return posts, changed
+
+
+async def _choose_thread(history, state, now, *, newest, cycle):
+    # Due/partially scanned threads get a bounded share even when every source
+    # page registers more virgin threads. Newest-first also yields one turn to
+    # old waiters, so an actively posting channel cannot continuously overtake
+    # them. Use the persisted cycle so repeated restarts don't starve either.
+    turn = cycle % 4
+    if turn == 2 or (newest and turn == 3):
+        waiting = await finish_file_write(history.due_comment_thread, state, now,
+                                          revisit=turn == 2, old_waiter=turn == 3)
+        if waiting is not None:
+            return waiting
+    return await finish_file_write(history.due_comment_thread, state, now, newest=newest)
+
+
 async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit=20,
                         account_id="default", stop_event=None, should_pause=None):
     """Discover every original post and independently page its authorized replies."""
@@ -162,21 +240,22 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
     # SQLite may wait for another process or a slow disk. Drain in-flight work
     # before closing the connection, including when the scanner is cancelled.
     async with manual_history_scope(DownloadHistory, offload=True) as history:
+        newest = item.get("direction", "newest") == "newest"
         discovered = await finish_file_write(history.comment_discovery, state)
         if interrupted():
             return paused()
-        posts = []
-        async for msg in client.iter_messages(source, reverse=True, min_id=discovered, limit=slice_size):
-            if interrupted():
-                return paused()
-            if msg.id <= discovered or (posts and msg.id <= posts[-1]):
-                raise ValueError("频道原帖扫描未向前推进")
-            posts.append(msg.id)
-        if interrupted():
+        page = await _discover_posts(client, source, discovered, slice_size,
+                                     newest=newest, interrupted=interrupted)
+        if page is None:
             return paused()
-        await finish_file_write(history.register_comment_posts, state, posts)
+        posts, updated = page
+        if not await finish_file_write(history.register_comment_posts, state, posts,
+                                       previous=discovered, state=updated):
+            stats.more_pending = True
+            return stats
         now = time.time()
-        thread = await finish_file_write(history.due_comment_thread, state, now)
+        thread = await _choose_thread(history, state, now, newest=newest,
+                                      cycle=0 if newest and posts and not discovered.latest else discovered.cycle)
         if interrupted():
             return paused()
         if thread:
@@ -233,7 +312,7 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
             except _DEFER_THREAD_ERRORS:
                 # Continue with other threads; do not advance this thread's floor.
                 await finish_file_write(_defer_thread, history, route, state, thread, next_poll)
-        stats.more_pending = (len(posts) >= slice_size
+        stats.more_pending = (bool(updated.historical_before or updated.live_upper or len(posts) >= slice_size)
                               or await finish_file_write(history.due_comment_thread, state, now) is not None)
         return stats
 

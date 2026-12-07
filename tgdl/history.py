@@ -79,6 +79,18 @@ class PendingMedia:
 
 
 @dataclass(frozen=True)
+class CommentDiscovery:
+    # Legacy fully discovered prefix. Work above it can be registered out of
+    # order, so newest-first needs independent exclusive cursors for two gaps.
+    discovered: int = 0
+    historical_before: int = 0
+    latest: int = 0
+    live_upper: int = 0
+    live_before: int = 0
+    cycle: int = 0
+
+
+@dataclass(frozen=True)
 class UnreadableRetry:
     misses: int
     delay_seconds: int | None
@@ -203,9 +215,20 @@ class DownloadHistory:
                 )
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS comment_discovery (
-                    route TEXT PRIMARY KEY, discovered INTEGER NOT NULL
+                    route TEXT PRIMARY KEY, discovered INTEGER NOT NULL,
+                    historical_before INTEGER NOT NULL DEFAULT 0,
+                    latest INTEGER NOT NULL DEFAULT 0,
+                    live_upper INTEGER NOT NULL DEFAULT 0,
+                    live_before INTEGER NOT NULL DEFAULT 0,
+                    cycle INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            discovery_columns = {col[1] for col in self._connection.execute("PRAGMA table_info(comment_discovery)")}
+            for col in ("historical_before", "latest", "live_upper", "live_before", "cycle"):
+                if col not in discovery_columns:
+                    self._connection.execute(
+                        f"ALTER TABLE comment_discovery ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                    )
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS comment_threads (
                     route TEXT NOT NULL, post_id INTEGER NOT NULL,
@@ -470,32 +493,46 @@ class DownloadHistory:
         with self._lock, self._connection:
             return sum(self._enqueue(item) for item in items)
 
-    def comment_discovery(self, route: str) -> int:
+    def comment_discovery(self, route: str) -> CommentDiscovery:
         with self._lock:
             row = self._connection.execute(
-                "SELECT discovered FROM comment_discovery WHERE route=?", (route,),
+                """SELECT discovered,historical_before,latest,live_upper,live_before,cycle
+                   FROM comment_discovery WHERE route=?""", (route,),
             ).fetchone()
-            return row[0] if row else 0
+            return CommentDiscovery(*row) if row else CommentDiscovery()
 
-    def register_comment_posts(self, route: str, posts: list[int]) -> None:
-        if not posts:
-            return
+    def register_comment_posts(self, route: str, posts: list[int], *,
+                               previous: CommentDiscovery, state: CommentDiscovery) -> bool:
+        """Atomically register a page and advance only its observed discovery cursor."""
         with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if self.comment_discovery(route) != previous:
+                return False  # A different scanner committed its page first.
             self._connection.executemany(
                 "INSERT OR IGNORE INTO comment_threads(route,post_id) VALUES(?,?)",
                 [(route, post) for post in posts],
             )
             self._connection.execute(
-                """INSERT INTO comment_discovery(route,discovered) VALUES(?,?)
-                   ON CONFLICT(route) DO UPDATE SET discovered=max(discovered,excluded.discovered)""",
-                (route, max(posts)),
+                """INSERT INTO comment_discovery(route,discovered,historical_before,latest,live_upper,live_before,cycle)
+                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(route) DO UPDATE SET
+                   discovered=excluded.discovered,historical_before=excluded.historical_before,
+                   latest=excluded.latest,live_upper=excluded.live_upper,live_before=excluded.live_before,
+                   cycle=excluded.cycle""",
+                (route, state.discovered, state.historical_before, state.latest,
+                 state.live_upper, state.live_before, state.cycle),
             )
+            return True
 
-    def due_comment_thread(self, route: str, now: float):
+    def due_comment_thread(self, route: str, now: float, *,
+                           newest: bool = False, revisit: bool = False, old_waiter: bool = False):
         with self._lock:
+            filt = "AND due>0" if revisit else ("AND due=0" if old_waiter else "")
+            # Prefer due/unvisited work first; the requested order applies
+            # to the source posts, not the reply IDs within their thread.
+            order = "DESC" if newest and not (revisit or old_waiter) else "ASC"
             return self._connection.execute(
-                """SELECT post_id,completed,upper_id,offset_id FROM comment_threads
-                   WHERE route=? AND due<=? ORDER BY due,post_id LIMIT 1""",
+                f"""SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                    WHERE route=? AND due<=? {filt} ORDER BY due,post_id {order} LIMIT 1""",
                 (route, now),
             ).fetchone()
 

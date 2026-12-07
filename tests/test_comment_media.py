@@ -100,11 +100,11 @@ class Server:
     async def get_messages(self, group, ids):
         raise AssertionError("comment must not use direct group lookup")
 
-    async def iter_messages(self, source, *, limit, reverse=False, min_id=0):
-        assert source is self.src and reverse
-        self.windows.append((limit, reverse, min_id))
-        for msg in sorted(self.posts.values(), key=lambda x: x.id):
-            if msg.id > min_id and limit > 0:
+    async def iter_messages(self, source, *, limit, reverse=False, min_id=0, max_id=0):
+        assert source is self.src
+        self.windows.append((limit, reverse, min_id, max_id))
+        for msg in sorted(self.posts.values(), key=lambda x: x.id, reverse=not reverse):
+            if msg.id > min_id and (not max_id or msg.id < max_id) and limit > 0:
                 yield msg
                 limit -= 1
 
@@ -112,7 +112,7 @@ class Server:
 def source_row(**kw):
     return {"target": "@channel", "peer_id": SOURCE, "enabled": True, "mode": "realtime",
             "include_comments": True, "comments_epoch": "first", "comments_since": T+6,
-            "types": "photo,video,animation", "minutes": 5, **kw}
+            "types": "photo,video,animation", "minutes": 5, "direction": "oldest", **kw}
 
 
 @pytest.fixture
@@ -736,3 +736,175 @@ def test_preview_only_comment_page_advances_then_new_attachment_is_discovered(lo
     server.msgs[12] = message(12, reply=2, kind="video", forward=777)
     assert sum(r.queued for r in drain(server, row)) == 1
     assert pending(local_history, types="video") == [12]
+
+
+def numbered_posts(server, *posts):
+    """Create arbitrary sparse original IDs and one verifiable reply per post."""
+    ids = {}
+    for post in posts:
+        root = len(server.roots) * 10 + 40  # Separate discussion ID space.
+        reply = root + 1
+        server.roots[post] = root
+        server.posts[post] = message(post, peer=SOURCE)
+        server.msgs[root] = message(root, forward=SOURCE, post=post, kind=None)
+        server.msgs[reply] = message(reply, reply=root)
+        server.discussions[post] = NS(messages=[server.msgs[root]], chats=[server.group])
+        ids[post] = reply
+    return ids
+
+
+@pytest.mark.parametrize(("direction", "first"), [("newest", 599), ("oldest", 13)])
+def test_comment_lane_follows_original_order(local_history, direction, first):
+    server = Server()
+    server.posts.clear()
+    ids = numbered_posts(server, 13, 297, 599)
+    row = source_row(direction=direction, types="photo")
+    lane = cm.monitor_rows([row])[1]
+    assert (lane["mode"], lane["direction"]) == ("scheduled", direction)
+    stats = scan(server, row, slice_size=2)
+    assert stats.queued == 1 and stats.more_pending
+    assert pending(local_history, types="photo") == [ids[first]]
+    assert [req.msg_id for req in server.calls if isinstance(req, GetDiscussionMessageRequest)] == [first]
+    assert server.windows == [(2, direction == "oldest", 0, 0)]
+    drain(server, row, slice_size=2)
+    assert set(pending(local_history, types="photo")) == set(ids.values())
+
+
+def test_newest_migrates_old_db_without_losing_existing_thread_or_download(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    path = tmp_path/"shipped.sqlite"
+    server = Server()
+    server.posts.clear()
+    ids = numbered_posts(server, 10, 20, 75, 115, 200)
+    row = source_row(direction="newest", types="photo")
+    lane = cm.monitor_rows([row])[1]
+    route = cm.route_key(lane, "default", SOURCE)
+    state = f"{route}/group/{GROUP}"
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript("""
+            CREATE TABLE comment_discovery(route TEXT PRIMARY KEY, discovered INTEGER NOT NULL);
+            CREATE TABLE comment_threads(route TEXT NOT NULL, post_id INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0, upper_id INTEGER NOT NULL DEFAULT 0,
+                offset_id INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(route,post_id));
+        """)
+        old.execute("INSERT INTO comment_discovery VALUES (?,20)", (state,))
+        old.execute("INSERT INTO comment_threads VALUES(?,10,205,0,0,3800)", (state,))
+        old.execute("INSERT INTO comment_threads VALUES(?,20,0,0,0,0)", (state,))
+        old.commit()
+    monkeypatch.setattr(cm, "DownloadHistory", lambda: DownloadHistory(path))
+    monkeypatch.setattr(cm.time, "time", lambda: 1000)
+    with closing(DownloadHistory(path)) as db:
+        db.mark_saved(GROUP, ids[10], "photo", tmp_path/"already.jpg")
+        assert scan(server, row, slice_size=1).queued == 1
+        assert pending(db, types="photo") == [ids[200]]
+        assert server.windows[-1] == (1, False, 20, 0)
+        current = db.comment_discovery(state)
+        assert (current.discovered, current.historical_before, current.latest) == (20, 200, 200)
+    # Reopen the persisted ledger and finish all incomplete history.
+    drain(server, row, slice_size=1)
+    with closing(DownloadHistory(path)) as db:
+        assert set(pending(db, types="photo")) == set(ids.values()) - {ids[10]}
+        assert db.contains(GROUP, ids[10])
+        assert db.comment_discovery(state).discovered == 200
+        assert db._connection.execute(
+            "SELECT completed,upper_id,offset_id,due FROM comment_threads WHERE route=? AND post_id=10",
+            (state,),
+        ).fetchone() == (205, 0, 0, 3800)
+
+
+def test_direction_change_during_two_gaps_finds_all_sparse_and_new_posts(local_history):
+    server = Server()
+    server.posts.clear()
+    original = numbered_posts(server, 7, 48, 113, 480, 990)
+    row = source_row(direction="newest", types="photo")
+    lane = cm.monitor_rows([row])[1]
+    state = f"{cm.route_key(lane, 'default', SOURCE)}/group/{GROUP}"
+    assert scan(server, row, slice_size=1).queued
+    # Page 990 is committed; the peer deletes it. The exclusive boundary is
+    # still usable, and a wave arriving during this backlog stays separate.
+    del server.posts[990]
+    arrivals = numbered_posts(server, 1001, 1204, 1238)
+    scan(server, row, slice_size=1)  # bounded historical page
+    scan(server, row, slice_size=1)  # newer wave, newest post first
+    assert server.windows[-1] == (1, False, 990, 0)
+    current = local_history.comment_discovery(state)
+    assert (current.historical_before, current.live_upper) == (480, 1238)
+    # Switch direction with both windows still open, restart after every slice,
+    # and switch back. Eventually every pending reply has a real source route.
+    oldest = {**row, "direction": "oldest"}
+    scan(server, oldest, slice_size=1)
+    assert local_history.comment_discovery(state).discovered == 7
+    scan(server, oldest, slice_size=1)
+    assert local_history.comment_discovery(state).latest == 1001
+    drain(server, row, slice_size=2)
+    assert set(pending(local_history, types="photo")) == set(original.values()) | set(arrivals.values())
+    current = local_history.comment_discovery(state)
+    assert (current.discovered, current.historical_before, current.live_upper) == (1238, 0, 0)
+
+
+def test_newest_maximum_message_id_and_short_source_pages(local_history):
+    server = Server()
+    server.posts.clear()
+    upper = cm.MAX_MESSAGE_ID
+    ids = numbered_posts(server, 1, 2000, upper)
+    iter_messages = server.iter_messages
+    async def shortened(*args, **kwargs):
+        # A server may return fewer results than the requested limit.
+        async for msg in iter_messages(*args, **{**kwargs, "limit": 1}):
+            yield msg
+    server.iter_messages = shortened
+    row = source_row(direction="newest", types="photo")
+    drain(server, row)
+    assert set(pending(local_history, types="photo")) == set(ids.values())
+    assert not any(low == upper or before > upper for _, _, low, before in server.windows)
+    assert not scan(server, {**row, "direction": "oldest"}).more_pending
+
+
+def test_newest_fairness_with_continuous_posts_keeps_old_waiters_and_late_replies(local_history, monkeypatch):
+    server = Server()
+    server.posts.clear()
+    clock = [1000]
+    monkeypatch.setattr(cm.time, "time", lambda: clock[0])
+    row = source_row(direction="newest", types="photo")
+    initial = numbered_posts(server, 11, 12, 13, 14, 15)
+    scan(server, row, slice_size=5)
+    scan(server, row, slice_size=5)
+    seen = [req.msg_id for req in server.calls if isinstance(req, GetDiscussionMessageRequest)]
+    assert seen == [15, 14]
+    # Drain the initial page, then introduce an old waiter and a late reply
+    # while registering substantially more posts than one thread page per slice.
+    drain(server, row, slice_size=5)
+    clock[0] += 301
+    old_waiter = numbered_posts(server, 25, 30)[25]
+    server.msgs[2901] = message(2901, reply=server.roots[15])
+    for step in range(28):
+        numbered_posts(server, *range(100 + step * 5, 105 + step * 5))
+        scan(server, row, slice_size=5)
+        clock[0] += 1
+    found = set(pending(local_history, types="photo"))
+    assert old_waiter in found and 2901 in found
+    assert found - set(initial.values()) - {old_waiter, 2901}  # New threads also get a turn.
+
+
+def test_cancelled_discovery_page_does_not_move_either_frontier(local_history):
+    server = Server()
+    server.posts.clear()
+    numbered_posts(server, 21, 30, 72, 100)
+    row = source_row(direction="newest")
+    lane = cm.monitor_rows([row])[1]
+    state = f"{cm.route_key(lane, 'default', SOURCE)}/group/{GROUP}"
+    stop = threading.Event()
+    enumerated = server.iter_messages
+    async def interrupted(*args, **kwargs):
+        async for msg in enumerated(*args, **kwargs):
+            stop.set()
+            yield msg
+    server.iter_messages = interrupted
+    current = local_history.comment_discovery(state)
+    assert scan(server, row, stop_event=stop).scan_paused
+    assert local_history.comment_discovery(state) == current
+    server.iter_messages = enumerated
+    assert scan(server, row, slice_size=1).queued == 1
+    assert local_history.comment_discovery(state).latest == 100
