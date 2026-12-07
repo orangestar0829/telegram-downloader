@@ -29,6 +29,8 @@ from pathlib import Path
 
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
+from tgdl import preview_policy
+from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.account_context import current_account_id
 from tgdl.account_identity import account_identity
@@ -364,7 +366,12 @@ class _App(LinkDownloadUI):
         self._gallery_title = ""
         self._gallery_entity = None
 
-        self.p_no_previews = tk.BooleanVar(value=False)
+        try:
+            skip_previews = preview_policy.load(data_dir())
+        except (OSError, ValueError) as exc:
+            skip_previews = preview_policy.enabled()
+            self._log_startup(f"[下载设置] 无法读取全局链接预览设置：{exc}\n")
+        self.skip_link_previews_var = tk.BooleanVar(value=skip_previews)
         self.p_catalog_only = tk.BooleanVar(value=False)
         self.p_no_bt = tk.BooleanVar(value=False)
         self.p_dry = tk.BooleanVar(value=False)
@@ -1823,6 +1830,8 @@ class _App(LinkDownloadUI):
                         if getattr(message, "date", None) is None:
                             unreadable_reply = True
                             return
+                        if preview_policy.skips(message):
+                            raise preview_policy.PreviewFiltered
                         history.record_readable_message(
                             "default", job.peer_id, job.message_id, token=claim_token,
                         )
@@ -1877,6 +1886,8 @@ class _App(LinkDownloadUI):
                             cooldown = 300
                     except asyncio.CancelledError:
                         raise
+                    except preview_policy.PreviewFiltered:
+                        await finish_file_write(history.discard_filtered_claim, "default", job.peer_id, job.message_id, token=claim_token)
                     except DownloadLeaseLost:
                         print(f"[监控] 下载租约已失效，放弃保存 {job.title}/{job.message_id}")
                     except (FloodWaitError, FloodPremiumWaitError) as exc:
@@ -2771,11 +2782,18 @@ class _App(LinkDownloadUI):
             return
         self._tdln_setup_dialog = TdlnSetupDialog(self, account, path, saved)
 
+    def _save_link_preview_filter(self):
+        try:
+            preview_policy.save(data_dir(), self.skip_link_previews_var.get())
+        except (OSError, ValueError) as exc:
+            self.skip_link_previews_var.set(preview_policy.enabled())
+            self.messagebox.showwarning("全局下载设置", f"设置未生效：{exc}")
+
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
         frame = ttk.Frame(self.root if parent is None else parent)
-        ttk.Label(frame, text="这些设置只应用于当前账号。", foreground="#555").grid(
+        ttk.Label(frame, text="并发、限速和内核设置只应用于当前账号。", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )
         self._tdln_incompatible_widgets = []
@@ -2811,6 +2829,10 @@ class _App(LinkDownloadUI):
         )
         self._tdln_status = ttk.Label(frame, foreground="#555", wraplength=440)
         self._tdln_status.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
+        ttk.Checkbutton(frame, text="跳过链接预览媒体", variable=self.skip_link_previews_var,
+                        command=self._save_link_preview_filter).grid(row=7, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Label(frame, text="所有账号、所有下载入口；勾选后立即保存。", foreground="#555").grid(
+            row=7, column=2, columnspan=2, sticky="w", **pad)
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
@@ -2824,7 +2846,6 @@ class _App(LinkDownloadUI):
         )
         ttk.Label(frame, text="数量上限(可空)").grid(row=1, column=0, sticky="w", **pad)
         ttk.Entry(frame, textvariable=self.p_limit, width=10).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="不下预览", variable=self.p_no_previews).grid(row=2, column=0, sticky="w", **pad)
         ttk.Checkbutton(frame, text="只存清单", variable=self.p_catalog_only).grid(row=2, column=1, sticky="w", **pad)
         ttk.Checkbutton(frame, text="不下磁力/种子", variable=self.p_no_bt).grid(row=2, column=2, sticky="w", **pad)
         ttk.Checkbutton(frame, text="试运行", variable=self.p_dry).grid(row=2, column=3, sticky="w", **pad)
@@ -4062,7 +4083,6 @@ class _App(LinkDownloadUI):
             return
         limit = self.p_limit.get().strip()
         opts = {
-            "no_previews": self.p_no_previews.get(),
             "catalog_only": self.p_catalog_only.get(),
             "no_bt": self.p_no_bt.get(),
             "dry": self.p_dry.get(),
@@ -4076,7 +4096,6 @@ class _App(LinkDownloadUI):
                 limit=int(limit) if limit else None,
                 since=None,
                 until=None,
-                keep_previews=not opts["no_previews"],
                 catalog_only=opts["catalog_only"],
                 download_torrents=not opts["no_bt"],
                 show_sensitive_details=False,

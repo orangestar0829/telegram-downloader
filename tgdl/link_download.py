@@ -5,6 +5,7 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 
+from tgdl import preview_policy
 from tgdl.disk_probe import finish_file_write
 from tgdl.downloader import (DownloadLeaseLost, DownloadStats, _download_with_retry,
                              classify_message, comment_download_folder, monitor_download_folder)
@@ -88,6 +89,11 @@ async def save_link(client, request, *, account, settings, kinds, slots, on_save
                     break
                 checkpoint()
                 seen += 1
+                if preview_policy.skips(item.message):
+                    if single:
+                        return preview_policy.SKIP_REASON
+                    skipped += 1
+                    continue
                 kind = classify_message(item.message)
                 if kind is None or kind not in kinds:
                     if single:
@@ -111,6 +117,8 @@ async def save_link(client, request, *, account, settings, kinds, slots, on_save
                         account=account, settings=settings, slots=slots, on_saved=record_saved,
                         on_progress=on_progress, is_current=is_current, stopping=stopping,
                         on_start=on_start, on_status=on_status, scope=scope)
+                except preview_policy.PreviewFiltered:
+                    result = _Outcome("skip", preview_policy.SKIP_REASON)
                 except LinkedItemUnavailable as exc:
                     if single:
                         raise
@@ -180,6 +188,8 @@ async def _save_item(client, request, item, kind, history, *, account, settings,
     waiting = False
     try:
         while True:
+            if preview_policy.skips(item.message):
+                return _Outcome("skip", preview_policy.SKIP_REASON)
             if stopping() or not is_current():
                 raise asyncio.CancelledError()
             if await finish_file_write(history.contains, *key):

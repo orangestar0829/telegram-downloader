@@ -51,7 +51,7 @@ def test_batch_and_download_settings_are_separate_tabs():
     app.root = object()
     for name in ("type_photo", "type_video", "type_anim", "dl_limit", "media_concurrency_var",
                  "media_retries_var", "chunk_concurrency_var", "media_speed_kib_var",
-                 "monitor_auto_throttle_var", "realtime_extra_slots_var"):
+                 "monitor_auto_throttle_var", "realtime_extra_slots_var", "skip_link_previews_var"):
         setattr(app, name, object())
     app.ttk, batch = widgets()
     app._build_download_tab()
@@ -64,6 +64,8 @@ def test_batch_and_download_settings_are_separate_tabs():
 
     app.ttk, settings = widgets()
     app._build_download_settings_tab()
+    assert any(w.get("text") == "跳过链接预览媒体" and w.get("variable") is app.skip_link_previews_var
+               and w.get("command") == app._save_link_preview_filter for w in settings)
     assert any(w.get("command") == app._apply_media_settings for w in settings)
     assert any(w.get("command") == app._open_tdln_settings for w in settings)
     assert any(w.get("variable") is app.monitor_auto_throttle_var
@@ -95,7 +97,7 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext):
                  "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
                  "p_limit"):
         setattr(app, name, tk.StringVar(root))
-    for name in ("type_photo", "type_video", "type_anim", "p_no_previews",
+    for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var",
                  "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
         setattr(app, name, tk.BooleanVar(root))
     app._build_ui()

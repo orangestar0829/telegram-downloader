@@ -60,6 +60,7 @@ from telethon.tl.types import (
 )
 from tqdm import tqdm
 
+from tgdl import preview_policy
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
@@ -169,7 +170,7 @@ def classify_message(message: Message) -> str | None:
 
 def monitor_media(message: object, types: Set[str]) -> tuple[str, str] | None:
     """Return the same eligible kind and basename for scheduled and push discovery."""
-    if not isinstance(message, Message) or message.date is None:
+    if not isinstance(message, Message) or message.date is None or preview_policy.skips(message):
         return None
     kind = classify_message(message)
     if kind is None or kind not in types:
@@ -1027,7 +1028,8 @@ async def download_channel(
                 if not isinstance(failed_message, Message) or failed_message.date is None:
                     await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
-                failed_kind = classify_message(failed_message)
+                failed_kind = (None if gui_slots is not None and preview_policy.skips(failed_message)
+                               else classify_message(failed_message))
                 if failed_kind not in types:
                     await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
@@ -1079,6 +1081,9 @@ async def download_channel(
             msg_date = message.date if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
             if since is not None and msg_date < since:
                 break
+            if gui_slots is not None and preview_policy.skips(message):
+                stats.skipped += 1
+                continue
             kind = classify_message(message)
             if kind is None or kind not in types:
                 continue
@@ -1268,9 +1273,12 @@ async def _download_one(
     scheduled_tdln_settings=None,
     tdln_batches=None,
     thread_reference: bool = False,
+    preview_admission: preview_policy.Admission | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
+    if preview_admission is not None:
+        preview_admission.check(message)
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
         raise ValueError("Monitor downloads require history, peer, account and claim token")
@@ -1314,6 +1322,8 @@ async def _download_one(
         nonlocal transfer_started
         if transfer_started:
             return
+        if preview_admission is not None:
+            preview_admission.begin(message)
         if realtime_begin is not None and not realtime_begin():
             raise DownloadLeaseLost("Real-time subscription changed before the first media request")
         if has_claim:
@@ -1761,6 +1771,7 @@ async def _download_with_retry(
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
+    preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
     last_progress = None
 
@@ -1813,7 +1824,11 @@ async def _download_with_retry(
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
+                **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
+        except preview_policy.PreviewFiltered:
+            report("已跳过", existing_only=True)
+            raise
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
             raise
@@ -2016,6 +2031,8 @@ async def download_many(
             if gui_slots is not None:
                 key = (peer_id, message.id) if peer_id is not None else None
                 while True:
+                    if preview_policy.skips(message):
+                        raise preview_policy.PreviewFiltered
                     if stop_event is not None and stop_event.is_set():
                         return None
                     # A cooperatively paused monitor can own the SQLite lease
@@ -2058,6 +2075,9 @@ async def download_many(
                 return await transfer_file(manual_link=permit_network)
             # A slot alone cannot fence another app's scan or a late push.
             return await _claimed_manual_file(ledger, account_id, key, stats, transfer_file, permit_network)
+        except preview_policy.PreviewFiltered:
+            stats.skipped += 1
+            return None
         except _ManualDrain:
             return None
         except DownloadLeaseLost:

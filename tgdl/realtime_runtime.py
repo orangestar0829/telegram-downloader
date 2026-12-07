@@ -14,6 +14,7 @@ from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field
 
+from tgdl import preview_policy
 from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import (
     disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
@@ -315,7 +316,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
-    if not ready.valid(push):
+    if preview_policy.skips(push.message) or not ready.valid(push):
         return
     watch = slots.watch_push(account, push.item)
     if watch is None:
@@ -412,6 +413,10 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         elif stats.failed and watch.current():
             await record_push_backoff(path, account, job, 60, current=watch.current,
                                       hold_revision=hold_revision)
+    except preview_policy.PreviewFiltered:
+        # A previously buffered push can still enqueue metadata. The durable
+        # worker will retire it under its own lease, without failure accounting.
+        return
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
         ready.queued.set()

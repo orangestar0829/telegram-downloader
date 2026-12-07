@@ -14,6 +14,7 @@ from telethon.tl.types import (
     MessageMediaWebPage,
 )
 
+from tgdl import preview_policy
 from tgdl.downloader import (
     ALL_TYPES,
     DownloadStats,
@@ -144,7 +145,8 @@ async def parse_channel(
                 preview_title = getattr(web, "title", None) or getattr(web, "site_name", None) or ""
 
             has_link = bool(urls) or isinstance(message.media, MessageMediaWebPage)
-            if keep_previews and has_link and kind in ALL_TYPES:
+            if (keep_previews and has_link and kind in ALL_TYPES
+                    and not (account_id is not None and preview_policy.skips(message))):
                 date_prefix = msg_date.strftime("%Y%m%d")
                 base = f"{date_prefix}_{message.id}"
                 if dry_run:
@@ -166,9 +168,12 @@ async def parse_channel(
                             base,
                             skip_existing=True,
                             stats=preview_stats,
+                            **({"preview_admission": preview_policy.Admission()} if account_id is not None else {}),
                         )
                         if preview_stats.saved > before:
                             stats.previews += 1
+                    except preview_policy.PreviewFiltered:
+                        pass  # Still catalogue URLs, and keep independent direct-link actions.
                     except Exception as exc:
                         stats.failed += 1
                         print(f"preview failed {message.id}: {exc}")
@@ -292,9 +297,11 @@ async def _try_telegram_post(
         else:
             return None
         message = await client.get_messages(entity, ids=msg_id)
-        if not isinstance(message, Message) or classify_message(message) is None:
+        if not isinstance(message, Message) or (account_id is not None and preview_policy.skips(message)):
             return None
         kind = classify_message(message)
+        if kind is None:
+            return None
         dest = folder / ("photos" if kind == "photo" else "videos")
         if account_id is None:
             dest.mkdir(parents=True, exist_ok=True)
@@ -308,6 +315,7 @@ async def _try_telegram_post(
             f"{msg_date.strftime('%Y%m%d')}_{source_id}_tme{download_peer_key(entity, account_id=account_id or 'default')}_{msg_id}",
             skip_existing=True,
             stats=stats,
+            **({"preview_admission": preview_policy.Admission()} if account_id is not None else {}),
         )
         if stats.saved:
             return f"telegram-post:{msg_id}"

@@ -1306,6 +1306,21 @@ class DownloadHistory:
                 ).fetchone()
             return int(row[0])
 
+    def discard_filtered_claim(self, account: str, peer: int, mid: int, *, token: str) -> bool:
+        """Retire pending work only for the caller's live claim; do not record a download.
+
+        All desktop routes share the global filter. Routes for this same physical
+        message disappear with the pending row; a later explicit link can reclaim it.
+        Existing account cooldowns, saved files and publication intents are untouched.
+        """
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self._release_claim_locked(account, peer, mid, token, time.time()):
+                return False
+            self._connection.execute("DELETE FROM pending_media WHERE peer_id=? AND message_id=?", (peer, mid))
+            self._connection.execute("DELETE FROM scan_failures WHERE peer_id=? AND message_id=?", (peer, mid))
+            return True
+
     def remove_pending(self, peer_id: int, message_id: int, *,
                        now: float | None = None) -> None:
         with self._lock, self._connection:

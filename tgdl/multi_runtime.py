@@ -17,6 +17,8 @@ from typing import Any
 
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
+from tgdl import preview_policy
+from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import Account, AccountRegistry
 from tgdl import comment_media
 from tgdl.account_context import current_account_id
@@ -383,6 +385,8 @@ class AccountMonitorRuntime:
             if getattr(message, "date", None) is None:
                 unreadable_reply = True
                 return
+            if preview_policy.skips(message):
+                raise preview_policy.PreviewFiltered
             history.record_readable_message(self.account.id, peer, mid, token=claim_token)
             kind = classify_message(message)
             enabled_kinds = {value.strip() for value in item.get("types", "photo,video").split(",")
@@ -441,6 +445,8 @@ class AccountMonitorRuntime:
                 cooldown = 300
         except asyncio.CancelledError:
             raise
+        except preview_policy.PreviewFiltered:
+            await finish_file_write(history.discard_filtered_claim, self.account.id, peer, mid, token=claim_token)
         except DownloadLeaseLost:
             self.log(f"[下载跳过] 下载租约已失效，放弃保存 {job.title}/{mid}")
         except UnsupportedSharedMonitorPeer as exc:

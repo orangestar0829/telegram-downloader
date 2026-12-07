@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
 
+from tgdl import preview_policy
 from tgdl.history import DownloadHistory
 from tgdl.disk_probe import ensure_directory
 from tgdl.slots import SlotCoordinator
@@ -75,6 +76,8 @@ async def list_media(
         scanned += 1
         if scanned > scan_cap:
             break
+        if preview_policy.skips(message):
+            continue
         kind = classify_message(message)
         if kind is None:
             continue
