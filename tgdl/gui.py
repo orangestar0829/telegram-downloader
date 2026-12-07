@@ -847,10 +847,10 @@ class _App(LinkDownloadUI):
         self.monitor_comments = tk.BooleanVar(value=False)
 
         def update_scan_controls(*_):
-            realtime = self._monitor_form_mode() == REALTIME
+            realtime_only = self._monitor_form_mode() == REALTIME and not self.monitor_comments.get()
             for entry in (minutes_entry, priority_entry, batch_entry):
-                entry.configure(state="disabled" if realtime and not self.monitor_comments.get() else "normal")
-            direction_choice.configure(state="disabled" if realtime else "readonly")
+                entry.configure(state="disabled" if realtime_only else "normal")
+            direction_choice.configure(state="disabled" if realtime_only else "readonly")
 
         self.monitor_mode_var.trace_add("write", update_scan_controls)
         self.monitor_comments.trace_add("write", update_scan_controls)
@@ -1084,6 +1084,7 @@ class _App(LinkDownloadUI):
         for index, item in enumerate(monitors):
             mode = item.get("mode", SCHEDULED)
             realtime = mode == REALTIME
+            realtime_only = realtime and not item.get("include_comments")
             due = due_map.get(item["target"])
             next_time = (
                 time.strftime("%H:%M:%S", time.localtime(due))
@@ -1093,10 +1094,10 @@ class _App(LinkDownloadUI):
                 item.get("name") or "（待获取）", item["target"],
                 self._monitor_types_label(item.get("types", "photo,video"))
                 + ("（含评论）" if item.get("include_comments") else ""),
-                "-" if realtime and not item.get("include_comments") else item["minutes"],
-                "-" if realtime and not item.get("include_comments") else item.get("priority", 0),
-                "-" if realtime and not item.get("include_comments") else item.get("batch_size", 100),
-                "-" if realtime else ("旧→新" if item.get("direction") == "oldest" else "新→旧"),
+                "-" if realtime_only else item["minutes"],
+                "-" if realtime_only else item.get("priority", 0),
+                "-" if realtime_only else item.get("batch_size", 100),
+                "-" if realtime_only else ("旧→新" if item.get("direction") == "oldest" else "新→旧"),
                 monitor_enabled_label(item, account_id, slots), next_time, MONITOR_MODE_LABELS[mode],
             )
             iid = str(index)
