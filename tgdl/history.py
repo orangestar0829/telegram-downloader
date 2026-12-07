@@ -212,6 +212,16 @@ class DownloadHistory:
             pending_columns = {
                 row[1] for row in self._connection.execute("PRAGMA table_info(pending_media)")
             }
+            if "comment_only" not in pending_columns:
+                # Older comment previews did not record independent direct discovery.
+                # Keep routed entries on the authorized post path until seen directly.
+                self._connection.execute(
+                    "ALTER TABLE pending_media ADD COLUMN comment_only INTEGER NOT NULL DEFAULT 0"
+                )
+                self._connection.execute(
+                    """UPDATE pending_media SET comment_only=1
+                       WHERE (peer_id,message_id) IN (SELECT peer_id,message_id FROM comment_routes)"""
+                )
             if "realtime" not in pending_columns:
                 self._connection.execute(
                     "ALTER TABLE pending_media ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0"
@@ -388,20 +398,29 @@ class DownloadHistory:
                     media_types=excluded.media_types""", vals,
             )
 
-    def _enqueue(self, item: PendingMedia) -> int:
+    def _enqueue(self, item: PendingMedia, *, comment_only: bool = False) -> int:
         cursor = self._connection.execute(
             """INSERT OR IGNORE INTO pending_media
-               (peer_id, message_id, target, title, kind, base)
-               SELECT ?, ?, ?, ?, ?, ?
+               (peer_id, message_id, target, title, kind, base, comment_only)
+               SELECT ?, ?, ?, ?, ?, ?, ?
                WHERE NOT EXISTS (
                    SELECT 1 FROM downloaded_media
                    WHERE peer_id=? AND message_id=?
                )""",
             (item.peer_id, item.message_id, item.target, item.title,
-             item.kind, item.base, item.peer_id, item.message_id),
+             item.kind, item.base, int(comment_only), item.peer_id, item.message_id),
         )
         if cursor.rowcount or item.peer_id <= 0 or item.target == f"-{item.peer_id}":
             return cursor.rowcount
+
+        if not comment_only:
+            # A scan or genuine push independently observed the group message.
+            # Preserve its verified post route as well as allowing direct group work.
+            self._connection.execute(
+                """UPDATE pending_media SET comment_only=0,target=?,title=?,kind=?,base=?
+                   WHERE peer_id=? AND message_id=? AND comment_only=1""",
+                (item.target, item.title, item.kind, item.base, item.peer_id, item.message_id),
+            )
 
         # An untyped legacy basic-group row can occupy the positive key of
         # a Channel with the same raw ID. Archive specifically identifiable
@@ -415,9 +434,9 @@ class DownloadHistory:
         )
         if archived.rowcount:
             self._connection.execute(
-                """UPDATE pending_media SET target=?,title=?,kind=?,base=?
+                """UPDATE pending_media SET target=?,title=?,kind=?,base=?,comment_only=?
                    WHERE peer_id=? AND message_id=?""",
-                (item.target, item.title, item.kind, item.base, item.peer_id, item.message_id),
+                (item.target, item.title, item.kind, item.base, int(comment_only), item.peer_id, item.message_id),
             )
         return archived.rowcount
 
@@ -458,7 +477,7 @@ class DownloadHistory:
                             *, state: str, completed: int, upper: int, offset: int, due: float) -> int:
         """Advance a single thread only with its durable, routed pending items."""
         with self._lock, self._connection:
-            queued = sum(self._enqueue(item) for item in items)
+            queued = sum(self._enqueue(item, comment_only=True) for item in items)
             self._connection.executemany(
                 """INSERT INTO comment_routes(peer_id,message_id,route,post_id)
                    SELECT peer_id,message_id,?,? FROM pending_media
@@ -493,7 +512,7 @@ class DownloadHistory:
         pending downloads survive restarts even though the cursor advanced.
         """
         with self._lock, self._connection:
-            queued = sum(self._enqueue(item) for item in items)
+            queued = sum(self._enqueue(item, comment_only=comment_route is not None) for item in items)
             if comment_route is not None:
                 self._connection.executemany(
                     """INSERT OR IGNORE INTO comment_routes(peer_id,message_id,route)
@@ -575,7 +594,7 @@ class DownloadHistory:
             if promote_before is not None and kinds:
                 self._connection.execute(
                     """UPDATE pending_media SET realtime=1
-                       WHERE peer_id=? AND message_id<=? AND realtime=0
+                       WHERE peer_id=? AND message_id<=? AND realtime=0 AND comment_only=0
                        AND NOT (peer_id>0 AND target=('-'||peer_id))
                        AND (kind='' OR instr(','||?||',', ','||kind||',')>0)
                        AND NOT EXISTS (SELECT 1 FROM downloaded_media d
@@ -642,7 +661,7 @@ class DownloadHistory:
             with self._lock:
                 return [PendingMedia(*row) for row in self._connection.execute(
                     f"""SELECT peer_id, message_id, target, title, kind, base
-                       FROM pending_media WHERE target=? AND (? IS NULL OR realtime=?)
+                       FROM pending_media WHERE target=? AND comment_only=0 AND (? IS NULL OR realtime=?)
                        ORDER BY {order} LIMIT ?""",
                     (target, realtime, realtime, limit),
                 )]
@@ -656,7 +675,7 @@ class DownloadHistory:
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.target=?
+                   FROM pending_media p WHERE p.target=? AND p.comment_only=0
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -691,7 +710,7 @@ class DownloadHistory:
             return []
         route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
                            WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
-                        if comment_route is not None else "")
+                        if comment_route is not None else "AND p.comment_only=0")
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base

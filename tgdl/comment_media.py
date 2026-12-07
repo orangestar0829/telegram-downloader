@@ -10,11 +10,13 @@ from telethon.errors import (
 )
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
-from telethon.tl.types import Channel, PeerChannel
+from telethon.tl.types import Channel, Message, MessageEmpty, MessageService, PeerChannel
 
 from tgdl.downloader import DownloadStats, monitor_media
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.realtime import resolve_realtime_peer
+from tgdl.link_thread import thread_member
+from tgdl.message_links import MAX_MESSAGE_ID, LinkedItemUnavailable, _read_reply
 
 
 class _InvalidCommentThread(ValueError):
@@ -25,6 +27,7 @@ _UNREADABLE_THREAD_ERRORS = (
     ChannelPrivateError, MessageIdInvalidError, MsgIdInvalidError,
 )
 _DEFER_THREAD_ERRORS = (*_UNREADABLE_THREAD_ERRORS, _InvalidCommentThread)
+_MISSING_REPLY_ERRORS = (*_UNREADABLE_THREAD_ERRORS, LinkedItemUnavailable)
 
 
 def monitor_rows(rows, bindings=None):
@@ -84,7 +87,8 @@ async def resolve_thread(client, source, group_id, post):
         return None
     discussion = await client(GetDiscussionMessageRequest(source, post))
     roots = [m for m in discussion.messages
-             if channel_id(getattr(m, "peer_id", None)) == group_id
+             if isinstance(m, Message) and m.date is not None and 0 < m.id <= MAX_MESSAGE_ID
+             and channel_id(getattr(m, "peer_id", None)) == group_id
              and getattr(getattr(m, "fwd_from", None), "channel_post", None) == post
              and channel_id(getattr(getattr(m, "fwd_from", None), "from_id", None)) == source.id]
     if not roots:
@@ -95,7 +99,9 @@ async def resolve_thread(client, source, group_id, post):
                   and c.id == group_id and c.megagroup), None)
     if group is None:
         raise _InvalidCommentThread("原帖评论线程缺少关联讨论组")
-    if getattr(group, "noforwards", False):
+    if (getattr(roots[0], "noforwards", False) or
+        any(getattr(c, "noforwards", False) for c in discussion.chats
+            if isinstance(c, Channel) and c.id in (source.id, group_id))):
         return None
     return group, roots[0].id
 
@@ -114,17 +120,9 @@ async def transfer_comment(client, history, item, account_id, expected_group, mi
         group, root = thread
         if mid <= root:
             return source, None
-        # Telegram applies min_id/max_id after slicing: start just above the queued reply.
-        result = await client(GetRepliesRequest(
-            group, root, offset_id=mid + 1, offset_date=None, add_offset=0,
-            limit=1, max_id=mid + 1, min_id=mid - 1, hash=0,
-        ))
-    except _UNREADABLE_THREAD_ERRORS:
-        # An invalid handoff is retryable, not evidence that the reply is unreadable.
+        msg = await _read_reply(client, source, group, root, mid)
+    except _MISSING_REPLY_ERRORS:
         return source, None
-    msg = next((m for m in result.messages if m.id == mid
-                and channel_id(getattr(m, "peer_id", None)) == group_id
-                and not getattr(m, "noforwards", False)), None)
     return source, msg
 
 
@@ -179,11 +177,14 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
                     group, root_id = root
                     limit = min(slice_size, match_limit)
                     response = await client(GetRepliesRequest(
-                        group, root_id, offset, None, 0, limit, upper + 1 if upper else 0,
+                        group, root_id, offset, None, 0, limit, upper + 1 if 0 < upper < MAX_MESSAGE_ID else 0,
                         completed, 0,
                     ))
                     if interrupted():
                         return paused()
+                    if any(getattr(c, "noforwards", False) for c in getattr(response, "chats", ())
+                           if isinstance(c, Channel) and c.id in (source.id, group_id)):
+                        raise _InvalidCommentThread("评论来源已开启内容保护")
                     rows = sorted(response.messages, key=lambda msg: msg.id, reverse=True)
                     if any((offset and msg.id >= offset) or msg.id <= completed
                            or (upper and msg.id > upper) for msg in rows):
@@ -192,8 +193,14 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
                     seen = []
                     for msg in rows:
                         stats.scanned_messages += 1
-                        if (msg.id <= root_id or channel_id(getattr(msg, "peer_id", None)) != group_id
-                                or getattr(msg, "noforwards", False)):
+                        if isinstance(msg, (MessageEmpty, MessageService)):
+                            peer = getattr(msg, "peer_id", None)
+                            if peer is not None and channel_id(peer) != group_id:
+                                raise _InvalidCommentThread("评论分页返回了其他会话")
+                            continue
+                        if not thread_member(msg, group_id, root_id):
+                            raise _InvalidCommentThread("无法验证分页消息属于原帖评论区")
+                        if getattr(msg, "noforwards", False):
                             continue
                         media = monitor_media(msg, types)
                         if not media:

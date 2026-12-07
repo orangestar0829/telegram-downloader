@@ -26,7 +26,7 @@ from tgdl.client import build_client, validate_login_phone
 from tgdl.config import load_settings, parse_monitor_auto_throttle, read_env_values
 from tgdl.downloader import (
     DownloadLeaseLost, DownloadStats, _download_with_retry, classify_message, history_peer_id,
-    monitor_download_folder, recheck_missing_media, require_shared_monitor_peer, resolve_channel,
+    comment_download_folder, monitor_download_folder, recheck_missing_media, require_shared_monitor_peer, resolve_channel,
     scan_monitor_slice,
     UnsupportedSharedMonitorPeer,
 )
@@ -393,9 +393,9 @@ class AccountMonitorRuntime:
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
                 account_id=self.account.id,
             )
-            if is_comment:
-                channel_folder = channel_folder / "评论" / str(peer)
-            folder = channel_folder / ("photos" if kind == "photo" else "videos")
+            leaf = "photos" if kind == "photo" else "videos"
+            folder = (await comment_download_folder(channel_folder, peer, leaf)
+                      if is_comment else channel_folder / leaf)
             stats = DownloadStats()
             flow = MonitorFlow(
                 pause=pause if pause is not None else MonitorPause(),

@@ -295,13 +295,18 @@ def test_saved_ui_switch_is_additive_per_enrollment(tmp_path, monkeypatch):
     assert not monitor.next_due_channel(cm.monitor_rows([source_row(enabled=False)]), {}, 0, 0)
 
 
-def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_tdln", [False, True])
+def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_path, monkeypatch, with_tdln):
     from tests.test_monitor_worker import create_app
     from tgdl import downloader, gui
     from pathlib import Path
 
     app, dbpath = create_app(tmp_path, monkeypatch)
     server, row = Server(), source_row(mode="scheduled", types="photo")
+    async def session(_settings):
+        return ((11, 22), "primary") if with_tdln else None
+
+    monkeypatch.setattr(gui, "session_key", session)
     primary = message(6, peer=SOURCE)
     app.client = server
     app._monitored = [row]
@@ -328,8 +333,10 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
         async def download(_client, msg, folder, base, stats, *, history, peer_id, **kw):
             seen.append((peer_id, msg.id))
             if peer_id == GROUP:
+                assert "scheduled_tdln_settings" not in kw and callable(kw["refresh_message"])
                 assert folder.parent.name == str(GROUP) and folder.parent.parent.name == "评论"
             else:
+                assert ("scheduled_tdln_settings" in kw) == with_tdln and "refresh_message" not in kw
                 assert "评论" not in folder.parts
             assert history.mark_claim_saved(kw["account_id"], peer_id, msg.id, "photo", Path(base),
                                            token=kw["claim_token"])
@@ -345,7 +352,8 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
         db.close()
 
 
-def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_tdln", [False, True])
+def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkeypatch, with_tdln):
     from pathlib import Path
     from tests.test_multi_runtime import create_runtime
     from tgdl import multi_runtime
@@ -357,12 +365,17 @@ def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkey
     runtime = create_runtime(registry, "other", "@channel", True)
     row = source_row(types="photo", realtime_epoch="live")
     monitor.save_channels([row], registry.monitor_path("other"))
+    async def session(_settings):
+        return ((11, 22), "secondary") if with_tdln else None
+
+    monkeypatch.setattr(multi_runtime, "session_key", session)
     server = runtime.client = Server()
     path = registry.root / "tgdl_download_history.sqlite3"
     monkeypatch.setattr(cm, "DownloadHistory", lambda: DownloadHistory(path))
     seen = []
     async def download(client, msg, folder, base, stats, *, history, peer_id, **kw):
         assert client is server and kw["account_id"] == "other"
+        assert "scheduled_tdln_settings" not in kw and callable(kw["refresh_message"])
         seen.append((peer_id, msg.id))
         assert history.mark_claim_saved("other", peer_id, msg.id, "photo", Path(base),
                                        token=kw["claim_token"])
@@ -471,3 +484,112 @@ def test_private_or_protected_reply_is_not_dispatched(local_history):
     server.private_roots.clear()
     server.msgs[6].noforwards = True
     assert load() is None
+
+
+def test_comment_provenance_survives_restart_then_direct_observation(local_history):
+    from contextlib import closing
+    from telethon import utils
+
+    server, row = Server(), source_row()
+    drain(server, row)
+    with closing(DownloadHistory(local_history.path)) as db:
+        target = str(utils.get_peer_id(server.group))
+        assert not db.pending_for_peer(GROUP, account_id="default")
+        assert not db.pending_for_target(target, account_id="other")
+        assert pending(db) == [8, 7, 6]
+        db.start_realtime("other", GROUP, "test", 1, promote_before=8, kinds=frozenset({"photo", "video"}))
+        assert not db.pending_for_peer(GROUP, account_id="other", realtime=True)
+
+        # The same message is observed through independent group scan and push routes.
+        direct = PendingMedia(GROUP, 6, "@group", "Discussion", "photo", "direct")
+        db.commit_scan_batch(GROUP, [direct], completed=6, upper=0, cursor=0,
+                             direction="oldest", media_types="photo")
+        assert db.pending_for_target("@group", account_id="other") == [direct]
+        db.commit_realtime("other", GROUP, "test", 7, [
+            PendingMedia(GROUP, 7, "@group", "Discussion", "video", "7"),
+        ])
+        assert [j.message_id for j in db.pending_for_peer(GROUP, account_id="other", realtime=True)] == [7]
+        assert pending(db) == [8, 7, 6]
+        # An explicit authorized link and automatic monitoring share just one claim.
+        token = db.try_claim("other", GROUP, 6, manual_link=True)
+        assert token and not db.try_claim("default", GROUP, 6)
+        assert db.mark_claim_saved("other", GROUP, 6, "photo", "linked.jpg", token=token)
+        assert 6 not in pending(db) and not db.pending_for_target("@group", account_id="default",
+                                                                 kinds={"photo"})
+
+
+def test_comment_provenance_migrates_existing_queue(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "old.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE pending_media(peer_id INTEGER, message_id INTEGER, target TEXT, title TEXT,
+                kind TEXT, base TEXT, PRIMARY KEY(peer_id,message_id));
+            CREATE TABLE comment_routes(peer_id INTEGER,message_id INTEGER,route TEXT,post_id INTEGER,
+                PRIMARY KEY(peer_id,message_id,route));
+            INSERT INTO pending_media VALUES(222,6,'@group','S','photo','6'),(222,10,'@group','D','video','10');
+            INSERT INTO comment_routes VALUES(222,6,'existing',888);
+        """)
+    with closing(DownloadHistory(path)) as db:
+        assert [j.message_id for j in db.pending_for_peer(GROUP, account_id="other")] == [10]
+        assert [j.message_id for j in db.pending_for_peer(GROUP, account_id="default",
+                                                          comment_route="existing")] == [6]
+        assert db.pending_count() == 2
+
+
+def test_comments_never_take_tdln_turn_when_same_key_has_two_routes():
+    from tgdl.slots import SlotCoordinator, make_plan
+    from tgdl.tdln_turns import TdlnChannelTurns
+    session = ((11, 22), "test")
+    slots = SlotCoordinator()
+    slots.configure(make_plan([("other", 2, []), ("default", 2, [])]))
+    assert slots.acquire("other", 2, file_key=(999, 2), scheduled_monitor=True,
+                         tdln_session=session, tdln_group=object())
+    job = PendingMedia(GROUP, 6, "@group", "Discussion", "photo", "6")
+    direct = {"target": "@group"}
+    comment = {"comment_parent": "@source"}
+    history = NS(is_media_alternate=lambda *_: False)
+    for first, second in [(comment, direct), (direct, comment)]:
+        assert TdlnChannelTurns().candidates(
+            [(first, [job]), (second, [job])], slots, object(), session, history, set(),
+        ) == [(comment, job)]
+
+
+@pytest.mark.parametrize("component", ["评论", "222", "photos"])
+def test_comment_path_refuses_windows_reparse_at_each_level(tmp_path, monkeypatch, component):
+    import stat
+    from pathlib import Path
+    from tgdl.downloader import comment_download_folder
+    from tgdl.errors import TGDLInputError
+
+    path = tmp_path / "评论" / "222" / "photos"
+    path.mkdir(parents=True)
+    assert asyncio.run(comment_download_folder(tmp_path, GROUP, "photos")) == path
+    junction = next(p for p in (path, *path.parents) if p.name == component)
+    original = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda p: (
+        NS(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if p == junction else original(p)
+    ))
+    with pytest.raises(TGDLInputError, match="目录联接"):
+        asyncio.run(comment_download_folder(tmp_path, GROUP, "photos"))
+
+
+def test_foreign_thread_reply_is_neither_queued_nor_refreshed(local_history):
+    from tgdl.errors import TGDLInputError
+    server, row = Server(), source_row()
+    server.reply_pages[2] = [message(6, reply=3)]
+    drain(server, row)
+    assert pending(local_history) == []
+
+    server.reply_pages.clear()
+    valid = PendingMedia(GROUP, 6, "@group", "Source", "photo", "6")
+    lane = cm.monitor_rows([row])[1]
+    lane["source_peer"] = SOURCE
+    route = cm.route_key(lane, "default", SOURCE)
+    local_history.commit_comment_page(route, 888, [valid], state="test", completed=6, upper=0, offset=0, due=0)
+    server.reply_pages[2] = [message(6, reply=3)]
+    with pytest.raises(TGDLInputError, match="原帖"):
+        asyncio.run(cm.transfer_comment(server, local_history, lane, "default", GROUP, 6))

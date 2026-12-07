@@ -5,26 +5,16 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 
-from tgdl.disk_probe import finish_file_write, read_disk
+from tgdl.disk_probe import finish_file_write
 from tgdl.downloader import (DownloadLeaseLost, DownloadStats, _download_with_retry,
-                             classify_message, monitor_download_folder)
+                             classify_message, comment_download_folder, monitor_download_folder)
 from tgdl.errors import TGDLInputError
 from tgdl.history import DownloadHistory
 from tgdl.message_links import LinkedItemUnavailable, LinkRequest, MessageLink, resolve_link
 from tgdl.link_album import iter_album
 from tgdl.link_thread import iter_thread
-from tgdl.temp_cleanup import is_link_or_reparse_point
 
 _CLAIM_RENEW_SECONDS = 30
-
-
-def _comment_folder(channel, group, leaf):
-    location = channel
-    for part in ("评论", str(group), leaf):
-        location = location / part
-        if is_link_or_reparse_point(location):
-            raise TGDLInputError("评论目录包含链接或目录联接，请更换保存位置")
-    return location
 
 
 @asynccontextmanager
@@ -243,7 +233,7 @@ async def _save_item(client, request, item, kind, history, *, account, settings,
             folder = await monitor_download_folder(settings.download_dir, title, item.channel,
                                                    account_id=account)
             leaf = "photos" if kind == "photo" else "videos"
-            dest = (await read_disk(_comment_folder, folder, item.peer, leaf, path=folder)
+            dest = (await comment_download_folder(folder, item.peer, leaf)
                     if item.comment else folder / leaf)
             if not is_current() or stopping():
                 raise asyncio.CancelledError()

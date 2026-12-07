@@ -1673,7 +1673,7 @@ class _App(LinkDownloadUI):
     async def _monitor_download_dispatch(self, concurrency: int, retries: int, chunks: int):
         """Consume durable media jobs independently from the channel scanner."""
         from tgdl.downloader import (
-            DownloadLeaseLost, DownloadStats, _download_with_retry, monitor_download_folder,
+            DownloadLeaseLost, DownloadStats, _download_with_retry, comment_download_folder, monitor_download_folder,
             recheck_missing_media,
         )
         from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
@@ -1833,9 +1833,9 @@ class _App(LinkDownloadUI):
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
                         )
-                        if is_comment:
-                            channel_folder = channel_folder / "评论" / str(job.peer_id)
-                        folder = channel_folder / ("photos" if kind == "photo" else "videos")
+                        leaf = "photos" if kind == "photo" else "videos"
+                        folder = (await comment_download_folder(channel_folder, job.peer_id, leaf)
+                                  if is_comment else channel_folder / leaf)
                         async def refresh_comment():
                             return (await resolve_comment())[1]
                         stats = DownloadStats()

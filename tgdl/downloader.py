@@ -67,7 +67,7 @@ from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaTransferFailure, exhausted_request, monitor_media_requests,
 )
 from tgdl.cache_budget import optional_staging_reservation
-from tgdl.errors import ChannelAccessError
+from tgdl.errors import ChannelAccessError, TGDLInputError
 from tgdl.disk_probe import ensure_directory, finish_file_write, ledger_step, read_disk, read_ssd, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
@@ -541,6 +541,19 @@ async def monitor_download_folder(root: Path, title: str, entity: object, *,
         lambda: peer_download_folder(root, title, entity, account_id=account_id),
         root=root, key=("bind", peer_key),
     )
+
+
+def _comment_folder(channel, group, leaf):
+    location = channel
+    for part in ("评论", str(group), leaf):
+        location = location / part
+        if is_link_or_reparse_point(location):
+            raise TGDLInputError("评论目录包含链接或目录联接，请更换保存位置")
+    return location
+
+
+async def comment_download_folder(channel, group, leaf):
+    return await read_disk(_comment_folder, channel, group, leaf, path=channel)
 
 
 async def manual_download_folder(root, title, entity, *, account_id=None, dry_run=False):

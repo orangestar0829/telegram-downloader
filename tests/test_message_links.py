@@ -12,7 +12,8 @@ from telethon.tl.types import (Channel, Document, Message, MessageFwdHeader, Mes
 
 from tgdl.errors import TGDLInputError
 from tgdl.history import DownloadHistory
-from tgdl.link_download import _comment_folder, save_link
+from tgdl.downloader import _comment_folder
+from tgdl.link_download import save_link
 from tgdl.message_links import MAX_MESSAGE_ID, LinkRequest, parse_message_link, resolve_link
 from tgdl.slots import SlotCoordinator, make_plan
 
