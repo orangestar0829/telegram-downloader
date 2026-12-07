@@ -481,6 +481,7 @@ class AccountMonitorRuntime:
             if retry_reason:
                 retry = history.finish_media_timeout(
                     self.account.id, peer, mid, token=claim_token, cooldown=server_wait,
+                    downloaded=stats.attempt_bytes, variant=stats.media_variant_key,
                 )
                 if retry is not None:
                     self.log(f"[{retry_reason}] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")

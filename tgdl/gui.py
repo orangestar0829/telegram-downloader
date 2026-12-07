@@ -1892,7 +1892,8 @@ class _App(LinkDownloadUI):
                         if retry_reason:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
-                                cooldown=server_wait,
+                                cooldown=server_wait, downloaded=stats.attempt_bytes,
+                                variant=stats.media_variant_key,
                             )
                             if retry is not None:
                                 print(f"[{retry_reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")

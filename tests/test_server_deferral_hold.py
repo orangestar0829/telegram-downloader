@@ -101,9 +101,10 @@ def test_proven_non_rate_failure_breaks_streak_but_keeps_high_water(tmp_path):
         assert defer(history, "a", 121, 20) == ServerDeferral(2, False)
         token = history.try_claim("a", *key(), now=181)
         assert token and history.begin_media_transfer("a", *key(), token=token, now=181)
-        result = history.finish_media_timeout("a", *key(), token=token, now=181)
+        result = history.finish_media_timeout("a", *key(), token=token, now=181,
+                                              downloaded=30, variant="video-a")
         assert result is not None and result.rounds == 1
-        assert defer(history, "a", 3781, 19) == ServerDeferral(1, False)
+        assert defer(history, "a", 3781, 25) == ServerDeferral(1, False)
         assert not history.stopped_media_downloads()
 
 

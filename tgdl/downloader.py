@@ -1542,8 +1542,8 @@ async def _download_one(
                             lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
                             live_progress=tdln_progress if on_progress is not None else None,
                         )
-                    except (FloodWaitError, FloodPremiumWaitError) as exc:
-                        if track_deferral and _is_media_server_wait(exc):
+                    except (FloodWaitError, FloodPremiumWaitError, MediaTransferFailure) as exc:
+                        if track_deferral and (isinstance(exc, MediaTransferFailure) or _is_media_server_wait(exc)):
                             # Use verified disk checkpoint evidence, independent
                             # of the best-effort UI samples emitted by the child.
                             written = await tdln.deferral_bytes()

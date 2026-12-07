@@ -977,8 +977,8 @@ class DownloadHistory:
             return True
 
     def finish_media_timeout(self, account_id: str, peer_id: int, message_id: int, *,
-                             token: str, cooldown: float = 0,
-                             now: float | None = None) -> MediaRetry | None:
+                             token: str, cooldown: float = 0, downloaded: int = 0,
+                             variant: str | None = None, now: float | None = None) -> MediaRetry | None:
         """Count the timeout and retain this account's server wait in one transaction."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -986,6 +986,20 @@ class DownloadHistory:
             if not self._release_claim_locked(account_id, peer_id, message_id, token, now):
                 return None
             self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
+            if downloaded > 0 and self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?", (peer_id, message_id),
+            ).fetchone():
+                self._connection.execute(
+                    """INSERT INTO media_server_deferrals VALUES(?,?,0,?,?,0)
+                       ON CONFLICT(peer_id,message_id) DO UPDATE SET
+                           high_water=CASE
+                               WHEN excluded.variant<>media_server_deferrals.variant THEN excluded.high_water
+                               ELSE MAX(media_server_deferrals.high_water,excluded.high_water)
+                           END,
+                           variant=COALESCE(excluded.variant, media_server_deferrals.variant)
+                       WHERE media_server_deferrals.stopped=0""",
+                    (peer_id, message_id, downloaded, variant),
+                )
             return self._record_media_timeout_locked(account_id, peer_id, message_id, now, token=token)
 
     def _record_media_timeout_locked(self, account: str, peer: int, mid: int, now: float,
