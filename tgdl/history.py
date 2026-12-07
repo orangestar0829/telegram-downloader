@@ -526,13 +526,20 @@ class DownloadHistory:
     def due_comment_thread(self, route: str, now: float, *,
                            newest: bool = False, revisit: bool = False, old_waiter: bool = False):
         with self._lock:
+            if newest and not (revisit or old_waiter):
+                # The ascending due index can seek one due group in reverse
+                # post order. Direct ORDER BY due, post DESC sorts the whole
+                # first group, usually the largest (all untouched threads).
+                return self._connection.execute(
+                    """SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                       WHERE route=? AND due=(SELECT min(due) FROM comment_threads WHERE route=? AND due<=?)
+                       ORDER BY post_id DESC LIMIT 1""",
+                    (route, route, now),
+                ).fetchone()
             filt = "AND due>0" if revisit else ("AND due=0" if old_waiter else "")
-            # Prefer due/unvisited work first; the requested order applies
-            # to the source posts, not the reply IDs within their thread.
-            order = "DESC" if newest and not (revisit or old_waiter) else "ASC"
             return self._connection.execute(
                 f"""SELECT post_id,completed,upper_id,offset_id FROM comment_threads
-                    WHERE route=? AND due<=? {filt} ORDER BY due,post_id {order} LIMIT 1""",
+                    WHERE route=? AND due<=? {filt} ORDER BY due,post_id LIMIT 1""",
                 (route, now),
             ).fetchone()
 
