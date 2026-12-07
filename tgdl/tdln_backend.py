@@ -246,16 +246,6 @@ async def run_media_command(*args, **kwargs):
         raise TdlnTransferFailure(str(exc)) from exc
 
 
-async def _recheck_transferred_message(client, peer, mid):
-    try:
-        return await client.get_messages(peer, ids=mid)
-    except (FloodWaitError, FloodPremiumWaitError) as exc:
-        # The subprocess finished; this service wait came from a metadata RPC.
-        # Preserve the public wait type and its original cooldown.
-        exc.tgdl_tdln_recheck_wait = True
-        raise
-
-
 def _same_output(path: object, expected: Path) -> bool:
     if not isinstance(path, str) or not Path(path).is_absolute():
         return False
@@ -487,7 +477,7 @@ class TdlnMedia:
                 verified_sample, path=database,
                 dedupe=("tdln-deferral-bytes", self.settings.tdln_namespace, self.payload, self.variant),
             ), 0.2)
-        except (OSError, sqlite3.Error, TimeoutError):
+        except (OSError, sqlite3.Error, asyncio.TimeoutError):
             return None
         return sample.written if sample is not None else None
 
@@ -521,15 +511,21 @@ class TdlnMedia:
             if (state == "failed" and self._matches_media(raw)
                     and isinstance(err, str) and type(stamp) is int):
                 causes[err] = min(now, stamp)
-        wait = known_wait
+        # A persisted deadline remains binding even if it came from an
+        # earlier launch, but only this launch's exact record can be counted.
+        fresh_wait = max(((deadline - now + 999) // 1000 for _, _, raw, deadline, _, _ in rows
+                          if type(deadline) is int and deadline > now and self._matches_media(raw)),
+                         default=0)
+        wait = max(known_wait, fresh_wait)
+        confirmed = bool(fresh_wait)
         premium = False
-        waiting = bool(known_wait)
+        waiting = bool(wait)
         storage = False
         for cause, stamp in causes.items():
             if match := re.fullmatch(r"rate limited for ([0-9]{1,10})s \(premium=(true|false)\)", cause):
                 seconds = int(match.group(1))
                 if seconds <= 0xffff_ffff:
-                    waiting = True
+                    waiting = confirmed = True
                     wait = max(wait, (stamp + 1000 * seconds - now + 999) // 1000)
                     premium |= match.group(2) == "true"
             elif cause.startswith(("storage error: ", "disk full or insufficient space at '",
@@ -539,7 +535,9 @@ class TdlnMedia:
                 media_failed = True
         if waiting:
             error = FloodPremiumWaitError if premium else FloodWaitError
-            raise error(request=None, capture=max(0, wait))
+            exc = error(request=None, capture=max(0, wait))
+            exc.tgdl_confirmed_tdln_wait = confirmed
+            raise exc
         if storage:
             raise TdlnStorageError("tdln 报告本地存储或目录错误")
         return media_failed
@@ -666,7 +664,7 @@ class TdlnMedia:
                     continue
                 # CLI resolves the message itself. If media was edited meanwhile,
                 # do not accept an equally sized replacement as this attempt.
-                latest = await _recheck_transferred_message(client, message.peer_id, self.mid)
+                latest = await client.get_messages(message.peer_id, ids=self.mid)
                 if (getattr(latest, "id", None) != self.mid
                         or getattr(latest, "peer_id", None) != message.peer_id
                         or _variant(latest) != self.variant):

@@ -8,6 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 from telethon.errors import FileReferenceExpiredError, FloodPremiumWaitError, FloodWaitError
+from telethon.tl.functions.messages import GetMessagesRequest
+from telethon.tl.functions.upload import GetFileRequest
+from telethon.tl.functions.users import GetUsersRequest
+from telethon.tl.types import InputDocumentFileLocation
 
 from tgdl import downloader, history as ledger_module
 from tgdl.history import DownloadHistory, PendingMedia, ServerDeferral
@@ -146,6 +150,12 @@ def test_explicit_manual_transfer_can_complete_an_auto_held_file(tmp_path):
         assert not history.server_deferral_stops([key()])
 
 
+
+
+def native_request():
+    return GetFileRequest(InputDocumentFileLocation(1, 1, b"ref", ""), 0, 4096)
+
+
 @pytest.mark.parametrize("account_id", ["default", "secondary"])
 def test_both_monitor_workers_stop_on_third_actual_wait(tmp_path, monkeypatch, account_id):
     _, _, db, _, launch, stop, _ = setup_workers(account_id, tmp_path, monkeypatch)
@@ -160,7 +170,7 @@ def test_both_monitor_workers_stop_on_third_actual_wait(tmp_path, monkeypatch, a
         entered += 1
         stop()
         cls = FloodPremiumWaitError if entered % 2 else FloodWaitError
-        raise cls(request=None, capture=60)
+        raise cls(request=native_request(), capture=60)
 
     monkeypatch.setattr(downloader, "_download_one", wait_on_media)
     with closing(DownloadHistory(db)) as history:
@@ -196,7 +206,10 @@ def test_comment_file_reference_refresh_wait_is_not_a_media_deferral(tmp_path, m
     assert not stats.media_server_wait and stats.attempt_bytes == 0
 
 
-def test_native_media_wait_only_observes_written_bytes(tmp_path):
+@pytest.mark.parametrize("request_maker,file_wait", [
+    (native_request, True), (lambda: GetMessagesRequest([1]), False), (lambda: None, False),
+], ids=["media", "telethon-internal-refresh", "unknown-origin"])
+def test_native_media_wait_only_observes_written_bytes(tmp_path, request_maker, file_wait):
     from tests.test_download_integrity import BASE, Client, message
     from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 
@@ -204,7 +217,7 @@ def test_native_media_wait_only_observes_written_bytes(tmp_path):
         async def download_media(self, target, *, file, progress_callback):
             Path(file).write_bytes(b"abc")
             await progress_callback(3, 100)
-            raise FloodPremiumWaitError(request=None, capture=60)
+            raise FloodPremiumWaitError(request=request_maker(), capture=60)
 
     with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
         history.enqueue_media([ORDINARY_JOB])
@@ -218,7 +231,7 @@ def test_native_media_wait_only_observes_written_bytes(tmp_path):
                 history=history, peer_id=key()[0], account_id="a", claim_token=token,
                 monitor_flow=MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1),
             ))
-        assert stats.media_server_wait
+        assert stats.media_server_wait is file_wait
         assert stats.attempt_bytes == 3
         assert stats.media_variant_key is not None
 
@@ -233,7 +246,7 @@ def test_tdln_deferral_uses_bitmap_not_file_length(tmp_path, monkeypatch, batche
     settings, flow, msg, selected = fixture(tmp_path)
     class MetadataFlood(Client):
         async def get_messages(self, peer, *, ids):
-            raise FloodWaitError(request=None, capture=60)
+            raise FloodWaitError(request=GetMessagesRequest([MID]), capture=60)
 
     async def fake_run(exe, args, env, **kwargs):
         if "account" in args:
@@ -274,3 +287,58 @@ def test_tdln_deferral_uses_bitmap_not_file_length(tmp_path, monkeypatch, batche
             asyncio.run(run())
         assert stats.media_server_wait is file_wait
         assert stats.attempt_bytes == (8 if file_wait else 0)
+
+
+def test_tdln_old_deadline_keeps_cooldown_but_is_not_new_deferral(tmp_path):
+    from tests.test_tdln_backend import DATA, MID, PEER, fixture
+    from tests.test_tdln_batch import task_row
+
+    _, _, _, media = fixture(tmp_path)
+    task_row(media.state, media.payload, peer=PEER, mid=MID, identity=41,
+             size=len(DATA), state="waiting_rate_limit", deadline=time.time_ns() // 1_000_000 + 80_000)
+    started = time.time_ns() // 1_000_000 + 1
+    with pytest.raises(FloodWaitError) as caught:
+        media.confirmed_failure(None, started, known_wait=80)
+    assert caught.value.seconds == 80
+    assert not downloader._is_media_server_wait(caught.value)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_later_tdln_identity_wait_is_metadata_even_with_started_lease(tmp_path, monkeypatch, batched):
+    from tgdl import tdln_backend
+    from tests.test_tdln_backend import MID, PEER, USER, Client, fixture
+
+    settings, flow, msg, selected = fixture(tmp_path)
+    identity_reads, media_runs = [], []
+
+    class WaitOnSecondIdentity(Client):
+        async def get_me(self):
+            identity_reads.append(True)
+            if len(identity_reads) == 2:
+                raise FloodWaitError(request=GetUsersRequest([]), capture=75)
+            return SimpleNamespace(id=USER)
+
+    async def child(exe, args, env, **kwargs):
+        if "account" in args:
+            return True, [{"namespace": "default", "user_id": USER}]
+        media_runs.append(True)
+        raise OSError("transient I/O after starting first media attempt")
+
+    monkeypatch.setattr(tdln_backend, "_run", child)
+
+    async def run():
+        with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+            history.enqueue_media([PendingMedia(PEER, MID, "@source", "Source", "video", "file")])
+            token = history.try_claim("default", PEER, MID)
+            stats = downloader.DownloadStats()
+            with pytest.raises(FloodWaitError):
+                await downloader._download_with_retry(
+                    WaitOnSecondIdentity(), msg, selected.dest, "file", stats, skip_existing=False,
+                    retries=1, history=history, peer_id=PEER, account_id="default", claim_token=token,
+                    monitor_flow=flow, scheduled_tdln_settings=settings,
+                    tdln_batches=TdlnBatches(window=0) if batched else None,
+                )
+            assert len(identity_reads) == 2 and len(media_runs) == 1
+            assert not stats.media_server_wait
+
+    asyncio.run(run())

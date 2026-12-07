@@ -31,6 +31,10 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.functions.upload import (
+    GetCdnFileHashesRequest, GetCdnFileRequest, GetFileHashesRequest, GetFileRequest,
+    GetWebFileRequest, ReuploadCdnFileRequest,
+)
 from telethon.tl.types import (
     Channel,
     Chat,
@@ -671,6 +675,23 @@ async def recheck_missing_media(client, entity, message_id: int, *, log=print) -
         log(f"[取文件超时] {message_id}｜复查未完成（{type(exc).__name__}），不判为消息不可读取")
         return False
     return getattr(message, "date", None) is None
+
+
+def _is_media_server_wait(exc) -> bool:
+    if getattr(exc, "tgdl_confirmed_tdln_wait", False):
+        return True
+    request = exc.request
+    # Telethon can wrap an upload request, e.g. InvokeWithoutUpdatesQuery.
+    # Its internal GetMessages/GetUsers for reference or login recovery are
+    # still metadata, even if an earlier request in this lease sent bytes.
+    for _ in range(4):
+        if isinstance(request, (GetFileRequest, GetCdnFileRequest, GetWebFileRequest,
+                                GetFileHashesRequest, GetCdnFileHashesRequest, ReuploadCdnFileRequest)):
+            return True
+        request = getattr(request, "query", None)
+        if request is None:
+            break
+    return False
 
 
 class DownloadStats:
@@ -1522,7 +1543,7 @@ async def _download_one(
                             live_progress=tdln_progress if on_progress is not None else None,
                         )
                     except (FloodWaitError, FloodPremiumWaitError) as exc:
-                        if track_deferral and not getattr(exc, "tgdl_tdln_recheck_wait", False):
+                        if track_deferral and _is_media_server_wait(exc):
                             # Use verified disk checkpoint evidence, independent
                             # of the best-effort UI samples emitted by the child.
                             written = await tdln.deferral_bytes()
@@ -1843,9 +1864,9 @@ async def _download_with_retry(
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
-                # A comment-reference refresh raises above; a finished tdln
-                # item's metadata recheck likewise must not count as a media wait.
-                stats.media_server_wait = not getattr(exc, "tgdl_tdln_recheck_wait", False)
+                # Distinguish the actual payload from metadata recovery,
+                # a tdln login lookup, or an already-known local deadline.
+                stats.media_server_wait = _is_media_server_wait(exc)
                 report("限流等待")
                 raise
             if scheduled_tdln_settings is not None:
