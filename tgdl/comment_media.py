@@ -59,6 +59,11 @@ def route_filter(item, account_id):
     return {"comment_route": route_key(item, account_id, item["source_peer"])}
 
 
+def directly_reserved(item, peer, reserved):
+    """A group listener owns direct group jobs, not historical replies found through a post."""
+    return peer in reserved and "comment_parent" not in (item or {})
+
+
 def scan_retry_delay(exc):
     if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
         return max(60, int(exc.seconds))

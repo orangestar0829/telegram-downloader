@@ -97,6 +97,7 @@ class _Permit:
     extra: bool = False
     tdln_session: tuple[object | None, str] | None = None
     tdln_group: object | None = None
+    scheduled_comment: bool = False
 
 
 class SlotCoordinator:
@@ -320,11 +321,23 @@ class SlotCoordinator:
                 file_key: tuple[int, int] | None = None, scheduled_monitor: bool = False,
                 borrow: bool = False, realtime_item: Mapping | None = None,
                 extra: bool = False, tdln_session: tuple[object | None, str] | None = None,
-                tdln_group: object | None = None) -> object | None:
+                tdln_group: object | None = None, scheduled_comment: bool = False) -> object | None:
         with self._lock:
             if scheduled_monitor and account_id in self._manual_waiters and file_key not in self._suspended:
                 return None
-            if scheduled_monitor and file_key is not None and file_key[0] in self._plan.owners:
+            held = self._suspended.get(file_key) if scheduled_monitor else None
+            if held is not None:
+                # Resuming a parked file keeps its originally authorized route.
+                tdln_session, tdln_group = held.tdln_session, held.tdln_group
+                scheduled_comment = held.scheduled_comment
+            # A verified post route is an ordinary native transfer. It cannot
+            # claim realtime capacity or lend its reservation exception to tdln.
+            if scheduled_comment and (not scheduled_monitor or file_key is None or peer_id is not None
+                                      or realtime_item is not None or borrow or extra
+                                      or tdln_session is not None or tdln_group is not None):
+                return None
+            if (scheduled_monitor and not scheduled_comment and file_key is not None
+                    and file_key[0] in self._plan.owners):
                 return None
             if realtime_item is not None and (
                 realtime_item.get("peer_id") != peer_id or not self.matches(account_id, realtime_item)
@@ -333,8 +346,6 @@ class SlotCoordinator:
             if not self.available(account_id, workers, peer_id, file_key=file_key, borrow=borrow,
                                   extra=extra, resuming=scheduled_monitor):
                 return None
-            if scheduled_monitor and (held := self._suspended.get(file_key)) is not None:
-                tdln_session, tdln_group = held.tdln_session, held.tdln_group
             if not self.tdln_available(tdln_session, group=tdln_group,
                                        peer=file_key[0] if file_key else None):
                 return None
@@ -343,7 +354,7 @@ class SlotCoordinator:
             token = object()
             self._active[token] = _Permit(
                 account_id, None if borrow else peer_id, file_key, scheduled_monitor,
-                peer_id if borrow else None, extra, tdln_session, tdln_group,
+                peer_id if borrow else None, extra, tdln_session, tdln_group, scheduled_comment,
             )
             return token
 
@@ -352,7 +363,7 @@ class SlotCoordinator:
         with self._lock:
             slot = self._active.get(token)
             if (slot is None or not slot.scheduled or slot.key is None
-                    or slot.key[0] in self._plan.owners):
+                    or (not slot.scheduled_comment and slot.key[0] in self._plan.owners)):
                 return False
             self._suspended[slot.key] = slot
             self._active.pop(token)
@@ -368,7 +379,8 @@ class SlotCoordinator:
         """Drain an already-started file, never admit a new one after Stop."""
         with self._lock:
             held = self._suspended.get(key)
-            if held is None or held.account != account_id or key[0] in self._plan.owners:
+            if (held is None or held.account != account_id
+                    or (not held.scheduled_comment and key[0] in self._plan.owners)):
                 return None
             token = self.acquire(account_id, workers, file_key=key, scheduled_monitor=True)
             if token is not None:

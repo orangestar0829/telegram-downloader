@@ -298,7 +298,8 @@ def test_saved_ui_switch_is_additive_per_enrollment(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("with_tdln", [False, True])
-def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_path, monkeypatch, with_tdln):
+@pytest.mark.parametrize("group_realtime", [False, True])
+def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_path, monkeypatch, with_tdln, group_realtime):
     from tests.test_monitor_worker import create_app
     from tgdl import downloader, gui
     from pathlib import Path
@@ -312,6 +313,11 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
     primary = message(6, peer=SOURCE)
     app.client = server
     app._monitored = [row]
+    if group_realtime:
+        from tgdl.slots import SlotCoordinator, make_plan
+        app._slots = SlotCoordinator()
+        app._slots.configure(make_plan([("default", 2, [row]), ("observer", 1, [
+            {"target": "@discussion", "peer_id": GROUP, "mode": "realtime"}])]))
     lane = cm.monitor_rows([row])[1]
     app._comment_bindings = {lane["target"]: (SOURCE, GROUP)}
     monkeypatch.setattr(cm, "DownloadHistory", lambda: DownloadHistory(dbpath))
@@ -355,7 +361,8 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
 
 
 @pytest.mark.parametrize("with_tdln", [False, True])
-def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkeypatch, with_tdln):
+@pytest.mark.parametrize("group_realtime", [False, True])
+def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkeypatch, with_tdln, group_realtime):
     from pathlib import Path
     from tests.test_multi_runtime import create_runtime
     from tgdl import multi_runtime
@@ -388,13 +395,15 @@ def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkey
                   media_concurrency=2, media_retries=0, chunk_concurrency=1)
     update_env({"media_concurrency": "2"}, registry.env_path("other"))
     async def run():
-        runtime._slots.configure(make_plan([("other", 1, [row])]))
+        observers = [("observer", 1, [{"target": "@discussion", "peer_id": GROUP,
+                                       "mode": "realtime"}])] if group_realtime else []
+        runtime._slots.configure(make_plan([("other", 1, [row]), *observers]))
         scan_task = asyncio.create_task(runtime._scan_loop())
         worker = asyncio.create_task(runtime._download_loop(settings))
         try:
             await asyncio.sleep(.15)
             assert not server.windows and not seen
-            runtime._slots.configure(make_plan([("other", 2, [row])]))
+            runtime._slots.configure(make_plan([("other", 2, [row]), *observers]))
             async def wait():
                 while not seen:
                     await asyncio.sleep(.02)
@@ -674,3 +683,34 @@ def test_comment_history_operations_do_not_run_on_shared_loop(tmp_path, monkeypa
     finally:
         DownloadHistory.close(history)
     assert methods <= seen
+
+def test_comment_uses_only_ordinary_capacity_with_realtime_discussion_group():
+    from tgdl.slots import SlotCoordinator, make_plan
+
+    slots = SlotCoordinator()
+    group = {"target": "@discussion", "mode": "realtime", "peer_id": GROUP}
+    key = GROUP, 6
+    slots.configure(make_plan([("account", 1, [group])]))
+    def ordinary(**kwargs):
+        return slots.acquire("account", 2, file_key=key, scheduled_monitor=True, **kwargs)
+    assert ordinary(scheduled_comment=True) is None  # Never take the live reservation.
+    slots.configure(make_plan([("account", 2, [group])]))
+    assert ordinary() is None  # Direct group admission is still reserved.
+    for other in ({"tdln_session": (None, "wrong")}, {"tdln_group": object()},
+                  {"realtime_item": group}, {"borrow": True}, {"extra": True},
+                  {"peer_id": GROUP}):
+        assert ordinary(scheduled_comment=True, **other) is None
+    assert slots.acquire("account", 2, file_key=key, scheduled_comment=True) is None
+    assert slots.acquire("account", 2, scheduled_monitor=True, scheduled_comment=True) is None
+    token = ordinary(scheduled_comment=True)
+    assert token and slots.suspend_scheduled(token)
+    assert slots.acquire("account", 2, GROUP, file_key=key, realtime_item=group) is None
+    resumed = ordinary()
+    assert resumed and slots.suspend_scheduled(resumed)
+    drained = slots.resume_for_stop("account", 2, key)
+    assert drained
+    # An unrelated push still gets its own reservation while the comment drains.
+    push = slots.acquire("account", 2, GROUP, file_key=(GROUP, 7), realtime_item=group)
+    assert push
+    slots.release(drained)
+    slots.release(push)

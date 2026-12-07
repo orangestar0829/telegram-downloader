@@ -1746,11 +1746,12 @@ class _App(LinkDownloadUI):
         def launch(item, job, workers, *, realtime=False, borrow=False):
             nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
-            if not realtime and job.peer_id in slots.reserved_peers():
+            if not realtime and comment_media.directly_reserved(item, job.peer_id, slots.reserved_peers()):
                 return False
             tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key, item=item)
             slot = slots.acquire("default", workers, job.peer_id if realtime else None,
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
+                                 scheduled_comment="comment_parent" in item,
                                  realtime_item=item if realtime else None, tdln_session=tdln_session,
                                  tdln_group=tdln_batches if tdln_session is not None else None)
             if slot is None:
@@ -2001,7 +2002,8 @@ class _App(LinkDownloadUI):
                 # Existing scheduled permits keep their files running even
                 # after the same peer's live lane is activated.
                 draining = {key for key in active_slots
-                            if key[0] in reserved and key not in realtime_jobs and key not in retiring}
+                            if key not in realtime_jobs and key not in retiring
+                            and comment_media.directly_reserved(by_target.get(active_target[key]), key[0], reserved)}
                 # A paused file normally keeps its durable claim while yielding
                 # its permit. If an edit removed its lane, however, it could
                 # never resume: retire it without deleting the pending row.
@@ -2016,7 +2018,8 @@ class _App(LinkDownloadUI):
                             continue
                         active_slots.pop(key)
                     item = by_target.get(active_target[key])
-                    if (item is None or item.get("mode") == "realtime" or key[0] in reserved
+                    if (item is None or item.get("mode") == "realtime"
+                            or comment_media.directly_reserved(item, key[0], reserved)
                             or slots.scheduled_lane_removed("default", configured_workers)):
                         retiring.add(key)
                         active[key].cancel()
@@ -2215,7 +2218,8 @@ class _App(LinkDownloadUI):
                     candidates = sorted(
                         (
                             item for item in rows
-                            if item.get("mode") != "realtime" and item.get("peer_id") not in reserved
+                            if item.get("mode") != "realtime"
+                            and not comment_media.directly_reserved(item, item.get("peer_id"), reserved)
                             and (item["enabled"] or any(
                                 key not in retiring and key not in active_slots and ctl.suspended
                                 and active_target[key] == item["target"]
@@ -2257,7 +2261,7 @@ class _App(LinkDownloadUI):
                                 kinds=enabled_kinds,
                             )
                         jobs = [
-                            job for job in eligible_jobs if job.peer_id not in reserved
+                            job for job in eligible_jobs if not comment_media.directly_reserved(item, job.peer_id, reserved)
                             and (key := (job.peer_id, job.message_id)) not in active and slots.file_available(key)
                         ]
                         if jobs:

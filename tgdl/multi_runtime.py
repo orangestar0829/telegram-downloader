@@ -555,6 +555,7 @@ class AccountMonitorRuntime:
             slot = slots.acquire(
                 account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
+                scheduled_comment="comment_parent" in item,
                 realtime_item=item if realtime else None, tdln_session=tdln_session,
                 tdln_group=tdln_batches if tdln_session is not None else None,
             )
@@ -695,7 +696,8 @@ class AccountMonitorRuntime:
                     # A permit already held by the preceding scheduled mode
                     # finishes even when a live lane takes over this peer.
                     draining = {key for key in active_slots
-                                if key[0] in reserved and key not in realtime_jobs and key not in retiring}
+                                if key not in realtime_jobs and key not in retiring
+                                and comment_media.directly_reserved(by_target.get(active[key][1]), key[0], reserved)}
                     # A yielded file still owns its lease and bytes. Retire it
                     # only when an edit made an ordinary resume impossible.
                     for key in burst.preempted | capacity_pauses:
@@ -715,7 +717,7 @@ class AccountMonitorRuntime:
                             self.log(f"[调度] {target}：暂停定时下载，让出名额给实时任务")
                         task, target, _began, token = active[key]
                         item = by_target.get(target)
-                        if (key[0] in reserved
+                        if (comment_media.directly_reserved(item, key[0], reserved)
                                 or item is None or item.get("mode") == "realtime"
                                 or slots.scheduled_lane_removed(account_id, workers)):
                             retiring.add(key)
@@ -851,7 +853,8 @@ class AccountMonitorRuntime:
                             if suspended:
                                 channel_jobs.append((item, suspended))
                                 continue
-                            if (not peer or not item.get("enabled", True) or peer in reserved
+                            if (not peer or not item.get("enabled", True)
+                                    or comment_media.directly_reserved(item, peer, reserved)
                                     or target in self._blocked):
                                 continue
                             kinds = {value.strip() for value in
