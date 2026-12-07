@@ -372,6 +372,7 @@ class _App(LinkDownloadUI):
             skip_previews = preview_policy.enabled()
             self._log_startup(f"[下载设置] 无法读取全局链接预览设置：{exc}\n")
         self.skip_link_previews_var = tk.BooleanVar(value=skip_previews)
+        self.p_no_previews = tk.BooleanVar(value=False)
         self.p_catalog_only = tk.BooleanVar(value=False)
         self.p_no_bt = tk.BooleanVar(value=False)
         self.p_dry = tk.BooleanVar(value=False)
@@ -2846,6 +2847,8 @@ class _App(LinkDownloadUI):
         )
         ttk.Label(frame, text="数量上限(可空)").grid(row=1, column=0, sticky="w", **pad)
         ttk.Entry(frame, textvariable=self.p_limit, width=10).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Checkbutton(frame, text="解析时不另存带链接消息的媒体", variable=self.p_no_previews).grid(
+            row=2, column=0, sticky="w", **pad)
         ttk.Checkbutton(frame, text="只存清单", variable=self.p_catalog_only).grid(row=2, column=1, sticky="w", **pad)
         ttk.Checkbutton(frame, text="不下磁力/种子", variable=self.p_no_bt).grid(row=2, column=2, sticky="w", **pad)
         ttk.Checkbutton(frame, text="试运行", variable=self.p_dry).grid(row=2, column=3, sticky="w", **pad)
@@ -4083,6 +4086,7 @@ class _App(LinkDownloadUI):
             return
         limit = self.p_limit.get().strip()
         opts = {
+            "no_previews": self.p_no_previews.get(),
             "catalog_only": self.p_catalog_only.get(),
             "no_bt": self.p_no_bt.get(),
             "dry": self.p_dry.get(),
@@ -4096,6 +4100,7 @@ class _App(LinkDownloadUI):
                 limit=int(limit) if limit else None,
                 since=None,
                 until=None,
+                keep_previews=not opts["no_previews"],
                 catalog_only=opts["catalog_only"],
                 download_torrents=not opts["no_bt"],
                 show_sensitive_details=False,

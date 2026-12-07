@@ -97,7 +97,7 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext):
                  "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
                  "p_limit"):
         setattr(app, name, tk.StringVar(root))
-    for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var",
+    for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var", "p_no_previews",
                  "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
         setattr(app, name, tk.BooleanVar(root))
     app._build_ui()
