@@ -44,9 +44,18 @@ def monitor_rows(rows, bindings=None):
         source, group = (bindings or {}).get(key, (None, None))
         result.append({**row, "target": key, "comment_parent": row["target"],
                        "expected_source": row.get("peer_id"), "source_peer": source,
+                       "source_name": row.get("name"),
                        "peer_id": group, "mode": "scheduled",
                        "name": f"{row.get('name') or row['target']}（评论）"})
     return result
+
+
+def progress_source(source, item) -> str | None:
+    """Display the verified broadcast, never an unrelated shared queue row's group title."""
+    for value in (getattr(source, "title", None), item.get("source_name")):
+        if value and (title := " ".join(value.splitlines()).strip()):
+            return f"{title}（评论）"
+    return None  # Keep the existing discussion-ID label.
 
 
 def route_key(item, account_id, source):

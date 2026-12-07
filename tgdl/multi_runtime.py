@@ -426,7 +426,8 @@ class AccountMonitorRuntime:
                     done, total, state, *rate
                 ),
                 monitor_flow=flow,
-                **({"refresh_message": refresh_comment} if is_comment else {}),
+                **({"refresh_message": refresh_comment,
+                    "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                 **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
                    if tdln_batches is not None and not is_comment else {}),
             )

@@ -1869,7 +1869,8 @@ class _App(LinkDownloadUI):
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
-                            **({"refresh_message": refresh_comment} if is_comment else {}),
+                            **({"refresh_message": refresh_comment,
+                                "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                             **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
                                if tdln_session is not None
                                else {}),

@@ -1782,16 +1782,19 @@ async def _download_with_retry(
     scheduled_tdln_settings=None,
     tdln_batches=None,
     refresh_message: Callable | None = None,
+    progress_source: str | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
     preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
     last_progress = None
+    # Override only the visible text, including synthetic preflight/retry events.
+    display_label = f"{progress_source} / {base}" if progress_source else None
 
     def progress(key, label, done, total, state, *rate):
         nonlocal finalized, last_progress
-        last_progress = (key, label, done, total)
+        last_progress = (key, display_label or label, done, total)
         if state in ("完成", "已跳过"):
             finalized = True
         on_progress(*last_progress, state, *rate)

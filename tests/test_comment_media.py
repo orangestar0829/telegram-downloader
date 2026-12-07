@@ -342,10 +342,11 @@ def test_primary_dispatch_additive_same_numeric_id_and_no_unrouted_files(tmp_pat
             seen.append((peer_id, msg.id))
             if peer_id == GROUP:
                 assert "scheduled_tdln_settings" not in kw and callable(kw["refresh_message"])
+                assert kw["progress_source"] == "Broadcast（评论）"
                 assert folder.parent.name == str(GROUP) and folder.parent.parent.name == "评论"
             else:
                 assert ("scheduled_tdln_settings" in kw) == with_tdln and "refresh_message" not in kw
-                assert "评论" not in folder.parts
+                assert "progress_source" not in kw and "评论" not in folder.parts
             assert history.mark_claim_saved(kw["account_id"], peer_id, msg.id, "photo", Path(base),
                                            token=kw["claim_token"])
             kw["on_claim_committed"]()
@@ -384,6 +385,7 @@ def test_secondary_uses_ordinary_slot_and_current_account_group(tmp_path, monkey
     seen = []
     async def download(client, msg, folder, base, stats, *, history, peer_id, **kw):
         assert client is server and kw["account_id"] == "other"
+        assert kw["progress_source"] == "Broadcast（评论）"
         assert "scheduled_tdln_settings" not in kw and callable(kw["refresh_message"])
         seen.append((peer_id, msg.id))
         assert history.mark_claim_saved("other", peer_id, msg.id, "photo", Path(base),
@@ -475,6 +477,40 @@ def test_comment_reference_refresh_only_retries_same_media(monkeypatch, tmp_path
     refreshed.media.document.id = original.media.document.id + 1
     assert asyncio.run(run(refreshed)) == (None, 1)
     assert calls == [b""]
+
+
+def test_comment_progress_source_uses_bound_source_not_shared_group_row():
+    lane = cm.monitor_rows([source_row(name="旧频道名称")])[1]
+    assert cm.progress_source(NS(title="妙妙屋【严】选"), lane) == "妙妙屋【严】选（评论）"
+    assert cm.progress_source(NS(title=" "), lane) == "旧频道名称（评论）"
+    assert cm.progress_source(NS(), cm.monitor_rows([source_row()])[1]) is None
+
+
+@pytest.mark.parametrize("source", ["妙妙屋【严】选（评论）", None])
+@pytest.mark.parametrize("before_transfer", [True, False])
+def test_progress_preserves_keys_bytes_rates_and_failure_label(monkeypatch, tmp_path, source, before_transfer):
+    from tgdl import downloader
+
+    base = "20260402_100"
+    key = f"{GROUP}:100:{base}"
+    folder = tmp_path / "原频道" / "评论" / str(GROUP) / "videos"
+    events = []
+    async def one(_client, _msg, dest_dir, filename, **kw):
+        assert (dest_dir, filename, kw["peer_id"]) == (folder, base, GROUP)
+        if not before_transfer:
+            kw["on_progress"](key, f"{GROUP} / {base}", 7, 90, "下载中", 28.5)
+        raise OSError("offline simulated failure")
+
+    monkeypatch.setattr(downloader, "_download_one", one)
+    asyncio.run(downloader._download_with_retry(
+        None, message(100), folder, base, downloader.DownloadStats(), retries=0,
+        skip_existing=True, peer_id=GROUP, on_progress=lambda *args: events.append(args),
+        progress_source=source,
+    ))
+    label = f"{source or GROUP} / {base}"
+    assert events == ([(key, label, 0, 0, "失败")] if before_transfer else [
+        (key, label, 7, 90, "下载中", 28.5), (key, label, 7, 90, "失败"),
+    ])
 
 
 def test_comment_flood_wait_is_not_shortened():
