@@ -61,6 +61,7 @@ from telethon.tl.types import (
 from tqdm import tqdm
 
 from tgdl import preview_policy
+from tgdl.realtime_race import RealtimeSiblingSaved
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
@@ -1270,6 +1271,7 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    realtime_ticket=None,
     scheduled_tdln_settings=None,
     tdln_batches=None,
     thread_reference: bool = False,
@@ -1452,6 +1454,7 @@ async def _download_one(
                 await ledger_step(True, admit_lease)
             tdln_resumed = None
             with (
+                realtime_ticket.transport() if realtime_ticket is not None else nullcontext(),
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):
@@ -1779,6 +1782,7 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    realtime_ticket=None,
     scheduled_tdln_settings=None,
     tdln_batches=None,
     refresh_message: Callable | None = None,
@@ -1838,11 +1842,17 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                **({"realtime_ticket": realtime_ticket} if realtime_ticket is not None else {}),
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
                 **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
+        except RealtimeSiblingSaved:
+            stats.skipped += 1
+            report("已跳过", existing_only=True)
+            print(f"[实时去重] {peer_id}/{message.id}：另一账号已保存，停止传输")
+            return None
         except preview_policy.PreviewFiltered:
             report("已跳过", existing_only=True)
             raise

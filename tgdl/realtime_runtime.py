@@ -322,6 +322,8 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     if watch is None:
         return
 
+    ticket = slots.realtime_races.entry((job.peer_id, job.message_id), account)
+
     async def publish(source, size, suffix, *, on_outcome):
         await _await_push_durable(push, slots, watch, account, path)
 
@@ -338,6 +340,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         def finish(result):
             nonlocal completed
             completed = True
+            ticket.committed()
             on_outcome(result)
 
         async def publish_ready(staged):
@@ -400,7 +403,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             client, push.message, Path(root) / kind_dir, job.base, stats,
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
-            realtime_begin=begin_transport,
+            realtime_begin=begin_transport, realtime_ticket=ticket,
         )
         if stats.media_retry_reason:
             if watch.current():
@@ -426,6 +429,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     except DownloadLeaseLost:
         return
     finally:
+        ticket.close()
         slots.finish_push(watch)
 
 

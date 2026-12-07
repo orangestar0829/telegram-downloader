@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
 from tgdl.file_controls import MonitorFileTasks
+from tgdl.realtime_race import RealtimeRaces
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class SlotCoordinator:
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
         self.file_tasks = MonitorFileTasks()
+        self.realtime_races = RealtimeRaces()
         self._manual_waiters: dict[str, int] = {}
         self._active: dict[object, _Permit] = {}
         # Suspended scheduled work still holds its database claim and bytes.

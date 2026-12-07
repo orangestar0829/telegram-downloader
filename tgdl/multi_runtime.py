@@ -349,11 +349,19 @@ class AccountMonitorRuntime:
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
         label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
+        ticket = (self._slots.realtime_races.entry((peer, mid), self.account.id)
+                  if realtime and "comment_parent" not in item else None)
+
+        def claim_committed():
+            if on_claim_committed is not None:
+                on_claim_committed()
+            if ticket is not None:
+                ticket.committed()
+
         try:
             recovered = await recover_claimed(history, self.account.id, peer, mid, token=claim_token)
             if recovered is not None:
-                if on_claim_committed is not None:
-                    on_claim_committed()
+                claim_committed()
                 self.on_saved(self.account.id, f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
                 return
             # Do not import invites when real-time mode needs to reopen a peer.
@@ -416,7 +424,8 @@ class AccountMonitorRuntime:
                 stats, skip_existing=True, retries=retries,
                 chunk_concurrency=chunks, history=history, peer_id=peer,
                 account_id=self.account.id, claim_token=claim_token,
-                on_claim_committed=on_claim_committed,
+                on_claim_committed=claim_committed,
+                **({"realtime_ticket": ticket} if ticket is not None else {}),
                 on_saved=lambda detail: self.on_saved(
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
@@ -485,6 +494,8 @@ class AccountMonitorRuntime:
             else:
                 self.log(f"[下载异常] {target} 消息 {mid}: {exc}")
         finally:
+            if ticket is not None:
+                ticket.close()
             if retry_reason:
                 retry = history.finish_media_timeout(
                     self.account.id, peer, mid, token=claim_token, cooldown=server_wait,

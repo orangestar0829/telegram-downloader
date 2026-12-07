@@ -1793,12 +1793,20 @@ class _App(LinkDownloadUI):
                     retry_reason = None
                     pending_transfer = None
                     deferred = None
+                    ticket = (slots.realtime_races.entry(key, "default")
+                              if realtime and "comment_parent" not in item else None)
+
+                    def claim_committed():
+                        committed.add(claim_token)
+                        if ticket is not None:
+                            ticket.committed()
+
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
                         )
                         if recovered is not None:
-                            committed.add(claim_token)
+                            claim_committed()
                             self._log_download(f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
                             return
                         alternate = history.is_media_alternate(job.peer_id, job.message_id)
@@ -1864,7 +1872,8 @@ class _App(LinkDownloadUI):
                             retries=getattr(self, "_monitor_live_retries", retries),
                             chunk_concurrency=chunks, history=history,
                             peer_id=job.peer_id, account_id="default", claim_token=claim_token,
-                            on_claim_committed=lambda: committed.add(claim_token),
+                            on_claim_committed=claim_committed,
+                            **({"realtime_ticket": ticket} if ticket is not None else {}),
                             on_saved=lambda detail: self._log_download(f"[{label}] [{job.title}] {detail}"),
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
@@ -1903,6 +1912,8 @@ class _App(LinkDownloadUI):
                         cooldown = 60
                         print(f"[监控] 下载 {job.title}/{job.message_id} 失败：{exc}")
                     finally:
+                        if ticket is not None:
+                            ticket.close()
                         if retry_reason:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
