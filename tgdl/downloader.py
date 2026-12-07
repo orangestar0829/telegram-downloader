@@ -1335,8 +1335,12 @@ async def _download_one(
         # Only the first media dispatch, not preparing an empty file, starts
         # the transfer for purposes of a live preference change.
         if preview_admission is not None:
-            preview_admission.begin(message)
+            preview_admission.check(message)
         admit_lease()
+        # Acquiring a monitored lease can wait for a SQLite writer. The UI
+        # is another thread, so check again after that wait, at RPC admission.
+        if preview_admission is not None:
+            preview_admission.begin(message)
 
     def begin_manual_chunk() -> None:
         manual_link()
@@ -1490,9 +1494,9 @@ async def _download_one(
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
                     # MediaIdle starts this coroutine in its own task. A live
                     # mode change can still land after the caller queued it.
-                    begin_transport()
                     if manual_link:
                         manual_link()
+                    begin_transport()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.

@@ -131,3 +131,30 @@ def test_enabling_filter_during_manual_chunk_preallocation_never_starts_rpc(tmp_
                     skip_existing=True, retries=3, chunk_concurrency=2, manual_link=lambda: None))
     assert prepared == [chunked.MIN_CHUNKED_BYTES] and (stats.saved, stats.failed) == (0, 0)
     assert not list(tmp_path.rglob("58939.mp4"))
+
+
+def test_enabling_filter_while_monitor_lease_is_being_admitted_skips_actual_rpc(tmp_path, monkeypatch):
+    key = (333, 58922)
+    stats = downloader.DownloadStats()
+    ledger = DownloadHistory(tmp_path/"history.db")
+    try:
+        ledger.enqueue_media([PendingMedia(*key, "@source", "source", "video", "58922")])
+        claim = ledger.try_claim("A", *key)
+        admit = ledger.begin_media_transfer
+        def toggle_while_admitting(*args, **kwargs):
+            granted = admit(*args, **kwargs)
+            assert granted
+            policy.save(tmp_path, True)
+            return granted
+        monkeypatch.setattr(ledger, "begin_media_transfer", toggle_while_admitting)
+        def forbidden(*args, **kwargs):
+            pytest.fail("media RPC started after setting changed during lease admission")
+        with pytest.raises(policy.PreviewFiltered):
+            asyncio.run(downloader._download_one(NS(download_media=forbidden), sample(key[1], preview=True),
+                tmp_path/"out", str(key[1]), skip_existing=True, stats=stats, history=ledger,
+                peer_id=key[0], account_id="A", claim_token=claim, preview_admission=policy.Admission()))
+        assert ledger.discard_filtered_claim("A", *key, token=claim)
+        assert not ledger.contains(*key) and not ledger.monitor_file_hold(*key)
+        assert stats.saved == stats.failed == 0
+    finally:
+        ledger.close()
