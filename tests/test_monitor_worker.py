@@ -593,3 +593,39 @@ def test_graceful_monitor_stop_renews_active_claim_but_claims_no_new_file(tmp_pa
         assert history.active_claims() == []
     finally:
         history.close()
+
+
+def test_primary_old_queued_preview_is_retired_before_transfer(tmp_path, monkeypatch):
+    from telethon.tl.types import MessageMediaWebPage, WebPageEmpty
+    from tgdl import preview_policy
+    monkeypatch.setattr(preview_policy, "_ENABLED", threading.Event())
+    preview_policy.save(tmp_path, True)
+    app, path = create_app(tmp_path, monkeypatch)
+    h = DownloadHistory(path)
+    h.enqueue_media([PendingMedia(123, 42, "high", "high", "photo", "42")])
+
+    async def resolve_preview(entity, ids):
+        msg = Message(ids)
+        msg.media = MessageMediaWebPage(WebPageEmpty(77))
+        return msg
+    app.client.get_messages = resolve_preview
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("filtered job must never reach native transfer or tdln")
+    monkeypatch.setattr(downloader, "_download_with_retry", forbidden)
+    async def run():
+        task = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
+        try:
+            async def drained():
+                while h.pending_count():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(drained(), timeout=4)
+        finally:
+            app._monitor_download_stop.set()
+            await asyncio.wait_for(task, 4)
+        assert not h.active_claims() and not h.contains(123, 42) and not h.monitor_file_hold(123, 42)
+
+    try:
+        asyncio.run(run())
+    finally:
+        h.close()

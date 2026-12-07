@@ -714,3 +714,25 @@ def test_comment_uses_only_ordinary_capacity_with_realtime_discussion_group():
     assert push
     slots.release(drained)
     slots.release(push)
+
+
+def test_preview_only_comment_page_advances_then_new_attachment_is_discovered(local_history, monkeypatch):
+    from threading import Event
+    from telethon.tl.types import MessageMediaWebPage, WebPage
+    from tgdl import preview_policy
+    monkeypatch.setattr(preview_policy, "_ENABLED", Event())
+    preview_policy._publish(True)
+    clock = [1000]
+    monkeypatch.setattr(cm.time, "time", lambda: clock[0])
+    server = Server()
+    media = server.msgs[7].media
+    server.msgs[7].media = MessageMediaWebPage(WebPage(1, "https://example.org", "example.org", 1,
+                                                       document=media.document))
+    row = source_row(types="video")
+    assert not sum(r.queued for r in drain(server, row))
+    assert pending(local_history, types="video") == []
+    # Turning off is not a rewind; an already-scanned comment can be fetched explicitly.
+    clock[0] += 301
+    server.msgs[12] = message(12, reply=2, kind="video", forward=777)
+    assert sum(r.queued for r in drain(server, row)) == 1
+    assert pending(local_history, types="video") == [12]

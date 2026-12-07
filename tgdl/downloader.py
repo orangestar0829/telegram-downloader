@@ -1318,12 +1318,10 @@ async def _download_one(
 
     transfer_started = False
 
-    def begin_transport() -> None:
+    def admit_lease() -> None:
         nonlocal transfer_started
         if transfer_started:
             return
-        if preview_admission is not None:
-            preview_admission.begin(message)
         if realtime_begin is not None and not realtime_begin():
             raise DownloadLeaseLost("Real-time subscription changed before the first media request")
         if has_claim:
@@ -1331,6 +1329,18 @@ async def _download_one(
             if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
         transfer_started = True
+
+    def begin_transport() -> None:
+        # Manual jobs acquire their lease off-loop before disk preparation.
+        # Only the first media dispatch, not preparing an empty file, starts
+        # the transfer for purposes of a live preference change.
+        if preview_admission is not None:
+            preview_admission.begin(message)
+        admit_lease()
+
+    def begin_manual_chunk() -> None:
+        manual_link()
+        begin_transport()
 
     def preflight_skip():
         stats.skipped += 1
@@ -1435,7 +1445,7 @@ async def _download_one(
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
             if manual_link:
-                await ledger_step(True, begin_transport)
+                await ledger_step(True, admit_lease)
             tdln_resumed = None
             with (
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
@@ -1587,7 +1597,7 @@ async def _download_one(
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
-                            **({"before_request": manual_link} if manual_link else {}),
+                            **({"before_request": begin_manual_chunk} if manual_link else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
                     except ChunkDownloadStalled as exc:

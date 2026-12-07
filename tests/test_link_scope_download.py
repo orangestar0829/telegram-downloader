@@ -313,3 +313,42 @@ def test_expired_album_discussion_reply_refresh_end_to_end(monkeypatch,tmp_path)
     with closing(DownloadHistory(db)) as h:
         assert h.contains(333,35) and not h.contains(222,35)
     assert (args["settings"].download_dir/"source/评论/333/videos/20260102_35.mp4").read_bytes()==b"1234"
+
+
+@pytest.mark.parametrize("scope", ["single", "album", "thread"])
+def test_preview_video_is_skipped_without_history_and_can_be_requested_later(tmp_path, monkeypatch, scope):
+    from threading import Event
+    from telethon.tl.types import MessageFwdHeader, MessageMediaWebPage, WebPage
+    from tgdl import preview_policy
+
+    monkeypatch.setattr(preview_policy, "_ENABLED", Event())
+    preview_policy.save(tmp_path, True)
+    db, _, args = setup_transfer(monkeypatch, tmp_path)
+    args["scope"] = scope
+    c = Client()
+    item = c.item(58922)
+    item.message.media = MessageMediaWebPage(WebPage(1, "https://example.org", "example.org", 1,
+                                                     document=item.message.media.document))
+    sibling = c.item(58923)
+    sibling.message.fwd_from = MessageFwdHeader(NOW, from_id=PeerChannel(444))
+    sibling.message.message = "caption with https://example.org"
+    async def resolve(client, request):
+        return item
+    async def rows(client, request, **kwargs):
+        yield item
+        yield sibling
+    monkeypatch.setattr(ld, "resolve_link", resolve)
+    monkeypatch.setattr(ld, "iter_thread", rows)
+    monkeypatch.setattr(ld, "iter_album", rows)
+
+    result = asyncio.run(ld.save_link(c, POST, **args))
+    assert (preview_policy.SKIP_REASON if scope == "single" else "保存 1 个，跳过 1 条，失败 0 个") in result
+    with closing(DownloadHistory(db)) as h:
+        assert not h.contains(333, 58922)
+        assert h.contains(333, 58923) == (scope != "single")
+        assert not h.active_claims()
+    preview_policy.save(tmp_path, False)
+    args["scope"] = "single"
+    asyncio.run(ld.save_link(c, POST, **args))
+    with closing(DownloadHistory(db)) as h:
+        assert h.contains(333, 58922)

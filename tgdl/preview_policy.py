@@ -5,6 +5,7 @@ from disk on their event loop; the CLI keeps its independent parser flags.
 """
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Event
 
 from telethon.tl.types import MessageMediaWebPage
@@ -47,12 +48,16 @@ def load(root: Path) -> bool:
 def save(root: Path, value: bool) -> None:
     # GUI singleton, one Tk-thread writer. Publish only after atomic replace.
     path = root / "skip_link_previews.json"
-    temp = path.with_suffix(".tmp")
+    temp = None
     try:
-        temp.write_text(json.dumps(value) + "\n", encoding="utf-8")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, prefix="skip_link_previews.",
+                                suffix=".tmp", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(json.dumps(value) + "\n")
         temp.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
     _publish(value)
 
 
