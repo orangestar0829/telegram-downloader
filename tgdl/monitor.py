@@ -285,6 +285,14 @@ def load_channels(path: Path | None = None) -> list[dict]:
                 peer_id = 0
             if peer_id:
                 result[-1]["peer_id"] = peer_id
+            if item.get("include_comments") is True:
+                result[-1]["include_comments"] = True
+                epoch = item.get("comments_epoch")
+                if isinstance(epoch, str) and epoch:
+                    result[-1]["comments_epoch"] = epoch
+                since = item.get("comments_since")
+                if type(since) is int and 0 < since < 2**32:
+                    result[-1]["comments_since"] = since
             if result[-1]["mode"] == REALTIME:
                 epoch = item.get("realtime_epoch")
                 if isinstance(epoch, str) and epoch.strip():

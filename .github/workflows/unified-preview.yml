@@ -1,0 +1,85 @@
+name: Unified desktop preview
+
+on:
+  push:
+    branches: [feat/unified-comment-link-accounts]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m compileall -q tgdl tests
+      - name: Exercise tdln login, subprocess and publication paths
+        run: python -m pytest -q tests/test_tdln_backend.py tests/test_tdln_login.py
+      - run: python -m pytest -q
+      - name: Build Windows preview executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --noconfirm packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/build_uninstall_manifest.py dist/TelegramDownloader packaging/uninstall_manifest.nsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch and verify NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "nsis-3.13.zip"
+          $compilerDir = Join-Path $env:RUNNER_TEMP "tgdl-nsis"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+          curl.exe --fail --location --retry 3 --max-time 60 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned NSIS compiler" }
+          $expected = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "NSIS compiler checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $compilerDir -Force
+          $makensis = Join-Path $compilerDir "nsis-3.13/Bin/makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw "NSIS compiler not found" }
+          "NSIS_MAKENSIS=$makensis" >> $env:GITHUB_ENV
+      - name: Package Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "unified-$($env:GITHUB_SHA.Substring(0, 12))"
+          $installer = "TelegramDownloader-Setup-$version.exe"
+          $zip = "TelegramDownloader-$version-portable-win64.zip"
+          & $env:NSIS_MAKENSIS "/DVERSION=$version" packaging/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = "dist/TelegramDownloader"
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value "Preserve your original data directory when upgrading. tdln.exe and Telegram credentials are not included."
+          Compress-Archive -Path $root -DestinationPath $zip
+          @($zip, $installer) | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            "$($hash.Hash.ToLowerInvariant())  $_"
+          } | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+      - name: Upload Windows preview assets
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramDownloader-unified-win64
+          path: |
+            TelegramDownloader-unified-*-portable-win64.zip
+            TelegramDownloader-Setup-unified-*.exe
+            SHA256SUMS.txt
+          if-no-files-found: error

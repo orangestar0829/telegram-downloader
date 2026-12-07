@@ -183,7 +183,7 @@ def test_finished_failed_or_cancelled_parse_can_run_again(
             release.set()
             await app.loop.drain()
             pump()
-            assert app.parse_btn.options["state"] == ("disabled" if finish_on_secondary else "normal")
+            assert app.parse_btn.options["state"] == "normal"
             if outcome == "error":
                 assert any("offline parser failure" in line for line in app.logs)
             if finish_on_secondary:

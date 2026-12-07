@@ -112,7 +112,11 @@ async def session_key(settings) -> tuple[object | None, str] | None:
     return None, settings.tdln_namespace
 
 
-def scheduled_session(session, history, key):
+def scheduled_session(session, history, key, *, item=None):
+    # A comment must be fetched through its authorized source post, never
+    # submitted to tdln as an independent discussion-group message.
+    if item is not None and "comment_parent" in item:
+        return None
     if session is not None and not (
         history.is_media_alternate(*key) and history.is_realtime_media(*key)
     ):

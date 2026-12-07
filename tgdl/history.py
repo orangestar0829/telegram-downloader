@@ -169,6 +169,46 @@ class DownloadHistory:
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
+            # A raw group message is a comment only for the source whose
+            # canonical discussion root was verified in this account/enrollment.
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_routes (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL, route TEXT NOT NULL,
+                    PRIMARY KEY (peer_id,message_id,route)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS remove_comment_routes
+                   AFTER DELETE ON pending_media BEGIN
+                       DELETE FROM comment_routes
+                       WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id;
+                   END"""
+            )
+            if "post_id" not in {
+                row[1] for row in self._connection.execute("PRAGMA table_info(comment_routes)")
+            }:
+                self._connection.execute(
+                    "ALTER TABLE comment_routes ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0"
+                )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_discovery (
+                    route TEXT PRIMARY KEY, discovered INTEGER NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_threads (
+                    route TEXT NOT NULL, post_id INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    upper_id INTEGER NOT NULL DEFAULT 0,
+                    offset_id INTEGER NOT NULL DEFAULT 0,
+                    due REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY(route,post_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE INDEX IF NOT EXISTS comment_threads_due
+                   ON comment_threads(route,due,post_id)"""
+            )
             pending_columns = {
                 row[1] for row in self._connection.execute("PRAGMA table_info(pending_media)")
             }
@@ -385,10 +425,67 @@ class DownloadHistory:
         with self._lock, self._connection:
             return sum(self._enqueue(item) for item in items)
 
+    def comment_discovery(self, route: str) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT discovered FROM comment_discovery WHERE route=?", (route,),
+            ).fetchone()
+            return row[0] if row else 0
+
+    def register_comment_posts(self, route: str, posts: list[int]) -> None:
+        if not posts:
+            return
+        with self._lock, self._connection:
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO comment_threads(route,post_id) VALUES(?,?)",
+                [(route, post) for post in posts],
+            )
+            self._connection.execute(
+                """INSERT INTO comment_discovery(route,discovered) VALUES(?,?)
+                   ON CONFLICT(route) DO UPDATE SET discovered=max(discovered,excluded.discovered)""",
+                (route, max(posts)),
+            )
+
+    def due_comment_thread(self, route: str, now: float):
+        with self._lock:
+            return self._connection.execute(
+                """SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                   WHERE route=? AND due<=? ORDER BY due,post_id LIMIT 1""",
+                (route, now),
+            ).fetchone()
+
+    def commit_comment_page(self, route: str, post: int, items: list[PendingMedia],
+                            *, state: str, completed: int, upper: int, offset: int, due: float) -> int:
+        """Advance a single thread only with its durable, routed pending items."""
+        with self._lock, self._connection:
+            queued = sum(self._enqueue(item) for item in items)
+            self._connection.executemany(
+                """INSERT INTO comment_routes(peer_id,message_id,route,post_id)
+                   SELECT peer_id,message_id,?,? FROM pending_media
+                   WHERE peer_id=? AND message_id=?
+                   ON CONFLICT(peer_id,message_id,route) DO UPDATE SET post_id=excluded.post_id""",
+                [(route, post, item.peer_id, item.message_id) for item in items],
+            )
+            self._connection.execute(
+                """UPDATE comment_threads SET completed=?,upper_id=?,offset_id=?,due=?
+                   WHERE route=? AND post_id=?""",
+                (completed, upper, offset, due, state, post),
+            )
+            return queued
+
+    def comment_parent_post(self, route: str, peer_id: int, message_id: int) -> int | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT post_id FROM comment_routes
+                   WHERE route=? AND peer_id=? AND message_id=? AND post_id>0""",
+                (route, peer_id, message_id),
+            ).fetchone()
+            return row[0] if row else None
+
     def commit_scan_batch(
         self, peer_id: int, items: list[PendingMedia], *,
         completed: int, upper: int, cursor: int, direction: str, media_types: str,
-        account_id: str = "default",
+        account_id: str = "default", comment_route: str | None = None,
     ) -> int:
         """Enqueue media and advance the scan cursor in one SQLite transaction.
 
@@ -397,6 +494,13 @@ class DownloadHistory:
         """
         with self._lock, self._connection:
             queued = sum(self._enqueue(item) for item in items)
+            if comment_route is not None:
+                self._connection.executemany(
+                    """INSERT OR IGNORE INTO comment_routes(peer_id,message_id,route)
+                       SELECT peer_id,message_id,? FROM pending_media
+                       WHERE peer_id=? AND message_id=?""",
+                    [(comment_route, item.peer_id, item.message_id) for item in items],
+                )
             if account_id == "default":
                 table = "scan_state"
                 columns = "peer_id,completed_id,upper_id,cursor_id,direction,media_types"
@@ -577,17 +681,21 @@ class DownloadHistory:
     def pending_for_peer(self, peer_id: int, *, account_id: str,
                          limit: int = 16, now: float | None = None,
                          kinds: set[str] | None = None,
-                         realtime: bool | None = None) -> list[PendingMedia]:
+                         realtime: bool | None = None,
+                         comment_route: str | None = None) -> list[PendingMedia]:
         """Claimable files by canonical peer, constrained to this monitor's media."""
         order = "message_id" if realtime is True else "rowid"
         now = time.time() if now is None else now
         selected = ",".join(sorted(kinds)) if kinds is not None else ""
         if kinds is not None and not kinds:
             return []
+        route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
+                           WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
+                        if comment_route is not None else "")
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.peer_id=?
+                   FROM pending_media p WHERE p.peer_id=? {route_clause}
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -605,7 +713,7 @@ class DownloadHistory:
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
-                (peer_id, realtime, realtime, selected, selected, now, account_id, now,
+                (peer_id, *((comment_route,) if comment_route is not None else ()), realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
             )]
 

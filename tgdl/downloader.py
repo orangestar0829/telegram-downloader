@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
-    ChannelPrivateError,
+    AuthKeyError, AuthKeyNotFound, ChannelPrivateError, ForbiddenError, UnauthorizedError,
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
@@ -42,6 +42,7 @@ from telethon.tl.types import (
     MessageMediaDocument,
     MessageMediaPhoto,
     MessageMediaWebPage,
+    PeerChannel,
     PeerChat,
     PeerUser,
     Photo,
@@ -56,6 +57,7 @@ from telethon.tl.types import (
 from tqdm import tqdm
 
 from tgdl.client import DiagnosticTelegramClient
+from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
@@ -343,7 +345,7 @@ def download_peer_key(entity: object, *, account_id: str = "default") -> str:
     except TypeError:
         # A minimal resolved entity supplied by an offline client adapter.
         peer_id = int(entity.id)
-    if isinstance(entity, (Chat, ChatForbidden, PeerChat, PeerUser, User)):
+    if isinstance(entity, (Chat, ChatEmpty, ChatForbidden, PeerChat, PeerUser, User, UserEmpty)):
         return f"{safe_name(account_id)}_{peer_id}"
     return str(peer_id)
 
@@ -541,6 +543,16 @@ async def monitor_download_folder(root: Path, title: str, entity: object, *,
     )
 
 
+async def manual_download_folder(root, title, entity, *, account_id=None, dry_run=False):
+    """Preserve CLI semantics; GUI folder lookup/registration stays off its shared loop."""
+    if account_id is None:
+        return peer_download_folder(root, title, entity, create=not dry_run)
+    if dry_run:
+        return await read_disk(lambda: peer_download_folder(root, title, entity, account_id=account_id,
+                                                            create=False), path=root)
+    return await monitor_download_folder(root, title, entity, account_id=account_id)
+
+
 def unique_path(path: Path) -> Path:
     if not path.exists():
         return path
@@ -685,6 +697,43 @@ def history_peer_id(entity) -> int:
     """Separate Telegram Chat IDs from Channel IDs without rewriting old channels."""
     raw_id = int(entity.id)
     return -raw_id if isinstance(entity, (Chat, ChatEmpty, ChatForbidden)) else raw_id
+
+
+@asynccontextmanager
+async def manual_history_scope(factory, *, offload):
+    """A GUI session must neither block its shared loop nor leak a late SQLite open."""
+    history = None
+
+    def remember(value):
+        nonlocal history
+        history = value
+
+    try:
+        if factory is not None:
+            if offload:
+                await finish_file_write(factory, on_result=remember)
+            else:
+                history = factory()
+        yield history
+    finally:
+        if history is not None:
+            if offload:
+                await finish_file_write(history.close, must_run=True)
+            else:
+                history.close()
+
+
+def manual_history_peer(entity, account_id: str) -> int | None:
+    """Basic-group message numbers are local to the logged-in account."""
+    if isinstance(entity, (Chat, ChatEmpty, ChatForbidden, PeerChat)) and account_id != "default":
+        # Secondary basic groups are not monitored. Use their account-bound
+        # folder's file checks; never consult/write the original account's ledger.
+        return None
+    if isinstance(entity, PeerChat):
+        return -entity.chat_id
+    if isinstance(entity, PeerChannel):
+        return entity.channel_id
+    return history_peer_id(entity)
 
 
 def require_shared_monitor_peer(entity):
@@ -849,6 +898,7 @@ async def download_channel(
     temp_download_dir: Path | None = None,
     on_progress: ProgressCallback | None = None,
     gui_slots: SlotCoordinator | None = None,
+    account_id: str = "default",
 ) -> DownloadStats:
     entity = await resolve_channel(client, target)
     title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
@@ -860,10 +910,14 @@ async def download_channel(
             on_saved(labeled)
         else:
             print(labeled)
-    folder = peer_download_folder(download_dir, title, entity, create=not dry_run)
+    folder = await manual_download_folder(download_dir, title, entity, dry_run=dry_run,
+                                          account_id=account_id if gui_slots is not None else None)
     photos_dir = folder / "photos"
     videos_dir = folder / "videos"
-    if not dry_run:
+    if gui_slots is not None and not dry_run:
+        await ensure_directory(photos_dir)
+        await ensure_directory(videos_dir)
+    elif not dry_run:
         photos_dir.mkdir(parents=True, exist_ok=True)
         videos_dir.mkdir(parents=True, exist_ok=True)
 
@@ -879,8 +933,8 @@ async def download_channel(
     monitored = monitor_direction in ("newest", "oldest") and not dry_run
     if monitored and monitor_batch_size < 1:
         raise ValueError("monitor_batch_size must be positive")
-    history = DownloadHistory() if not dry_run else None
-    peer_id = history_peer_id(entity)
+    peer_id = manual_history_peer(entity, account_id) if gui_slots is not None else history_peer_id(entity)
+    factory = DownloadHistory if not dry_run and peer_id is not None else None
     scan_upper = 0
     scan_completed = 0
     scan_cursor = 0
@@ -889,13 +943,17 @@ async def download_channel(
     reached_batch_limit = False
     batch_ids: list[int] = []
 
-    if monitored and history is not None:
-        media_types = ",".join(sorted(types))
-        scan_completed, scan_upper, scan_cursor, saved_direction = history.scan_state(peer_id)
-        if history.scan_media_types(peer_id) not in ("", media_types):
+    offload = gui_slots is not None
+    media_types = ",".join(sorted(types))
+
+    async def prepare_scan(history):
+        nonlocal scan_upper, scan_cursor, scan_completed, interrupted
+        scan_completed, scan_upper, scan_cursor, saved_direction = await ledger_step(offload, history.scan_state, peer_id)
+        old_types = await ledger_step(offload, history.scan_media_types, peer_id)
+        if old_types not in ("", media_types):
             # Newly enabled media types require a safe one-time full re-scan.
             scan_completed, scan_upper, scan_cursor = 0, 0, 0
-        elif history.scan_media_types(peer_id) == "" and scan_completed:
+        elif not old_types and scan_completed:
             # Unknown legacy scan filter: replay history rather than skip media.
             scan_completed, scan_upper, scan_cursor = 0, 0, 0
         starting_cycle = not scan_upper
@@ -909,7 +967,7 @@ async def download_channel(
             if scan_upper <= scan_completed:
                 scan_upper = 0
             else:
-                history.save_scan_state(peer_id, scan_completed, scan_upper, 0, monitor_direction, media_types)
+                await ledger_step(offload, history.save_scan_state, peer_id, scan_completed, scan_upper, 0, monitor_direction, media_types)
         stats.scan_upper = scan_upper
         stats.scan_completed = scan_completed
         print(
@@ -919,18 +977,18 @@ async def download_channel(
 
         # Retry failures once per scan window, including when nothing new
         # arrived; do not retry the same failures on every 100-item batch.
-        for failed_id in history.failures(peer_id, limit=20) if starting_cycle else []:
+        for failed_id in await ledger_step(offload, history.failures, peer_id, limit=20) if starting_cycle else []:
             if stop_event is not None and stop_event.is_set():
                 interrupted = True
                 break
             try:
                 failed_message = await client.get_messages(entity, ids=failed_id)
                 if not isinstance(failed_message, Message) or failed_message.date is None:
-                    history.clear_failure(peer_id, failed_id)
+                    await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
                 failed_kind = classify_message(failed_message)
                 if failed_kind not in types:
-                    history.clear_failure(peer_id, failed_id)
+                    await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
                 failed_dir = photos_dir if failed_kind == "photo" else videos_dir
                 failed_base = f"{failed_message.date.strftime('%Y%m%d')}_{failed_id}"
@@ -943,13 +1001,9 @@ async def download_channel(
                 )
             except Exception as exc:
                 print(f"[监控] 重试消息 {failed_id} 失败：{exc}")
-        if interrupted:
-            history.close()
-            return stats
-        if not scan_upper:
-            history.close()
+        if not scan_upper and not interrupted:
             print(f"[监控] {title}: 没有新增消息")
-            return stats
+        return not interrupted and bool(scan_upper)
 
     async def jobs():
         nonlocal scanned, interrupted, last_seen, reached_batch_limit
@@ -1003,7 +1057,9 @@ async def download_channel(
             dest_dir = photos_dir if kind == "photo" else videos_dir
             yield message, dest_dir, base
 
-    try:
+    async with manual_history_scope(factory, offload=offload) as history:
+        if monitored and history is not None and not await prepare_scan(history):
+            return stats
         try:
             await download_many(
                 client, jobs(), stats=stats, concurrency=concurrency,
@@ -1013,23 +1069,23 @@ async def download_channel(
                 on_saved=saved_with_source,
                 stop_event=stop_event,
                 temp_download_dir=temp_download_dir,
-                on_progress=on_progress, gui_slots=gui_slots,
+                on_progress=on_progress, gui_slots=gui_slots, account_id=account_id,
             )
             if monitored and history is not None:
                 # A failed download is durably queued before committing cursor.
                 for message_id in batch_ids:
-                    if not history.contains(peer_id, message_id):
-                        history.mark_failure(peer_id, message_id)
+                    if not await ledger_step(offload, history.contains, peer_id, message_id):
+                        await ledger_step(offload, history.mark_failure, peer_id, message_id)
                 if last_seen and not interrupted:
                     scan_cursor = last_seen
                 if not interrupted and not reached_batch_limit:
-                    history.save_scan_state(peer_id, scan_upper, 0, 0, monitor_direction, media_types)
+                    await ledger_step(offload, history.save_scan_state, peer_id, scan_upper, 0, 0, monitor_direction, media_types)
                     print(
                         f"[监控] {title}: 本轮区间扫描完成，检查点={scan_upper}，"
                         f"本批消息ID={stats.first_message_id or '-'}→{stats.last_message_id or '-'}"
                     )
                 elif last_seen and not interrupted:
-                    history.save_scan_state(peer_id, scan_completed, scan_upper, scan_cursor, monitor_direction, media_types)
+                    await ledger_step(offload, history.save_scan_state, peer_id, scan_completed, scan_upper, scan_cursor, monitor_direction, media_types)
                     stats.more_pending = True
                     print(
                         f"[监控] {title}: 批次完成，消息ID={stats.first_message_id}→{stats.last_message_id}，"
@@ -1038,9 +1094,6 @@ async def download_channel(
         except FloodWaitError as exc:
             print(f"\nRate limited. Wait {exc.seconds}s then retry this channel.")
             raise
-    finally:
-        if history is not None:
-            history.close()
 
     print(
         f"\nDone. saved={stats.saved} skipped={stats.skipped} failed={stats.failed} matched={scanned}"
@@ -1702,6 +1755,16 @@ async def _download_with_retry(
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            # Retrying more files with a denied session or unwritable destination
+            # cannot repair this one-off job. Surface the cause to its caller.
+            if manual_link and (
+                isinstance(exc, (UnauthorizedError, AuthKeyError, AuthKeyNotFound, ForbiddenError,
+                                 ChannelPrivateError, UnsafeStagingRoot, ChunkWriteError,
+                                 PermissionError, sqlite3.DatabaseError))
+                or isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS)
+            ):
+                report("失败")
+                raise
             if refresh_message is not None and isinstance(exc, (
                 FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
                 FilerefUpgradeNeededError,
@@ -1720,7 +1783,7 @@ async def _download_with_retry(
                         report("失败")
                         raise
                     identity = _download_media_identity(message)
-                    if (identity is not None and updated.id == message.id
+                    if (identity is not None and updated is not None and updated.id == message.id
                             and updated.peer_id == message.peer_id and _download_media_identity(updated) == identity):
                         message, delay = updated, 0
                         continue
@@ -1773,6 +1836,58 @@ async def _download_with_retry(
     return None
 
 
+_MANUAL_RENEW_SECONDS = 30
+
+
+class _ManualDrain(DownloadLeaseLost):
+    """A graceful stop declined this file, not its already-active siblings."""
+
+
+async def _claimed_manual_file(history, account, key, stats, transfer, permit_network):
+    """One-off media: use the monitor's lease, never enqueue or reset retry state."""
+    claim = None
+    def remember(value):
+        nonlocal claim
+        claim = value
+
+    try:
+        # A running SQLite write must report its token even if we just cancelled.
+        await finish_file_write(history.try_claim, account, *key, manual_link=True, on_result=remember)
+        if claim is None:
+            stats.skipped += 1
+            return None
+
+        committed = False
+        finalize = asyncio.Lock()
+        def mark_committed():
+            nonlocal committed
+            committed = True
+        async def watch():
+            while True:
+                await asyncio.sleep(_MANUAL_RENEW_SECONDS)
+                if not committed and not await finish_file_write(history.renew_claim, account, *key, token=claim):
+                    # Our own commit may already have consumed the lease.
+                    async with finalize:
+                        if not committed:
+                            raise DownloadLeaseLost(f"下载资格已变更：{key[1]}")
+
+        job = asyncio.create_task(transfer(account_id=account, claim_token=claim,
+                                          on_claim_committed=mark_committed, manual_link=permit_network,
+                                          claim_finalize=finalize))
+        guard = asyncio.create_task(watch())
+        try:
+            done, _ = await asyncio.wait((job, guard), return_when=asyncio.FIRST_COMPLETED)
+            return job.result() if job in done else guard.result()
+        finally:
+            for task in (job, guard):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(job, guard, return_exceptions=True)
+    finally:
+        if claim is not None:
+            await finish_file_write(history.release_claim, account, *key, token=claim, must_run=True)
+
+
 async def download_many(
     client: TelegramClient,
     jobs: AsyncIterable[tuple[Message, Path, str]],
@@ -1790,6 +1905,7 @@ async def download_many(
     on_progress: ProgressCallback | None = None,
     gui_slots: SlotCoordinator | None = None,
     gallery_history: DownloadHistory | None = None,
+    account_id: str = "default",
 ) -> list[Path]:
     """Bounded multi-file concurrency (not parallel chunks of one video)."""
     if not 1 <= concurrency <= 8:
@@ -1806,8 +1922,12 @@ async def download_many(
         finished, pending = await asyncio.wait(
             pending, return_when=asyncio.FIRST_COMPLETED
         )
-        for task in finished:
-            path = task.result()  # propagate FloodWaitError; stop remaining work
+        # Retrieve even simultaneous terminal errors; the first still stops
+        # this batch and the outer finally drains unfinished transfers.
+        outcomes = await asyncio.gather(*finished, return_exceptions=True)
+        for path in outcomes:
+            if isinstance(path, BaseException):
+                raise path
             if path is not None:
                 saved.append(path)
 
@@ -1816,7 +1936,16 @@ async def download_many(
     async def transfer(message, dest_dir, base):
         nonlocal waiting_for_capacity
         token = None
-        ledger = history
+        waiting = False
+        ledger = history if history is not None else gallery_history
+        started = False
+
+        def permit_network():
+            nonlocal started
+            if not started and stop_event is not None and stop_event.is_set():
+                raise _ManualDrain()
+            started = True
+
         try:
             if gui_slots is not None:
                 key = (peer_id, message.id) if peer_id is not None else None
@@ -1826,37 +1955,51 @@ async def download_many(
                     # A cooperatively paused monitor can own the SQLite lease
                     # without occupying a slot. Don't wait on its own file:
                     # the ordinary scheduler yields to manual jobs.
-                    coordination_ledger = history if history is not None else gallery_history
-                    if (coordination_ledger is not None and peer_id is not None and
-                            coordination_ledger.has_live_claim(peer_id, message.id)):
+                    if key is not None and (not gui_slots.file_available(key) or
+                            ledger is not None and await finish_file_write(ledger.has_live_claim, *key)):
                         stats.skipped += 1
                         return None
-                    workers = gui_slots.account_limit("default", concurrency)
-                    token = gui_slots.acquire("default", workers, file_key=key)
+                    workers = gui_slots.account_limit(account_id, concurrency)
+                    token = gui_slots.acquire(account_id, workers, file_key=key)
                     if token is not None:
+                        if waiting:
+                            gui_slots.wait_manual(account_id, False)
+                            waiting = False
                         if waiting_for_capacity:
                             print("[手动下载] 普通名额已释放，继续下载。")
                             waiting_for_capacity = False
-                        if gallery_history is not None and peer_id in gui_slots.reserved_peers():
-                            ledger = gallery_history
                         break
-                    if gui_slots.ordinary_capacity("default", workers) == 0 and not waiting_for_capacity:
+                    if gui_slots.ordinary_capacity(account_id, workers) == 0 and not waiting_for_capacity:
                         print("[手动下载] 正在等待普通名额：实时频道已占满本账号名额。"
                               "可暂停一个实时频道、提高并发或取消本次手动下载。")
                         waiting_for_capacity = True
+                    if not waiting:
+                        gui_slots.wait_manual(account_id, True)
+                        waiting = True
                     await asyncio.sleep(0.1)
-            path = await _download_with_retry(
-                client, message, dest_dir, base, stats,
-                skip_existing=skip_existing, retries=retries,
-                chunk_concurrency=chunk_concurrency, history=ledger, peer_id=peer_id,
-                on_saved=on_saved, temp_download_dir=temp_download_dir, on_progress=on_progress,
-            )
-            if (path is not None and gallery_history is not None and ledger is None
-                    and gui_slots is not None and peer_id in gui_slots.reserved_peers()):
-                # Monitoring was enabled while this gallery file was in flight.
-                gallery_history.mark_saved(peer_id, message.id, dest_dir.name, path)
-            return path
+
+            async def transfer_file(**claim_options):
+                return await _download_with_retry(
+                    client, message, dest_dir, base, stats,
+                    skip_existing=skip_existing, retries=retries,
+                    chunk_concurrency=chunk_concurrency, history=ledger, peer_id=peer_id,
+                    on_saved=on_saved, temp_download_dir=temp_download_dir, on_progress=on_progress,
+                    **claim_options,
+                )
+            if gui_slots is None:
+                return await transfer_file()
+            if peer_id is None or ledger is None:
+                return await transfer_file(manual_link=permit_network)
+            # A slot alone cannot fence another app's scan or a late push.
+            return await _claimed_manual_file(ledger, account_id, key, stats, transfer_file, permit_network)
+        except _ManualDrain:
+            return None
+        except DownloadLeaseLost:
+            stats.skipped += 1
+            return None
         finally:
+            if waiting:
+                gui_slots.wait_manual(account_id, False)
             if token is not None:
                 gui_slots.release(token)
 

@@ -1,5 +1,6 @@
 """Main UI account selector must never mix account views or side effects."""
 from queue import Queue
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -80,6 +81,7 @@ def _make_app(tmp_path):
     runtime_b = SimpleNamespace(
         client=object(), status="已连接：测试 B", active_count=1,
         _next_at={"-10022": 4102444800.0},
+        stop_event=threading.Event(), manual_actions=set(),
     )
     app = _App.__new__(_App)
     app._account_registry = registry
@@ -172,8 +174,8 @@ def test_switch_uses_b_config_channel_list_and_monitor_without_modifying_a(tmp_p
     assert app._monitored[0]["target"] == "-10011"
     assert app.monitor_tree.rows["0"][0] == "B 频道"
     assert app.monitor_tree.rows["0"][7] == "启用"
-    assert app.download_btn.options["state"] == "disabled"
-    assert app.parse_btn.options["state"] == "disabled"
+    assert app.download_btn.options["state"] == "normal"
+    assert app.parse_btn.options["state"] == "normal"
     assert app.monitor_button.options["text"] == "启动当前账号监控"
     assert app._log_filter_options[app.log_account_filter.get()] == b.id
 
@@ -221,13 +223,14 @@ def test_secondary_monitor_changes_on_disk_are_reflected(tmp_path):
     assert app._monitored[0]["target"] == "-10011"
 
 
-def test_secondary_manual_action_does_not_start_default_downloader(tmp_path):
+def test_secondary_manual_batch_requires_a_channel_selection(tmp_path):
     app, b = _make_app(tmp_path)
     app._switch_main_account(b.id)
-    called = []
-    app._start_channel_download = lambda *args: called.append(args)
+    warnings = []
+    app._download_future = None
+    app.messagebox.showwarning = lambda title, _text: warnings.append(title)
     app.on_download()
-    assert called == []
+    assert warnings == ["未选择"]
 
 
 def test_progress_tree_displays_only_selected_account(tmp_path):
