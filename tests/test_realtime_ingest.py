@@ -519,3 +519,30 @@ def test_buffer_overflow_recovers_via_event_triggered_bounded_history(tmp_path, 
             history.close()
 
     asyncio.run(run())
+
+
+def test_preview_push_advances_offset_without_downloading_or_hiding_next_file(tmp_path, monkeypatch):
+    from threading import Event
+    from telethon.tl.types import MessageMediaWebPage, PhotoEmpty, WebPage
+    from tgdl import preview_policy
+    monkeypatch.setattr(preview_policy, "_ENABLED", Event())
+    preview_policy.save(tmp_path, True)
+
+    async def run():
+        history = DownloadHistory(tmp_path / "history.db")
+        client = FakeTelegram([photo(100)])
+        rt = realtime.RealtimeMonitor(client, history, "default", log=lambda _: None)
+        rt.update([item()])
+        try:
+            await wait_for(lambda: PEER in rt.ready_peers)
+            preview = photo(101)
+            preview.media = MessageMediaWebPage(WebPage(1, "https://example.org", "example.org", 1,
+                                                        photo=PhotoEmpty(44)))
+            await client.emit(preview, photo(102))
+            await wait_for(lambda: history.realtime_cursor("default", PEER, "subscription") == 102)
+            assert pending(history) == [102]
+        finally:
+            await rt.close()
+            history.close()
+
+    asyncio.run(run())

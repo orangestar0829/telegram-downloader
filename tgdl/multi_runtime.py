@@ -17,14 +17,18 @@ from typing import Any
 
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
+from tgdl import preview_policy
+from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import Account, AccountRegistry
+from tgdl import comment_media
 from tgdl.account_context import current_account_id
+from tgdl.manual_action import ManualAction
 from tgdl.account_identity import account_identity
 from tgdl.client import build_client, validate_login_phone
 from tgdl.config import load_settings, parse_monitor_auto_throttle, read_env_values
 from tgdl.downloader import (
     DownloadLeaseLost, DownloadStats, _download_with_retry, classify_message, history_peer_id,
-    monitor_download_folder, recheck_missing_media, require_shared_monitor_peer, resolve_channel,
+    comment_download_folder, monitor_download_folder, recheck_missing_media, require_shared_monitor_peer, resolve_channel,
     scan_monitor_slice,
     UnsupportedSharedMonitorPeer,
 )
@@ -129,12 +133,15 @@ class AccountMonitorRuntime:
         self.active_count = 0
         self.running_count = 0
         self.peer_by_target: dict[str, int] = {}
+        self._comment_bindings = {}
         self._next_at: dict[str, float] = {}
         self._batch_used: dict[str, int] = {}
         self._slice_cursor = 0
         self._blocked: set[str] = set()
         self.client = None
         self.link_task = None
+        self.manual_actions: set[ManualAction] = set()
+        self._manual_drain_requested = False
         self._run_task: asyncio.Task | None = None
         self._download_task: asyncio.Task | None = None
         self._interrupt_requested = False
@@ -162,6 +169,7 @@ class AccountMonitorRuntime:
             self._batch_used.clear()
             self._blocked.clear()
             self.peer_by_target.clear()
+            self._comment_bindings.clear()
             # A scan still unwinding from an earlier Stop keeps its set event.
             self._monitor_scan_stop = threading.Event()
             self._scheduled_scan_gate = ScheduledScanGate()
@@ -184,6 +192,7 @@ class AccountMonitorRuntime:
 
     def stop(self, *, cancel: bool = False) -> None:
         """Stop the account itself (application shutdown), not just monitoring."""
+        self._manual_drain_requested = not cancel
         self.stop_event.set()
         self.stop_monitoring()
         task = self._run_task
@@ -193,6 +202,11 @@ class AccountMonitorRuntime:
             task.get_loop().call_soon_threadsafe(self._interrupt_for_stop, cancel)
 
     def _interrupt_for_stop(self, cancel: bool) -> None:
+        for action in tuple(self.manual_actions):
+            if cancel or not action.transfer:
+                action.cancel()
+            else:
+                action.stop.set()
         if cancel and self.link_task is not None and not self.link_task.done():
             if not getattr(self.link_task, "cancelling", lambda: 0)():
                 self.link_task.cancel()
@@ -228,7 +242,7 @@ class AccountMonitorRuntime:
                 await asyncio.sleep(0.25)
                 continue
             try:
-                channels = self._channels()
+                channels = comment_media.monitor_rows(self._channels(), self._comment_bindings)
                 now = time.time()
                 with self._monitor_controls:
                     if scan_stop.is_set():
@@ -248,19 +262,25 @@ class AccountMonitorRuntime:
                     await asyncio.sleep(0.7)
                     continue
                 try:
-                    result = await scan_monitor_slice(
-                        self.client,
-                        target=target,
+                    options = dict(
                         types=set(x.strip() for x in item["types"].split(",") if x.strip()),
-                        account_id=self.account.id,
-                        monitor_direction=item.get("direction", "newest"),
-                        slice_size=20, match_limit=min(20, remaining),
-                        stop_event=scan_stop,
-                        should_pause=lambda: gate.interrupted(scan_epoch),
-                        on_channel_resolved=lambda title, peer_id: self._channel_resolved(
-                            target, title, peer_id, scan_stop
-                        ),
+                        account_id=self.account.id, slice_size=20, match_limit=min(20, remaining),
+                        stop_event=scan_stop, should_pause=lambda: gate.interrupted(scan_epoch),
                     )
+                    if "comment_parent" in item:
+                        def bind(source, group):
+                            with self._monitor_controls:
+                                if not scan_stop.is_set():
+                                    self._comment_bindings[target] = (source, group)
+                        result = await comment_media.scan_comments(
+                            self.client, item=item, bind=bind, **options,
+                        )
+                    else:
+                        result = await scan_monitor_slice(
+                            self.client, target=target, monitor_direction=item.get("direction", "newest"),
+                            on_channel_resolved=lambda title, peer_id: self._channel_resolved(
+                                target, title, peer_id, scan_stop), **options,
+                        )
                 except asyncio.CancelledError:
                     raise
                 except UnsupportedSharedMonitorPeer as exc:
@@ -274,11 +294,12 @@ class AccountMonitorRuntime:
                     continue
                 except Exception as exc:
                     gate.finish(target, continuing=False)
+                    delay = comment_media.scan_retry_delay(exc) if "comment_parent" in item else 60
                     with self._monitor_controls:
                         if scan_stop.is_set():
                             continue
-                        self._next_at[target] = time.time() + 60
-                    self.log(f"[扫描异常] {target}: {exc}; 60秒后重试")
+                        self._next_at[target] = time.time() + delay
+                    self.log(f"[扫描异常] {target}: {exc}; {delay}秒后重试")
                     await asyncio.sleep(0)
                     continue
                 with self._monitor_controls:
@@ -322,20 +343,37 @@ class AccountMonitorRuntime:
         server_wait = 0
         unreadable_reply = False
         retry_reason = None
+        pending_transfer = None
+        deferred = None
         alternate = False
         target = item["target"]  # resolve using THIS account, not the scanner's alias
         realtime = item.get("mode") == "realtime"
-        label = "实时下载" if realtime else "监控下载"
+        label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
+        ticket = (self._slots.realtime_races.entry((peer, mid), self.account.id)
+                  if realtime and "comment_parent" not in item else None)
+
+        def claim_committed():
+            if on_claim_committed is not None:
+                on_claim_committed()
+            if ticket is not None:
+                ticket.committed()
+
         try:
             recovered = await recover_claimed(history, self.account.id, peer, mid, token=claim_token)
             if recovered is not None:
-                if on_claim_committed is not None:
-                    on_claim_committed()
+                claim_committed()
                 self.on_saved(self.account.id, f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
                 return
             # Do not import invites when real-time mode needs to reopen a peer.
             alternate = history.is_media_alternate(peer, mid)
-            if realtime or alternate:
+            is_comment = "comment_parent" in item
+            async def resolve_comment():
+                return await comment_media.transfer_comment(self.client, history, item, self.account.id, peer, mid)
+            async def refresh_comment():
+                return (await resolve_comment())[1]
+            if is_comment:
+                entity, message = await resolve_comment()
+            elif realtime or alternate:
                 from tgdl.realtime import resolve_realtime_peer
                 entity = await resolve_realtime_peer(
                     self.client, target, expected_peer_id=peer,
@@ -343,17 +381,20 @@ class AccountMonitorRuntime:
             else:
                 entity = await resolve_channel(self.client, target)
             require_shared_monitor_peer(entity)
-            if history_peer_id(entity) != peer:
+            if not is_comment and history_peer_id(entity) != peer:
                 # A username/invite may have been rebound since the scan.
                 if self.peer_by_target.get(target) == peer:
                     self.peer_by_target.pop(target, None)
                     self._next_at[target] = 0
                 self.log("[下载跳过] 监控目标已指向其他频道，重新扫描后再领取")
                 return
-            message = await self.client.get_messages(entity, ids=mid)
+            if not is_comment:
+                message = await self.client.get_messages(entity, ids=mid)
             if getattr(message, "date", None) is None:
                 unreadable_reply = True
                 return
+            if preview_policy.skips(message):
+                raise preview_policy.PreviewFiltered
             history.record_readable_message(self.account.id, peer, mid, token=claim_token)
             kind = classify_message(message)
             enabled_kinds = {value.strip() for value in item.get("types", "photo,video").split(",")
@@ -366,7 +407,9 @@ class AccountMonitorRuntime:
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
                 account_id=self.account.id,
             )
-            folder = channel_folder / ("photos" if kind == "photo" else "videos")
+            leaf = "photos" if kind == "photo" else "videos"
+            folder = (await comment_download_folder(channel_folder, peer, leaf)
+                      if is_comment else channel_folder / leaf)
             stats = DownloadStats()
             flow = MonitorFlow(
                 pause=pause if pause is not None else MonitorPause(),
@@ -374,13 +417,15 @@ class AccountMonitorRuntime:
                     limiter.auto_throttle.effective_chunks if limiter.auto_throttle is not None else chunks
                 ),
             )
+            pending_transfer = stats
             path = await _download_with_retry(
                 self.client, message, folder,
                 job.base or f"{message.date.strftime('%Y%m%d')}_{mid}",
                 stats, skip_existing=True, retries=retries,
                 chunk_concurrency=chunks, history=history, peer_id=peer,
                 account_id=self.account.id, claim_token=claim_token,
-                on_claim_committed=on_claim_committed,
+                on_claim_committed=claim_committed,
+                **({"realtime_ticket": ticket} if ticket is not None else {}),
                 on_saved=lambda detail: self.on_saved(
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
@@ -390,13 +435,17 @@ class AccountMonitorRuntime:
                     done, total, state, *rate
                 ),
                 monitor_flow=flow,
+                **({"refresh_message": refresh_comment,
+                    "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                 **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
-                   if tdln_batches is not None else {}),
+                   if tdln_batches is not None and not is_comment else {}),
             )
+            pending_transfer = None  # The optional metadata recheck is not a transfer.
             if stats.media_retry_reason:
                 # Keep the observed transfer failure even if its optional recheck fails.
                 retry_reason = stats.media_retry_reason
-                unreadable_reply = await recheck_missing_media(self.client, entity, mid, log=self.log)
+                unreadable_reply = (await refresh_comment() is None if is_comment else
+                                   await recheck_missing_media(self.client, entity, mid, log=self.log))
                 if unreadable_reply:
                     retry_reason = None
             if stats.failed and not stats.media_retry_reason:
@@ -406,6 +455,8 @@ class AccountMonitorRuntime:
                 cooldown = 300
         except asyncio.CancelledError:
             raise
+        except preview_policy.PreviewFiltered:
+            await finish_file_write(history.discard_filtered_claim, self.account.id, peer, mid, token=claim_token)
         except DownloadLeaseLost:
             self.log(f"[下载跳过] 下载租约已失效，放弃保存 {job.title}/{mid}")
         except UnsupportedSharedMonitorPeer as exc:
@@ -417,6 +468,8 @@ class AccountMonitorRuntime:
                 self._blocked.add(target)
                 self.log(f"[监控已暂停] {item.get('name') or '该目标'}：{exc}")
         except (FloodWaitError, FloodPremiumWaitError) as exc:
+            deferred = (pending_transfer if pending_transfer is not None
+                        and pending_transfer.media_server_wait else None)
             server_wait = max(0, int(exc.seconds))
             cooldown = max(60, server_wait)
             self.log(f"[账号限流] {target} 消息 {mid}；等待{cooldown}秒")
@@ -441,12 +494,23 @@ class AccountMonitorRuntime:
             else:
                 self.log(f"[下载异常] {target} 消息 {mid}: {exc}")
         finally:
+            if ticket is not None:
+                ticket.close()
             if retry_reason:
                 retry = history.finish_media_timeout(
                     self.account.id, peer, mid, token=claim_token, cooldown=server_wait,
+                    downloaded=stats.attempt_bytes, variant=stats.media_variant_key,
                 )
                 if retry is not None:
                     self.log(f"[{retry_reason}] {job.title}/{mid}｜第{retry.rounds}轮｜{retry.text()}")
+            elif deferred is not None:
+                result = history.finish_server_deferral(
+                    self.account.id, peer, mid, token=claim_token,
+                    cooldown=cooldown, downloaded=deferred.attempt_bytes,
+                    variant=deferred.media_variant_key,
+                )
+                if result is not None and result.stopped:
+                    self.log(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
             elif unreadable_reply:
                 retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
                 if retry is not None and on_unreadable is not None:
@@ -520,10 +584,11 @@ class AccountMonitorRuntime:
                 settings, download_dir=storage[0], temp_download_dir=storage[1],
             )
             key = (job.peer_id, job.message_id)
-            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key, item=item)
             slot = slots.acquire(
                 account_id, limit, job.peer_id if realtime else None,
                 file_key=key, scheduled_monitor=not realtime, borrow=borrow,
+                scheduled_comment="comment_parent" in item,
                 realtime_item=item if realtime else None, tdln_session=tdln_session,
                 tdln_group=tdln_batches if tdln_session is not None else None,
             )
@@ -657,13 +722,15 @@ class AccountMonitorRuntime:
                 try:
                     monitoring = self.monitoring
                     channels = self._channels() if monitoring or burst.preempted or capacity_pauses else ()
+                    channels = comment_media.monitor_rows(channels, self._comment_bindings)
                     by_target = {item["target"]: item for item in channels}
                     reserved = slots.reserved_peers()
                     saved_ordinary = slots.ordinary_capacity(account_id, workers)
                     # A permit already held by the preceding scheduled mode
                     # finishes even when a live lane takes over this peer.
                     draining = {key for key in active_slots
-                                if key[0] in reserved and key not in realtime_jobs and key not in retiring}
+                                if key not in realtime_jobs and key not in retiring
+                                and comment_media.directly_reserved(by_target.get(active[key][1]), key[0], reserved)}
                     # A yielded file still owns its lease and bytes. Retire it
                     # only when an edit made an ordinary resume impossible.
                     for key in burst.preempted | capacity_pauses:
@@ -683,7 +750,7 @@ class AccountMonitorRuntime:
                             self.log(f"[调度] {target}：暂停定时下载，让出名额给实时任务")
                         task, target, _began, token = active[key]
                         item = by_target.get(target)
-                        if (key[0] in reserved
+                        if (comment_media.directly_reserved(item, key[0], reserved)
                                 or item is None or item.get("mode") == "realtime"
                                 or slots.scheduled_lane_removed(account_id, workers)):
                             retiring.add(key)
@@ -808,7 +875,8 @@ class AccountMonitorRuntime:
                         channel_jobs = []
                         for item in channels:
                             target = item["target"]
-                            peer = self.peer_by_target.get(target)
+                            peer = (item.get("peer_id") if "comment_parent" in item
+                                    else self.peer_by_target.get(target))
                             if item.get("mode") == "realtime":
                                 continue
                             suspended = [
@@ -818,7 +886,8 @@ class AccountMonitorRuntime:
                             if suspended:
                                 channel_jobs.append((item, suspended))
                                 continue
-                            if (not peer or not item.get("enabled", True) or peer in reserved
+                            if (not peer or not item.get("enabled", True)
+                                    or comment_media.directly_reserved(item, peer, reserved)
                                     or target in self._blocked):
                                 continue
                             kinds = {value.strip() for value in
@@ -826,6 +895,7 @@ class AccountMonitorRuntime:
                             jobs = [
                                 job for job in history.pending_for_peer(
                                     peer, account_id=account_id, limit=6, kinds=kinds,
+                                    **comment_media.route_filter(item, account_id),
                                 )
                                 if (key := (job.peer_id, job.message_id)) not in active
                                 and slots.file_available(key)
@@ -1051,6 +1121,12 @@ class AccountMonitorRuntime:
             # While draining, UI operations must no longer treat this client
             # as available. Explicit cancel can still interrupt the drain.
             self.status = error_status or "正在停止"
+            owned_manual = [action.task for action in self.manual_actions if action.task is not None]
+            for action in tuple(self.manual_actions):
+                if not self._manual_drain_requested or error_status or not action.transfer:
+                    action.cancel()
+                else:
+                    action.stop.set()
             try:
                 if scan is not None:
                     if not scan.done():
@@ -1061,6 +1137,8 @@ class AccountMonitorRuntime:
                 if watch is not None:
                     watch.cancel()
                     await asyncio.gather(watch, return_exceptions=True)
+                if owned_manual:
+                    await asyncio.gather(*owned_manual, return_exceptions=True)
                 if self.link_task is not None:
                     await asyncio.gather(self.link_task, return_exceptions=True)
                 if self.client is not None:

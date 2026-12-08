@@ -272,3 +272,40 @@ def test_connected_secondary_monitor_stops_drains_and_cancels_without_logout(tmp
         asyncio.run(scenario())
     finally:
         history.close()
+
+
+def test_secondary_old_queued_preview_is_retired_before_tdln(tmp_path, monkeypatch):
+    from threading import Event
+    from telethon.tl.types import MessageMediaWebPage, WebPageEmpty
+    from tgdl import preview_policy
+    monkeypatch.setattr(preview_policy, "_ENABLED", Event())
+    preview_policy.save(tmp_path, True)
+    registry = AccountRegistry(tmp_path)
+    owner = create_runtime(registry, "secondary", "@public", True)
+    h = DownloadHistory(tmp_path / "tgdl_download_history.sqlite3")
+    h.enqueue_media([PendingMedia(123, 42, "@public", "Shared", "video", "42")])
+    async def resolve_preview(entity, ids):
+        return SimpleNamespace(id=ids, date=datetime.now(timezone.utc),
+                               media=MessageMediaWebPage(WebPageEmpty(77)))
+    owner.client.get_messages = resolve_preview
+    monkeypatch.setattr(multi_runtime, "resolve_channel", resolve)
+    settings = SimpleNamespace(download_dir=tmp_path, temp_download_dir=None, media_speed_kib=0,
+                               media_concurrency=1, media_retries=0, chunk_concurrency=1)
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("filtered job must never reach native transfer or tdln")
+    monkeypatch.setattr(multi_runtime, "_download_with_retry", forbidden)
+    async def run():
+        task = asyncio.create_task(owner._download_loop(settings))
+        try:
+            async def drained():
+                while h.pending_count():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(drained(), timeout=4)
+        finally:
+            owner.stop()
+            await asyncio.wait_for(task, timeout=8)
+        assert not h.active_claims() and not h.contains(123, 42) and not h.monitor_file_hold(123, 42)
+    try:
+        asyncio.run(run())
+    finally:
+        h.close()

@@ -63,6 +63,25 @@ def jobs(root, count):
     return BatchClient(messages), media
 
 
+class _ReadyBatch(TdlnBatches):
+    """Test a single batch without assuming how fast the OS prepares its files."""
+
+    def __init__(self, expected):
+        super().__init__(window=0)
+        self._expected = expected
+        self._ready = asyncio.Event()
+
+    async def _submit(self, media, uid, flow, before, live):
+        # Super appends the item synchronously before yielding to the pump.
+        if len(self._queue) + 1 == self._expected:
+            self._ready.set()
+        return await super()._submit(media, uid, flow, before, live)
+
+    async def _run_queue(self):
+        await self._ready.wait()  # The caller's watchdog bounds the whole scenario.
+        await super()._run_queue()
+
+
 async def start(batch, client, jobs):
     async def one(media, message, flow):
         selected = await batch.select(media)
@@ -93,7 +112,7 @@ def test_one_child_handles_four_exact_messages_with_limit_two_and_partial_succes
     monkeypatch.setattr(backend, "_run", run)
 
     async def scenario():
-        tasks = await start(TdlnBatches(window=.45), client, items)
+        tasks = await start(_ReadyBatch(len(items)), client, items)
         results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
         assert [(i, x[1]) for i, x in enumerate(results, 1) if isinstance(x, tuple)] == [(1, 3), (3, 3), (4, 3)]
         assert isinstance(results[1], backend.TdlnError)
@@ -139,7 +158,7 @@ def test_cancel_one_stops_and_reaps_old_child_then_recovers_finished_and_resumes
                 child_running = False
 
         monkeypatch.setattr(backend, "_run", run)
-        tasks = await start(TdlnBatches(window=.4), client, items)
+        tasks = await start(_ReadyBatch(len(items)), client, items)
         try:
             await asyncio.wait_for(entered.wait(), 4)
             tasks[0].cancel()
@@ -247,8 +266,10 @@ def test_dl_exit_is_settled_per_member_not_per_process(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_run", run)
 
     async def scenario():
-        tasks = await start(TdlnBatches(window=.35), client, items)
-        good, waiting, unknown, failed = await asyncio.gather(*tasks, return_exceptions=True)
+        tasks = await start(_ReadyBatch(len(items)), client, items)
+        good, waiting, unknown, failed = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), 6,
+        )
         assert good[0].read_bytes() == DATA
         assert isinstance(waiting, FloodWaitError) and 115 <= waiting.seconds <= 120
         assert isinstance(unknown, backend.TdlnUnconfirmed)

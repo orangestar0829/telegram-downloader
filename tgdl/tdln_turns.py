@@ -49,17 +49,19 @@ class TdlnChannelTurns:
 
         routes = {}
 
-        def route(job):
+        def route(item, job):
             key = job.peer_id, job.message_id
-            if key not in routes:
-                routes[key] = (slots.suspended_tdln_session(key) if key in paused
-                               else scheduled_session(session, history, key))
-            return routes[key]
+            if key in paused:
+                return slots.suspended_tdln_session(key)
+            route_key = key, "comment_parent" in item
+            if route_key not in routes:
+                routes[route_key] = scheduled_session(session, history, key, item=item)
+            return routes[route_key]
 
         ranks = {}
         parked = set()
         for item, jobs in channels:
-            if not jobs or route(jobs[0]) is None:
+            if not jobs or route(item, jobs[0]) is None:
                 continue
             peer = jobs[0].peer_id
             rank = int(item.get("priority", 0))
@@ -120,7 +122,7 @@ class TdlnChannelTurns:
         for item, jobs in channels:
             for job in jobs:
                 key = job.peer_id, job.message_id
-                backend = route(job)
+                backend = route(item, job)
                 if backend is not None and (
                     (job.peer_id not in allowed and not (key in paused and active))
                     or not slots.tdln_available(backend, group=group, peer=job.peer_id)

@@ -51,7 +51,7 @@ def test_batch_and_download_settings_are_separate_tabs():
     app.root = object()
     for name in ("type_photo", "type_video", "type_anim", "dl_limit", "media_concurrency_var",
                  "media_retries_var", "chunk_concurrency_var", "media_speed_kib_var",
-                 "monitor_auto_throttle_var", "realtime_extra_slots_var"):
+                 "monitor_auto_throttle_var", "realtime_extra_slots_var", "skip_link_previews_var"):
         setattr(app, name, object())
     app.ttk, batch = widgets()
     app._build_download_tab()
@@ -64,6 +64,8 @@ def test_batch_and_download_settings_are_separate_tabs():
 
     app.ttk, settings = widgets()
     app._build_download_settings_tab()
+    assert any(w.get("text") == "跳过链接预览媒体" and w.get("variable") is app.skip_link_previews_var
+               and w.get("command") == app._save_link_preview_filter for w in settings)
     assert any(w.get("command") == app._apply_media_settings for w in settings)
     assert any(w.get("command") == app._open_tdln_settings for w in settings)
     assert any(w.get("variable") is app.monitor_auto_throttle_var
@@ -95,7 +97,7 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext):
                  "chunk_concurrency_var", "media_speed_kib_var", "realtime_extra_slots_var",
                  "p_limit"):
         setattr(app, name, tk.StringVar(root))
-    for name in ("type_photo", "type_video", "type_anim", "p_no_previews",
+    for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var", "p_no_previews",
                  "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
         setattr(app, name, tk.BooleanVar(root))
     app._build_ui()
@@ -228,10 +230,33 @@ def test_window_resize_reserves_room_for_active_downloads_and_logs():
 
 
 def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
-    resources = {"bars": {}}
+    resources = {"bars": {}, "comboboxes": []}
+
+    class Var:
+        def __init__(self, *, value):
+            self.value = value
+            self.traces = []
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+            for callback in self.traces:
+                callback()
+
+        def trace_add(self, _, callback):
+            self.traces.append(callback)
 
     def widget(*args, **kwargs):
-        return SimpleNamespace(pack=lambda **kw: None, trace_add=lambda *_a: None, columnconfigure=lambda *_a, **_kw: None)
+        return SimpleNamespace(pack=lambda **kw: None, columnconfigure=lambda *_a, **_kw: None)
+
+    def combobox(*args, **kwargs):
+        resources["comboboxes"].append(kwargs)
+        return SimpleNamespace(pack=lambda **kw: None, configure=lambda **kw: kwargs.update(kw))
+
+    def entry(*args, **kwargs):
+        return SimpleNamespace(pack=lambda **kw: None, configure=lambda **kw: None)
 
     def tree(*args, **kwargs):
         resources["tree_options"] = kwargs
@@ -251,9 +276,9 @@ def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
 
     app = object.__new__(gui._App)
     app.root = object()
-    app.tk = SimpleNamespace(StringVar=widget, BooleanVar=widget)
+    app.tk = SimpleNamespace(StringVar=Var, BooleanVar=Var)
     app.ttk = SimpleNamespace(
-        Frame=widget, Label=widget, Entry=widget, Combobox=widget, Checkbutton=widget,
+        Frame=widget, Label=widget, Entry=entry, Combobox=combobox, Checkbutton=widget,
         Button=widget, Treeview=tree, Scrollbar=scrollbar,
     )
     app._monitor_refresh = lambda: None
@@ -264,6 +289,42 @@ def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
     assert resources["scroll_config"]["yscrollcommand"]
     assert resources["scroll_config"]["xscrollcommand"]
     assert resources["tree_grid"]["sticky"] == "ew"
+
+
+    direction, _ = resources["comboboxes"]
+    assert direction["state"] == "readonly"
+    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
+    assert direction["state"] == "disabled"
+    app.monitor_comments.set(True)
+    assert direction["state"] == "readonly"
+    app.monitor_direction_var.set("从旧到新")
+    app.monitor_comments.set(False)
+    assert direction["state"] == "disabled"
+    assert app.monitor_direction_var.get() == "从旧到新"
+    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.SCHEDULED])
+    assert direction["state"] == "readonly"
+
+
+def test_realtime_row_shows_comment_scan_direction_only_when_comments_enabled():
+    from tests.test_accounts_gui_consistency import FakeTree
+
+    app = object.__new__(gui._App)
+    app.monitor_tree = FakeTree()
+    app._refresh_monitor_button = lambda: None
+    app._selected_view_account = lambda: "secondary"
+    app._visible_monitor_next = dict
+    app._visible_monitor_running = lambda: True
+    live = {"target": "@channel", "mode": gui.REALTIME, "direction": "oldest",
+            "enabled": True, "minutes": 5}
+    app._visible_monitors = lambda: [live]
+    app._monitor_refresh()
+    assert app.monitor_tree.rows["0"][6] == "-"
+    live["include_comments"] = True
+    app._monitor_refresh()
+    assert app.monitor_tree.rows["0"][6] == "旧→新"
+    live["direction"] = "newest"
+    app._monitor_refresh()
+    assert app.monitor_tree.rows["0"][6] == "新→旧"
 
 
 def test_settings_dialog_is_positioned_before_showing_on_its_parent():

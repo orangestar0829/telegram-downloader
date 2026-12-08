@@ -14,6 +14,7 @@ from telethon.tl.types import (
     MessageMediaWebPage,
 )
 
+from tgdl import preview_policy
 from tgdl.downloader import (
     ALL_TYPES,
     DownloadStats,
@@ -21,8 +22,9 @@ from tgdl.downloader import (
     classify_message,
     resolve_channel,
     download_peer_key,
-    peer_download_folder,
+    manual_download_folder,
 )
+from tgdl.disk_probe import ensure_directory, finish_file_write
 from tgdl.http_fetch import USER_AGENT, download_http_asset
 from tgdl.links import ParsedLink, classify_url, extract_raw_urls
 from tgdl.public_http import public_session
@@ -101,12 +103,13 @@ async def parse_channel(
     dry_run: bool = False,
     catalog_only: bool = False,
     show_sensitive_details: bool = True,
+    account_id: str | None = None,
 ) -> ParserStats:
     if catalog_only:
         keep_previews = download_direct = download_torrents = False
     entity = await resolve_channel(client, target)
     title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
-    folder = peer_download_folder(download_dir, title, entity, create=not dry_run)
+    folder = await manual_download_folder(download_dir, title, entity, account_id=account_id, dry_run=dry_run)
     preview_photos = folder / "photos"
     preview_videos = folder / "videos"
     direct_dir = folder / "parsed" / "direct"
@@ -142,7 +145,8 @@ async def parse_channel(
                 preview_title = getattr(web, "title", None) or getattr(web, "site_name", None) or ""
 
             has_link = bool(urls) or isinstance(message.media, MessageMediaWebPage)
-            if keep_previews and has_link and kind in ALL_TYPES:
+            if (keep_previews and has_link and kind in ALL_TYPES
+                    and not (account_id is not None and preview_policy.skips(message))):
                 date_prefix = msg_date.strftime("%Y%m%d")
                 base = f"{date_prefix}_{message.id}"
                 if dry_run:
@@ -151,7 +155,10 @@ async def parse_channel(
                     stats.previews += 1
                 else:
                     dest = preview_photos if kind == "photo" else preview_videos
-                    dest.mkdir(parents=True, exist_ok=True)
+                    if account_id is None:
+                        dest.mkdir(parents=True, exist_ok=True)
+                    else:
+                        await ensure_directory(dest)
                     try:
                         before = preview_stats.saved
                         await _download_one(
@@ -161,9 +168,12 @@ async def parse_channel(
                             base,
                             skip_existing=True,
                             stats=preview_stats,
+                            **({"preview_admission": preview_policy.Admission()} if account_id is not None else {}),
                         )
                         if preview_stats.saved > before:
                             stats.previews += 1
+                    except preview_policy.PreviewFiltered:
+                        pass  # Still catalogue URLs, and keep independent direct-link actions.
                     except Exception as exc:
                         stats.failed += 1
                         print(f"preview failed {message.id}: {exc}")
@@ -233,7 +243,7 @@ async def parse_channel(
                         row["error"] = str(exc)
 
                 elif parsed.category == "telegram" and not catalog_only:
-                    extra = await _try_telegram_post(client, parsed, folder, msg_date, message.id)
+                    extra = await _try_telegram_post(client, parsed, folder, msg_date, message.id, account_id=account_id)
                     if extra:
                         row["downloaded"] = True
                         row["file"] = extra
@@ -244,7 +254,10 @@ async def parse_channel(
 
 
     if not dry_run:
-        write_catalog(catalog_path, rows)
+        if account_id is None:
+            write_catalog(catalog_path, rows)
+        else:
+            await finish_file_write(write_catalog, catalog_path, rows)
         print(f"[parser-bot] catalog: {catalog_path}")
         print(f"[parser-bot] markdown: {catalog_path.with_suffix('.md')}")
 
@@ -267,6 +280,7 @@ async def _try_telegram_post(
     folder: Path,
     msg_date: datetime,
     source_id: int,
+    *, account_id: str | None = None,
 ) -> str | None:
     from urllib.parse import urlparse
 
@@ -283,19 +297,25 @@ async def _try_telegram_post(
         else:
             return None
         message = await client.get_messages(entity, ids=msg_id)
-        if not isinstance(message, Message) or classify_message(message) is None:
+        if not isinstance(message, Message) or (account_id is not None and preview_policy.skips(message)):
             return None
         kind = classify_message(message)
+        if kind is None:
+            return None
         dest = folder / ("photos" if kind == "photo" else "videos")
-        dest.mkdir(parents=True, exist_ok=True)
+        if account_id is None:
+            dest.mkdir(parents=True, exist_ok=True)
+        else:
+            await ensure_directory(dest)
         stats = DownloadStats()
         await _download_one(
             client,
             message,
             dest,
-            f"{msg_date.strftime('%Y%m%d')}_{source_id}_tme{download_peer_key(entity)}_{msg_id}",
+            f"{msg_date.strftime('%Y%m%d')}_{source_id}_tme{download_peer_key(entity, account_id=account_id or 'default')}_{msg_id}",
             skip_existing=True,
             stats=stats,
+            **({"preview_admission": preview_policy.Admission()} if account_id is not None else {}),
         )
         if stats.saved:
             return f"telegram-post:{msg_id}"

@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
-    ChannelPrivateError,
+    AuthKeyError, AuthKeyNotFound, ChannelPrivateError, ForbiddenError, UnauthorizedError,
     FileReferenceEmptyError,
     FileReferenceExpiredError,
     FileReferenceInvalidError,
@@ -31,6 +31,10 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.functions.upload import (
+    GetCdnFileHashesRequest, GetCdnFileRequest, GetFileHashesRequest, GetFileRequest,
+    GetWebFileRequest, ReuploadCdnFileRequest,
+)
 from telethon.tl.types import (
     Channel,
     Chat,
@@ -42,6 +46,7 @@ from telethon.tl.types import (
     MessageMediaDocument,
     MessageMediaPhoto,
     MessageMediaWebPage,
+    PeerChannel,
     PeerChat,
     PeerUser,
     Photo,
@@ -55,7 +60,10 @@ from telethon.tl.types import (
 )
 from tqdm import tqdm
 
+from tgdl import preview_policy
+from tgdl.realtime_race import RealtimeSiblingSaved
 from tgdl.client import DiagnosticTelegramClient
+from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
     ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
 )
@@ -65,7 +73,7 @@ from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaTransferFailure, exhausted_request, monitor_media_requests,
 )
 from tgdl.cache_budget import optional_staging_reservation
-from tgdl.errors import ChannelAccessError
+from tgdl.errors import ChannelAccessError, TGDLInputError
 from tgdl.disk_probe import ensure_directory, finish_file_write, ledger_step, read_disk, read_ssd, setup_disk_folder
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
@@ -163,7 +171,7 @@ def classify_message(message: Message) -> str | None:
 
 def monitor_media(message: object, types: Set[str]) -> tuple[str, str] | None:
     """Return the same eligible kind and basename for scheduled and push discovery."""
-    if not isinstance(message, Message) or message.date is None:
+    if not isinstance(message, Message) or message.date is None or preview_policy.skips(message):
         return None
     kind = classify_message(message)
     if kind is None or kind not in types:
@@ -343,7 +351,7 @@ def download_peer_key(entity: object, *, account_id: str = "default") -> str:
     except TypeError:
         # A minimal resolved entity supplied by an offline client adapter.
         peer_id = int(entity.id)
-    if isinstance(entity, (Chat, ChatForbidden, PeerChat, PeerUser, User)):
+    if isinstance(entity, (Chat, ChatEmpty, ChatForbidden, PeerChat, PeerUser, User, UserEmpty)):
         return f"{safe_name(account_id)}_{peer_id}"
     return str(peer_id)
 
@@ -541,6 +549,29 @@ async def monitor_download_folder(root: Path, title: str, entity: object, *,
     )
 
 
+def _comment_folder(channel, group, leaf):
+    location = channel
+    for part in ("评论", str(group), leaf):
+        location = location / part
+        if is_link_or_reparse_point(location):
+            raise TGDLInputError("评论目录包含链接或目录联接，请更换保存位置")
+    return location
+
+
+async def comment_download_folder(channel, group, leaf):
+    return await read_disk(_comment_folder, channel, group, leaf, path=channel)
+
+
+async def manual_download_folder(root, title, entity, *, account_id=None, dry_run=False):
+    """Preserve CLI semantics; GUI folder lookup/registration stays off its shared loop."""
+    if account_id is None:
+        return peer_download_folder(root, title, entity, create=not dry_run)
+    if dry_run:
+        return await read_disk(lambda: peer_download_folder(root, title, entity, account_id=account_id,
+                                                            create=False), path=root)
+    return await monitor_download_folder(root, title, entity, account_id=account_id)
+
+
 def unique_path(path: Path) -> Path:
     if not path.exists():
         return path
@@ -648,6 +679,23 @@ async def recheck_missing_media(client, entity, message_id: int, *, log=print) -
     return getattr(message, "date", None) is None
 
 
+def _is_media_server_wait(exc) -> bool:
+    if getattr(exc, "tgdl_confirmed_tdln_wait", False):
+        return True
+    request = exc.request
+    # Telethon can wrap an upload request, e.g. InvokeWithoutUpdatesQuery.
+    # Its internal GetMessages/GetUsers for reference or login recovery are
+    # still metadata, even if an earlier request in this lease sent bytes.
+    for _ in range(4):
+        if isinstance(request, (GetFileRequest, GetCdnFileRequest, GetWebFileRequest,
+                                GetFileHashesRequest, GetCdnFileHashesRequest, ReuploadCdnFileRequest)):
+            return True
+        request = getattr(request, "query", None)
+        if request is None:
+            break
+    return False
+
+
 class DownloadStats:
     @property
     def media_retry_reason(self) -> str | None:
@@ -662,6 +710,9 @@ class DownloadStats:
         self.media_timeout = False
         self.media_failure = False
         self.backend_setup_error = False
+        self.attempt_bytes = 0
+        self.media_server_wait = False
+        self.media_variant_key: str | None = None
         self.more_pending = False
         self.matched = 0
         self.first_message_id = 0
@@ -671,6 +722,10 @@ class DownloadStats:
         self.scan_paused = False
         self.queued = 0
         self.scanned_messages = 0
+
+    def observe_transfer_bytes(self, written: int) -> None:
+        # No lifecycle status (including synthesized 100%) is transfer evidence.
+        self.attempt_bytes = max(self.attempt_bytes, int(written))
 
 
 class DownloadLeaseLost(RuntimeError):
@@ -685,6 +740,43 @@ def history_peer_id(entity) -> int:
     """Separate Telegram Chat IDs from Channel IDs without rewriting old channels."""
     raw_id = int(entity.id)
     return -raw_id if isinstance(entity, (Chat, ChatEmpty, ChatForbidden)) else raw_id
+
+
+@asynccontextmanager
+async def manual_history_scope(factory, *, offload):
+    """A GUI session must neither block its shared loop nor leak a late SQLite open."""
+    history = None
+
+    def remember(value):
+        nonlocal history
+        history = value
+
+    try:
+        if factory is not None:
+            if offload:
+                await finish_file_write(factory, on_result=remember)
+            else:
+                history = factory()
+        yield history
+    finally:
+        if history is not None:
+            if offload:
+                await finish_file_write(history.close, must_run=True)
+            else:
+                history.close()
+
+
+def manual_history_peer(entity, account_id: str) -> int | None:
+    """Basic-group message numbers are local to the logged-in account."""
+    if isinstance(entity, (Chat, ChatEmpty, ChatForbidden, PeerChat)) and account_id != "default":
+        # Secondary basic groups are not monitored. Use their account-bound
+        # folder's file checks; never consult/write the original account's ledger.
+        return None
+    if isinstance(entity, PeerChat):
+        return -entity.chat_id
+    if isinstance(entity, PeerChannel):
+        return entity.channel_id
+    return history_peer_id(entity)
 
 
 def require_shared_monitor_peer(entity):
@@ -849,6 +941,7 @@ async def download_channel(
     temp_download_dir: Path | None = None,
     on_progress: ProgressCallback | None = None,
     gui_slots: SlotCoordinator | None = None,
+    account_id: str = "default",
 ) -> DownloadStats:
     entity = await resolve_channel(client, target)
     title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
@@ -860,10 +953,14 @@ async def download_channel(
             on_saved(labeled)
         else:
             print(labeled)
-    folder = peer_download_folder(download_dir, title, entity, create=not dry_run)
+    folder = await manual_download_folder(download_dir, title, entity, dry_run=dry_run,
+                                          account_id=account_id if gui_slots is not None else None)
     photos_dir = folder / "photos"
     videos_dir = folder / "videos"
-    if not dry_run:
+    if gui_slots is not None and not dry_run:
+        await ensure_directory(photos_dir)
+        await ensure_directory(videos_dir)
+    elif not dry_run:
         photos_dir.mkdir(parents=True, exist_ok=True)
         videos_dir.mkdir(parents=True, exist_ok=True)
 
@@ -879,8 +976,8 @@ async def download_channel(
     monitored = monitor_direction in ("newest", "oldest") and not dry_run
     if monitored and monitor_batch_size < 1:
         raise ValueError("monitor_batch_size must be positive")
-    history = DownloadHistory() if not dry_run else None
-    peer_id = history_peer_id(entity)
+    peer_id = manual_history_peer(entity, account_id) if gui_slots is not None else history_peer_id(entity)
+    factory = DownloadHistory if not dry_run and peer_id is not None else None
     scan_upper = 0
     scan_completed = 0
     scan_cursor = 0
@@ -889,13 +986,17 @@ async def download_channel(
     reached_batch_limit = False
     batch_ids: list[int] = []
 
-    if monitored and history is not None:
-        media_types = ",".join(sorted(types))
-        scan_completed, scan_upper, scan_cursor, saved_direction = history.scan_state(peer_id)
-        if history.scan_media_types(peer_id) not in ("", media_types):
+    offload = gui_slots is not None
+    media_types = ",".join(sorted(types))
+
+    async def prepare_scan(history):
+        nonlocal scan_upper, scan_cursor, scan_completed, interrupted
+        scan_completed, scan_upper, scan_cursor, saved_direction = await ledger_step(offload, history.scan_state, peer_id)
+        old_types = await ledger_step(offload, history.scan_media_types, peer_id)
+        if old_types not in ("", media_types):
             # Newly enabled media types require a safe one-time full re-scan.
             scan_completed, scan_upper, scan_cursor = 0, 0, 0
-        elif history.scan_media_types(peer_id) == "" and scan_completed:
+        elif not old_types and scan_completed:
             # Unknown legacy scan filter: replay history rather than skip media.
             scan_completed, scan_upper, scan_cursor = 0, 0, 0
         starting_cycle = not scan_upper
@@ -909,7 +1010,7 @@ async def download_channel(
             if scan_upper <= scan_completed:
                 scan_upper = 0
             else:
-                history.save_scan_state(peer_id, scan_completed, scan_upper, 0, monitor_direction, media_types)
+                await ledger_step(offload, history.save_scan_state, peer_id, scan_completed, scan_upper, 0, monitor_direction, media_types)
         stats.scan_upper = scan_upper
         stats.scan_completed = scan_completed
         print(
@@ -919,18 +1020,19 @@ async def download_channel(
 
         # Retry failures once per scan window, including when nothing new
         # arrived; do not retry the same failures on every 100-item batch.
-        for failed_id in history.failures(peer_id, limit=20) if starting_cycle else []:
+        for failed_id in await ledger_step(offload, history.failures, peer_id, limit=20) if starting_cycle else []:
             if stop_event is not None and stop_event.is_set():
                 interrupted = True
                 break
             try:
                 failed_message = await client.get_messages(entity, ids=failed_id)
                 if not isinstance(failed_message, Message) or failed_message.date is None:
-                    history.clear_failure(peer_id, failed_id)
+                    await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
-                failed_kind = classify_message(failed_message)
+                failed_kind = (None if gui_slots is not None and preview_policy.skips(failed_message)
+                               else classify_message(failed_message))
                 if failed_kind not in types:
-                    history.clear_failure(peer_id, failed_id)
+                    await ledger_step(offload, history.clear_failure, peer_id, failed_id)
                     continue
                 failed_dir = photos_dir if failed_kind == "photo" else videos_dir
                 failed_base = f"{failed_message.date.strftime('%Y%m%d')}_{failed_id}"
@@ -943,13 +1045,9 @@ async def download_channel(
                 )
             except Exception as exc:
                 print(f"[监控] 重试消息 {failed_id} 失败：{exc}")
-        if interrupted:
-            history.close()
-            return stats
-        if not scan_upper:
-            history.close()
+        if not scan_upper and not interrupted:
             print(f"[监控] {title}: 没有新增消息")
-            return stats
+        return not interrupted and bool(scan_upper)
 
     async def jobs():
         nonlocal scanned, interrupted, last_seen, reached_batch_limit
@@ -984,6 +1082,9 @@ async def download_channel(
             msg_date = message.date if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
             if since is not None and msg_date < since:
                 break
+            if gui_slots is not None and preview_policy.skips(message):
+                stats.skipped += 1
+                continue
             kind = classify_message(message)
             if kind is None or kind not in types:
                 continue
@@ -1003,7 +1104,9 @@ async def download_channel(
             dest_dir = photos_dir if kind == "photo" else videos_dir
             yield message, dest_dir, base
 
-    try:
+    async with manual_history_scope(factory, offload=offload) as history:
+        if monitored and history is not None and not await prepare_scan(history):
+            return stats
         try:
             await download_many(
                 client, jobs(), stats=stats, concurrency=concurrency,
@@ -1013,23 +1116,23 @@ async def download_channel(
                 on_saved=saved_with_source,
                 stop_event=stop_event,
                 temp_download_dir=temp_download_dir,
-                on_progress=on_progress, gui_slots=gui_slots,
+                on_progress=on_progress, gui_slots=gui_slots, account_id=account_id,
             )
             if monitored and history is not None:
                 # A failed download is durably queued before committing cursor.
                 for message_id in batch_ids:
-                    if not history.contains(peer_id, message_id):
-                        history.mark_failure(peer_id, message_id)
+                    if not await ledger_step(offload, history.contains, peer_id, message_id):
+                        await ledger_step(offload, history.mark_failure, peer_id, message_id)
                 if last_seen and not interrupted:
                     scan_cursor = last_seen
                 if not interrupted and not reached_batch_limit:
-                    history.save_scan_state(peer_id, scan_upper, 0, 0, monitor_direction, media_types)
+                    await ledger_step(offload, history.save_scan_state, peer_id, scan_upper, 0, 0, monitor_direction, media_types)
                     print(
                         f"[监控] {title}: 本轮区间扫描完成，检查点={scan_upper}，"
                         f"本批消息ID={stats.first_message_id or '-'}→{stats.last_message_id or '-'}"
                     )
                 elif last_seen and not interrupted:
-                    history.save_scan_state(peer_id, scan_completed, scan_upper, scan_cursor, monitor_direction, media_types)
+                    await ledger_step(offload, history.save_scan_state, peer_id, scan_completed, scan_upper, scan_cursor, monitor_direction, media_types)
                     stats.more_pending = True
                     print(
                         f"[监控] {title}: 批次完成，消息ID={stats.first_message_id}→{stats.last_message_id}，"
@@ -1038,9 +1141,6 @@ async def download_channel(
         except FloodWaitError as exc:
             print(f"\nRate limited. Wait {exc.seconds}s then retry this channel.")
             raise
-    finally:
-        if history is not None:
-            history.close()
 
     print(
         f"\nDone. saved={stats.saved} skipped={stats.skipped} failed={stats.failed} matched={scanned}"
@@ -1171,12 +1271,16 @@ async def _download_one(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    realtime_ticket=None,
     scheduled_tdln_settings=None,
     tdln_batches=None,
     thread_reference: bool = False,
+    preview_admission: preview_policy.Admission | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
+    if preview_admission is not None:
+        preview_admission.check(message)
     has_claim = account_id is not None or claim_token is not None
     if has_claim and (history is None or peer_id is None or not account_id or not claim_token):
         raise ValueError("Monitor downloads require history, peer, account and claim token")
@@ -1216,7 +1320,7 @@ async def _download_one(
 
     transfer_started = False
 
-    def begin_transport() -> None:
+    def admit_lease() -> None:
         nonlocal transfer_started
         if transfer_started:
             return
@@ -1227,6 +1331,22 @@ async def _download_one(
             if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
         transfer_started = True
+
+    def begin_transport() -> None:
+        # Manual jobs acquire their lease off-loop before disk preparation.
+        # Only the first media dispatch, not preparing an empty file, starts
+        # the transfer for purposes of a live preference change.
+        if preview_admission is not None:
+            preview_admission.check(message)
+        admit_lease()
+        # Acquiring a monitored lease can wait for a SQLite writer. The UI
+        # is another thread, so check again after that wait, at RPC admission.
+        if preview_admission is not None:
+            preview_admission.begin(message)
+
+    def begin_manual_chunk() -> None:
+        manual_link()
+        begin_transport()
 
     def preflight_skip():
         stats.skipped += 1
@@ -1246,6 +1366,11 @@ async def _download_one(
         tdln = select_tdln_media(scheduled_tdln_settings, message, peer_id, account_id,
                                  dest_dir, monitor_flow)
     expected_size, expected_suffix = ((tdln.size, tdln.suffix) if tdln is not None else _media_variant(target))
+    track_deferral = has_claim and monitor_flow is not None and not manual_link
+    if track_deferral and (identity := _download_media_identity(message)) is not None:
+        media_class, media_id, variant = identity
+        stats.media_variant_key = repr((media_class.__name__, media_id, variant))
+
 
     async def adopt_existing(path: Path, size: int) -> tuple[Path, bool] | None:
         result = await record_claimed(lambda: (path, False), existing=(path, size))
@@ -1326,13 +1451,16 @@ async def _download_one(
             media_started = time.monotonic()
             governor = monitor_flow.limiter.auto_throttle if monitor_flow is not None else None
             if manual_link:
-                await ledger_step(True, begin_transport)
+                await ledger_step(True, admit_lease)
             tdln_resumed = None
             with (
+                realtime_ticket.transport() if realtime_ticket is not None else nullcontext(),
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):
                 def progress(current: int, total: int) -> None:
+                    if track_deferral:
+                        stats.observe_transfer_bytes(current)
                     bar.total = total or bar.total
                     bar.n = current
                     bar.refresh()
@@ -1360,12 +1488,18 @@ async def _download_one(
                     nonlocal last_monitored_bytes
                     last_monitored_bytes = None
 
+                def chunk_bytes(amount: int) -> None:
+                    bar.update(amount)
+                    transfer.advance(amount)
+                    if track_deferral:
+                        stats.observe_transfer_bytes(transfer.done)
+
                 async def direct_transfer(file: str, callback: Callable) -> Path | str | None:
                     # MediaIdle starts this coroutine in its own task. A live
                     # mode change can still land after the caller queued it.
-                    begin_transport()
                     if manual_link:
                         manual_link()
+                    begin_transport()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
@@ -1429,17 +1563,26 @@ async def _download_one(
 
                     download, args = ((tdln.download, ()) if tdln_batches is None
                                       else (tdln_batches.download, (tdln,)))
-                    saved, tdln_resumed = await download(
-                        *args, client, message, monitor_flow, begin_tdln,
-                        lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
-                        live_progress=tdln_progress if on_progress is not None else None,
-                    )
+                    try:
+                        saved, tdln_resumed = await download(
+                            *args, client, message, monitor_flow, begin_tdln,
+                            lambda current, total: transfer.emit("核对成品", done=current, total=total, force=True),
+                            live_progress=tdln_progress if on_progress is not None else None,
+                        )
+                    except (FloodWaitError, FloodPremiumWaitError, MediaTransferFailure) as exc:
+                        if track_deferral and (isinstance(exc, MediaTransferFailure) or _is_media_server_wait(exc)):
+                            # Use verified disk checkpoint evidence, independent
+                            # of the best-effort UI samples emitted by the child.
+                            written = await tdln.deferral_bytes()
+                            if written is not None:
+                                stats.observe_transfer_bytes(written)
+                        raise
                 elif use_chunks and monitor_flow is not None:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
                     try:
                         saved = await monitor_download_document(
                             client, document, chunk_output, monitor_flow,
-                            on_bytes=lambda n: (bar.update(n), transfer.advance(n)),
+                            on_bytes=chunk_bytes,
                             before_request=begin_transport,
                         )
                         mode = "监控动态分块"
@@ -1461,7 +1604,7 @@ async def _download_one(
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
-                            **({"before_request": manual_link} if manual_link else {}),
+                            **({"before_request": begin_manual_chunk} if manual_link else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
                     except ChunkDownloadStalled as exc:
@@ -1639,18 +1782,23 @@ async def _download_with_retry(
     realtime_publish: Callable | None = None,
     realtime_account: str | None = None,
     realtime_begin: Callable[[], bool] | None = None,
+    realtime_ticket=None,
     scheduled_tdln_settings=None,
     tdln_batches=None,
     refresh_message: Callable | None = None,
+    progress_source: str | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
 ) -> Path | None:
+    preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
     last_progress = None
+    # Override only the visible text, including synthetic preflight/retry events.
+    display_label = f"{progress_source} / {base}" if progress_source else None
 
     def progress(key, label, done, total, state, *rate):
         nonlocal finalized, last_progress
-        last_progress = (key, label, done, total)
+        last_progress = (key, display_label or label, done, total)
         if state in ("完成", "已跳过"):
             finalized = True
         on_progress(*last_progress, state, *rate)
@@ -1694,14 +1842,34 @@ async def _download_with_retry(
                 claim_token=claim_token,
                 on_claim_committed=on_claim_committed, realtime_publish=realtime_publish,
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
+                **({"realtime_ticket": realtime_ticket} if realtime_ticket is not None else {}),
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
+                **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
+        except RealtimeSiblingSaved:
+            stats.skipped += 1
+            report("已跳过", existing_only=True)
+            print(f"[实时去重] {peer_id}/{message.id}：另一账号已保存，停止传输")
+            return None
+        except preview_policy.PreviewFiltered:
+            report("已跳过", existing_only=True)
+            raise
         except (asyncio.CancelledError, DownloadLeaseLost):
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            # Retrying more files with a denied session or unwritable destination
+            # cannot repair this one-off job. Surface the cause to its caller.
+            if manual_link and (
+                isinstance(exc, (UnauthorizedError, AuthKeyError, AuthKeyNotFound, ForbiddenError,
+                                 ChannelPrivateError, UnsafeStagingRoot, ChunkWriteError,
+                                 PermissionError, sqlite3.DatabaseError))
+                or isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS)
+            ):
+                report("失败")
+                raise
             if refresh_message is not None and isinstance(exc, (
                 FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
                 FilerefUpgradeNeededError,
@@ -1720,7 +1888,7 @@ async def _download_with_retry(
                         report("失败")
                         raise
                     identity = _download_media_identity(message)
-                    if (identity is not None and updated.id == message.id
+                    if (identity is not None and updated is not None and updated.id == message.id
                             and updated.peer_id == message.peer_id and _download_media_identity(updated) == identity):
                         message, delay = updated, 0
                         continue
@@ -1738,6 +1906,9 @@ async def _download_with_retry(
             ):
                 # Both raw wait classes can escape Telethon's auto-sleep
                 # threshold. Don't turn a monitor wait into a short file retry.
+                # Distinguish the actual payload from metadata recovery,
+                # a tdln login lookup, or an already-known local deadline.
+                stats.media_server_wait = _is_media_server_wait(exc)
                 report("限流等待")
                 raise
             if scheduled_tdln_settings is not None:
@@ -1773,6 +1944,58 @@ async def _download_with_retry(
     return None
 
 
+_MANUAL_RENEW_SECONDS = 30
+
+
+class _ManualDrain(DownloadLeaseLost):
+    """A graceful stop declined this file, not its already-active siblings."""
+
+
+async def _claimed_manual_file(history, account, key, stats, transfer, permit_network):
+    """One-off media: use the monitor's lease, never enqueue or reset retry state."""
+    claim = None
+    def remember(value):
+        nonlocal claim
+        claim = value
+
+    try:
+        # A running SQLite write must report its token even if we just cancelled.
+        await finish_file_write(history.try_claim, account, *key, manual_link=True, on_result=remember)
+        if claim is None:
+            stats.skipped += 1
+            return None
+
+        committed = False
+        finalize = asyncio.Lock()
+        def mark_committed():
+            nonlocal committed
+            committed = True
+        async def watch():
+            while True:
+                await asyncio.sleep(_MANUAL_RENEW_SECONDS)
+                if not committed and not await finish_file_write(history.renew_claim, account, *key, token=claim):
+                    # Our own commit may already have consumed the lease.
+                    async with finalize:
+                        if not committed:
+                            raise DownloadLeaseLost(f"下载资格已变更：{key[1]}")
+
+        job = asyncio.create_task(transfer(account_id=account, claim_token=claim,
+                                          on_claim_committed=mark_committed, manual_link=permit_network,
+                                          claim_finalize=finalize))
+        guard = asyncio.create_task(watch())
+        try:
+            done, _ = await asyncio.wait((job, guard), return_when=asyncio.FIRST_COMPLETED)
+            return job.result() if job in done else guard.result()
+        finally:
+            for task in (job, guard):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(job, guard, return_exceptions=True)
+    finally:
+        if claim is not None:
+            await finish_file_write(history.release_claim, account, *key, token=claim, must_run=True)
+
+
 async def download_many(
     client: TelegramClient,
     jobs: AsyncIterable[tuple[Message, Path, str]],
@@ -1790,6 +2013,7 @@ async def download_many(
     on_progress: ProgressCallback | None = None,
     gui_slots: SlotCoordinator | None = None,
     gallery_history: DownloadHistory | None = None,
+    account_id: str = "default",
 ) -> list[Path]:
     """Bounded multi-file concurrency (not parallel chunks of one video)."""
     if not 1 <= concurrency <= 8:
@@ -1806,8 +2030,12 @@ async def download_many(
         finished, pending = await asyncio.wait(
             pending, return_when=asyncio.FIRST_COMPLETED
         )
-        for task in finished:
-            path = task.result()  # propagate FloodWaitError; stop remaining work
+        # Retrieve even simultaneous terminal errors; the first still stops
+        # this batch and the outer finally drains unfinished transfers.
+        outcomes = await asyncio.gather(*finished, return_exceptions=True)
+        for path in outcomes:
+            if isinstance(path, BaseException):
+                raise path
             if path is not None:
                 saved.append(path)
 
@@ -1816,47 +2044,75 @@ async def download_many(
     async def transfer(message, dest_dir, base):
         nonlocal waiting_for_capacity
         token = None
-        ledger = history
+        waiting = False
+        ledger = history if history is not None else gallery_history
+        started = False
+
+        def permit_network():
+            nonlocal started
+            if not started and stop_event is not None and stop_event.is_set():
+                raise _ManualDrain()
+            started = True
+
         try:
             if gui_slots is not None:
                 key = (peer_id, message.id) if peer_id is not None else None
                 while True:
+                    if preview_policy.skips(message):
+                        raise preview_policy.PreviewFiltered
                     if stop_event is not None and stop_event.is_set():
                         return None
                     # A cooperatively paused monitor can own the SQLite lease
                     # without occupying a slot. Don't wait on its own file:
                     # the ordinary scheduler yields to manual jobs.
-                    coordination_ledger = history if history is not None else gallery_history
-                    if (coordination_ledger is not None and peer_id is not None and
-                            coordination_ledger.has_live_claim(peer_id, message.id)):
+                    if key is not None and (not gui_slots.file_available(key) or
+                            ledger is not None and await finish_file_write(ledger.has_live_claim, *key)):
                         stats.skipped += 1
                         return None
-                    workers = gui_slots.account_limit("default", concurrency)
-                    token = gui_slots.acquire("default", workers, file_key=key)
+                    workers = gui_slots.account_limit(account_id, concurrency)
+                    token = gui_slots.acquire(account_id, workers, file_key=key)
                     if token is not None:
+                        if waiting:
+                            gui_slots.wait_manual(account_id, False)
+                            waiting = False
                         if waiting_for_capacity:
                             print("[手动下载] 普通名额已释放，继续下载。")
                             waiting_for_capacity = False
-                        if gallery_history is not None and peer_id in gui_slots.reserved_peers():
-                            ledger = gallery_history
                         break
-                    if gui_slots.ordinary_capacity("default", workers) == 0 and not waiting_for_capacity:
+                    if gui_slots.ordinary_capacity(account_id, workers) == 0 and not waiting_for_capacity:
                         print("[手动下载] 正在等待普通名额：实时频道已占满本账号名额。"
                               "可暂停一个实时频道、提高并发或取消本次手动下载。")
                         waiting_for_capacity = True
+                    if not waiting:
+                        gui_slots.wait_manual(account_id, True)
+                        waiting = True
                     await asyncio.sleep(0.1)
-            path = await _download_with_retry(
-                client, message, dest_dir, base, stats,
-                skip_existing=skip_existing, retries=retries,
-                chunk_concurrency=chunk_concurrency, history=ledger, peer_id=peer_id,
-                on_saved=on_saved, temp_download_dir=temp_download_dir, on_progress=on_progress,
-            )
-            if (path is not None and gallery_history is not None and ledger is None
-                    and gui_slots is not None and peer_id in gui_slots.reserved_peers()):
-                # Monitoring was enabled while this gallery file was in flight.
-                gallery_history.mark_saved(peer_id, message.id, dest_dir.name, path)
-            return path
+
+            async def transfer_file(**claim_options):
+                return await _download_with_retry(
+                    client, message, dest_dir, base, stats,
+                    skip_existing=skip_existing, retries=retries,
+                    chunk_concurrency=chunk_concurrency, history=ledger, peer_id=peer_id,
+                    on_saved=on_saved, temp_download_dir=temp_download_dir, on_progress=on_progress,
+                    **claim_options,
+                )
+            if gui_slots is None:
+                return await transfer_file()
+            if peer_id is None or ledger is None:
+                return await transfer_file(manual_link=permit_network)
+            # A slot alone cannot fence another app's scan or a late push.
+            return await _claimed_manual_file(ledger, account_id, key, stats, transfer_file, permit_network)
+        except preview_policy.PreviewFiltered:
+            stats.skipped += 1
+            return None
+        except _ManualDrain:
+            return None
+        except DownloadLeaseLost:
+            stats.skipped += 1
+            return None
         finally:
+            if waiting:
+                gui_slots.wait_manual(account_id, False)
             if token is not None:
                 gui_slots.release(token)
 

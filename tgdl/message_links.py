@@ -6,8 +6,8 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from telethon.errors import ChannelPrivateError
-from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
-from telethon.tl.types import Channel, Message, PeerChannel
+from telethon.tl.functions.messages import GetRepliesRequest
+from telethon.tl.types import Channel, Message, MessageEmpty, PeerChannel
 
 from tgdl.errors import TGDLInputError
 
@@ -81,20 +81,34 @@ class LinkRequest:
 
 
 @dataclass(frozen=True)
+class ThreadOrigin:
+    marker_mid: int  # album member that actually advertises a comment button
+    album_grouped_id: int | None
+    root: int       # verified forwarded message in the discussion group
+    forwarded_mid: int  # original channel post identified by this forward
+
+
+@dataclass(frozen=True)
 class LinkedMedia:
     message: Message
     channel: Channel  # visible source folder
     peer: int         # actual transfer peer / history key
     comment: bool
+    original_mid: int | None = None
+    thread_origin: ThreadOrigin | None = None
 
 
 def _channel_id(peer):
     return peer.channel_id if isinstance(peer, PeerChannel) else None
 
 
-def _permitted(obj):
+class LinkedItemUnavailable(TGDLInputError):
+    """Only this specific item disappeared or is protected, not its entire source."""
+
+
+def _permitted(obj, error=TGDLInputError):
     if getattr(obj, "noforwards", False):
-        raise TGDLInputError("该频道或消息开启了内容保护，不下载")
+        raise error("该频道或消息开启了内容保护，不下载")
 
 
 async def _channel(client, peer):
@@ -106,11 +120,19 @@ async def _channel(client, peer):
     return obj
 
 
-async def _post(client, source, mid):
+def _deleted(message, peer, mid):
+    return isinstance(message, MessageEmpty) and message.id == mid and (
+        message.peer_id is None or _channel_id(message.peer_id) == peer)
+
+
+async def _post(client, source, mid, *, target=False):
     m = await client.get_messages(source, ids=mid)
+    error = LinkedItemUnavailable if target else TGDLInputError
+    if m is None or _deleted(m, source.id, mid):
+        raise error("这条消息已删除或当前账号不可读取")
     if not isinstance(m, Message) or m.date is None or m.id != mid or _channel_id(m.peer_id) != source.id:
         raise TGDLInputError("这条消息已删除或当前账号不可读取")
-    _permitted(m)
+    _permitted(m, error)
     return m
 
 
@@ -120,7 +142,7 @@ async def resolve_link(client, request: LinkRequest):
     reply = target.mid if request.original else target.comment
     try:
         source = await _channel(client, parent.peer)
-        post = await _post(client, source, parent.mid)
+        post = await _post(client, source, parent.mid, target=reply is None)
     except TGDLInputError:
         raise
     except (ValueError, ChannelPrivateError) as exc:
@@ -135,24 +157,35 @@ async def resolve_link(client, request: LinkRequest):
         raise TGDLInputError("这个原帖没有可访问的评论区")
     if request.original and group_id != target.peer:
         raise TGDLInputError("评论链接不属于这个原帖的讨论组")
-    discussion = await client(GetDiscussionMessageRequest(source, parent.mid))
-    roots = [m for m in discussion.messages if _channel_id(getattr(m, "peer_id", None)) == group_id
-             and getattr(getattr(m, "fwd_from", None), "channel_post", None) == parent.mid
-             and _channel_id(getattr(getattr(m, "fwd_from", None), "from_id", None)) == source.id]
-    group = next((g for g in discussion.chats
-                  if isinstance(g, Channel) and g.id == group_id and g.megagroup), None)
-    if len(roots) != 1 or group is None or not 0 < roots[0].id < reply:
+    from tgdl.link_thread import discussion_root
+
+    binding = await discussion_root(client, source, post)
+    if binding is None or binding[1] >= reply:
         raise TGDLInputError("无法在这个原帖下确认指定评论")
-    _permitted(group)
-    _permitted(roots[0])
-    root = roots[0].id
+    group, root = binding
+    message = await _read_reply(client, source, group, root, reply)
+    return LinkedMedia(message, source, group_id, True)
+
+
+async def _read_reply(client, source, group, root, reply):
+    """Read exactly one visible item within an already validated thread."""
+    group_id = group.id
     # Telegram slices before applying min/max. For INT_MAX no newer ID exists.
     upper = reply + 1 if reply < MAX_MESSAGE_ID else 0
     page = await client(GetRepliesRequest(group, root, upper, None, 0, 1, upper, reply - 1, 0))
-    matches = [m for m in page.messages if isinstance(m, Message) and m.date is not None
-               and m.id == reply and _channel_id(m.peer_id) == group_id
-               and getattr(getattr(m, "reply_to", None), "reply_to_top_id", None) in (None, root)]
-    if len(matches) != 1:
+    for entity in getattr(page, "chats", ()):
+        if isinstance(entity, Channel) and entity.id in (source.id, group_id):
+            _permitted(entity)
+    messages = getattr(page, "messages", None)
+    if isinstance(messages, (list, tuple)) and (
+            not messages or (len(messages) == 1 and _deleted(messages[0], group_id, reply))):
+        raise LinkedItemUnavailable("指定评论已删除或当前账号不可读取")
+    if not isinstance(messages, (list, tuple)) or len(messages) != 1:
+        raise TGDLInputError("无法确认指定评论，Telegram 返回的数据异常")
+    from tgdl.link_thread import thread_member
+
+    match = messages[0]
+    if getattr(match, "id", None) != reply or not thread_member(match, group_id, root):
         raise TGDLInputError("未在这个原帖下找到指定评论，可能已删除或无权读取")
-    _permitted(matches[0])
-    return LinkedMedia(matches[0], source, group_id, True)
+    _permitted(match, LinkedItemUnavailable)
+    return match

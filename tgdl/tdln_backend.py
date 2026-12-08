@@ -24,8 +24,8 @@ from telethon.tl.types import (
 from tgdl.monitor_rpc import MediaTransferFailure
 from tgdl.chunked import document_suffix
 
-from tgdl.disk_probe import read_disk
-from tgdl.tdln_progress import _SCHEMA, _key, watch_transfer
+from tgdl.disk_probe import read_disk, read_tdln_progress
+from tgdl.tdln_progress import _SCHEMA, _key, read_sample, watch_transfer
 from tgdl.temp_cleanup import is_link_or_reparse_point, run_staging_write
 
 VERBATIM = chr(92) * 2 + "?" + chr(92)
@@ -112,7 +112,11 @@ async def session_key(settings) -> tuple[object | None, str] | None:
     return None, settings.tdln_namespace
 
 
-def scheduled_session(session, history, key):
+def scheduled_session(session, history, key, *, item=None):
+    # A comment must be fetched through its authorized source post, never
+    # submitted to tdln as an independent discussion-group message.
+    if item is not None and "comment_parent" in item:
+        return None
     if session is not None and not (
         history.is_media_alternate(*key) and history.is_realtime_media(*key)
     ):
@@ -455,6 +459,28 @@ class TdlnMedia:
         except (AttributeError, ValueError, TypeError, KeyError):
             return False
 
+    async def deferral_bytes(self) -> int | None:
+        """Best-effort final evidence, not the size of a preallocated .part."""
+        database = self.state / "tdln.sqlite"
+
+        def verified_sample():
+            partial = self.payload.with_name(self.payload.name + ".part")
+            if (is_link_or_reparse_point(database) or is_link_or_reparse_point(partial)
+                    or not partial.is_file()):
+                return None
+            return read_sample(database, self.payload, self.settings.tdln_namespace, 0,
+                               self.size, self._matches_media)
+
+        try:
+            # A slow state disk should not keep this file's slot after FloodWait.
+            sample = await asyncio.wait_for(read_tdln_progress(
+                verified_sample, path=database,
+                dedupe=("tdln-deferral-bytes", self.settings.tdln_namespace, self.payload, self.variant),
+            ), 0.2)
+        except (OSError, sqlite3.Error, asyncio.TimeoutError):
+            return None
+        return sample.written if sample is not None else None
+
     def confirmed_failure(self, summary, since, *, known_wait=0):
         """Raise a known wait/local error; otherwise charge only proven media failure.
 
@@ -485,15 +511,21 @@ class TdlnMedia:
             if (state == "failed" and self._matches_media(raw)
                     and isinstance(err, str) and type(stamp) is int):
                 causes[err] = min(now, stamp)
-        wait = known_wait
+        # A persisted deadline remains binding even if it came from an
+        # earlier launch, but only this launch's exact record can be counted.
+        fresh_wait = max(((deadline - now + 999) // 1000 for _, _, raw, deadline, _, _ in rows
+                          if type(deadline) is int and deadline > now and self._matches_media(raw)),
+                         default=0)
+        wait = max(known_wait, fresh_wait)
+        confirmed = bool(fresh_wait)
         premium = False
-        waiting = bool(known_wait)
+        waiting = bool(wait)
         storage = False
         for cause, stamp in causes.items():
             if match := re.fullmatch(r"rate limited for ([0-9]{1,10})s \(premium=(true|false)\)", cause):
                 seconds = int(match.group(1))
                 if seconds <= 0xffff_ffff:
-                    waiting = True
+                    waiting = confirmed = True
                     wait = max(wait, (stamp + 1000 * seconds - now + 999) // 1000)
                     premium |= match.group(2) == "true"
             elif cause.startswith(("storage error: ", "disk full or insufficient space at '",
@@ -503,7 +535,9 @@ class TdlnMedia:
                 media_failed = True
         if waiting:
             error = FloodPremiumWaitError if premium else FloodWaitError
-            raise error(request=None, capture=max(0, wait))
+            exc = error(request=None, capture=max(0, wait))
+            exc.tgdl_confirmed_tdln_wait = confirmed
+            raise exc
         if storage:
             raise TdlnStorageError("tdln 报告本地存储或目录错误")
         return media_failed

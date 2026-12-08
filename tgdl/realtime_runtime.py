@@ -14,6 +14,7 @@ from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field
 
+from tgdl import preview_policy
 from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import (
     disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
@@ -315,11 +316,13 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
-    if not ready.valid(push):
+    if preview_policy.skips(push.message) or not ready.valid(push):
         return
     watch = slots.watch_push(account, push.item)
     if watch is None:
         return
+
+    ticket = slots.realtime_races.entry((job.peer_id, job.message_id), account)
 
     async def publish(source, size, suffix, *, on_outcome):
         await _await_push_durable(push, slots, watch, account, path)
@@ -337,6 +340,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         def finish(result):
             nonlocal completed
             completed = True
+            ticket.committed()
             on_outcome(result)
 
         async def publish_ready(staged):
@@ -399,7 +403,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             client, push.message, Path(root) / kind_dir, job.base, stats,
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
-            realtime_begin=begin_transport,
+            realtime_begin=begin_transport, realtime_ticket=ticket,
         )
         if stats.media_retry_reason:
             if watch.current():
@@ -412,6 +416,10 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
         elif stats.failed and watch.current():
             await record_push_backoff(path, account, job, 60, current=watch.current,
                                       hold_revision=hold_revision)
+    except preview_policy.PreviewFiltered:
+        # A previously buffered push can still enqueue metadata. The durable
+        # worker will retire it under its own lease, without failure accounting.
+        return
     except (FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError):
         # Durable queue owns the retry; it refreshes the message/file reference.
         ready.queued.set()
@@ -421,6 +429,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
     except DownloadLeaseLost:
         return
     finally:
+        ticket.close()
         slots.finish_push(watch)
 
 

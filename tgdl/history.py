@@ -45,6 +45,11 @@ _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
 _MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _MEDIA_ALTERNATE_SECONDS = 90
+_SERVER_DEFERRAL_LIMIT = 3
+_SERVER_DEFERRAL_NOT_HELD = """
+    AND NOT EXISTS (SELECT 1 FROM media_server_deferrals s
+         WHERE s.peer_id={peer} AND s.message_id={message} AND s.stopped=1)
+"""
 _MONITOR_HOLD_REASONS = frozenset(("paused", "cancelled"))
 _MONITOR_NOT_HELD = """
     AND NOT EXISTS (SELECT 1 FROM monitor_file_controls h
@@ -74,6 +79,18 @@ class PendingMedia:
 
 
 @dataclass(frozen=True)
+class CommentDiscovery:
+    # Legacy fully discovered prefix. Work above it can be registered out of
+    # order, so newest-first needs independent exclusive cursors for two gaps.
+    discovered: int = 0
+    historical_before: int = 0
+    latest: int = 0
+    live_upper: int = 0
+    live_before: int = 0
+    cycle: int = 0
+
+
+@dataclass(frozen=True)
 class UnreadableRetry:
     misses: int
     delay_seconds: int | None
@@ -90,6 +107,12 @@ class MediaRetry:
             return "已停止自动重试，可在「下载重试」手动重试"
         delay = f"{self.delay_seconds // 3600} 小时后重试"
         return "允许已配置的备用账号尝试一次，否则 " + delay if self.alternate_window else delay
+
+
+@dataclass(frozen=True)
+class ServerDeferral:
+    streak: int
+    stopped: bool
 
 
 class DownloadHistory:
@@ -169,9 +192,70 @@ class DownloadHistory:
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
+            # A raw group message is a comment only for the source whose
+            # canonical discussion root was verified in this account/enrollment.
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_routes (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL, route TEXT NOT NULL,
+                    PRIMARY KEY (peer_id,message_id,route)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS remove_comment_routes
+                   AFTER DELETE ON pending_media BEGIN
+                       DELETE FROM comment_routes
+                       WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id;
+                   END"""
+            )
+            if "post_id" not in {
+                row[1] for row in self._connection.execute("PRAGMA table_info(comment_routes)")
+            }:
+                self._connection.execute(
+                    "ALTER TABLE comment_routes ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0"
+                )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_discovery (
+                    route TEXT PRIMARY KEY, discovered INTEGER NOT NULL,
+                    historical_before INTEGER NOT NULL DEFAULT 0,
+                    latest INTEGER NOT NULL DEFAULT 0,
+                    live_upper INTEGER NOT NULL DEFAULT 0,
+                    live_before INTEGER NOT NULL DEFAULT 0,
+                    cycle INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            discovery_columns = {col[1] for col in self._connection.execute("PRAGMA table_info(comment_discovery)")}
+            for col in ("historical_before", "latest", "live_upper", "live_before", "cycle"):
+                if col not in discovery_columns:
+                    self._connection.execute(
+                        f"ALTER TABLE comment_discovery ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                    )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS comment_threads (
+                    route TEXT NOT NULL, post_id INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    upper_id INTEGER NOT NULL DEFAULT 0,
+                    offset_id INTEGER NOT NULL DEFAULT 0,
+                    due REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY(route,post_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE INDEX IF NOT EXISTS comment_threads_due
+                   ON comment_threads(route,due,post_id)"""
+            )
             pending_columns = {
                 row[1] for row in self._connection.execute("PRAGMA table_info(pending_media)")
             }
+            if "comment_only" not in pending_columns:
+                # Older comment previews did not record independent direct discovery.
+                # Keep routed entries on the authorized post path until seen directly.
+                self._connection.execute(
+                    "ALTER TABLE pending_media ADD COLUMN comment_only INTEGER NOT NULL DEFAULT 0"
+                )
+                self._connection.execute(
+                    """UPDATE pending_media SET comment_only=1
+                       WHERE (peer_id,message_id) IN (SELECT peer_id,message_id FROM comment_routes)"""
+                )
             if "realtime" not in pending_columns:
                 self._connection.execute(
                     "ALTER TABLE pending_media ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0"
@@ -252,6 +336,21 @@ class DownloadHistory:
                     fallback_token TEXT,
                     PRIMARY KEY(peer_id, message_id)
                 )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS media_server_deferrals (
+                    peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    streak INTEGER NOT NULL, high_water INTEGER NOT NULL,
+                    variant TEXT, stopped INTEGER NOT NULL,
+                    PRIMARY KEY(peer_id, message_id)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS remove_server_deferrals
+                   AFTER DELETE ON pending_media BEGIN
+                       DELETE FROM media_server_deferrals
+                       WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id;
+                   END"""
             )
             # Retain each manually controlled key's generation after Resume:
             # a live push from before the hold must not be able to publish.
@@ -348,20 +447,29 @@ class DownloadHistory:
                     media_types=excluded.media_types""", vals,
             )
 
-    def _enqueue(self, item: PendingMedia) -> int:
+    def _enqueue(self, item: PendingMedia, *, comment_only: bool = False) -> int:
         cursor = self._connection.execute(
             """INSERT OR IGNORE INTO pending_media
-               (peer_id, message_id, target, title, kind, base)
-               SELECT ?, ?, ?, ?, ?, ?
+               (peer_id, message_id, target, title, kind, base, comment_only)
+               SELECT ?, ?, ?, ?, ?, ?, ?
                WHERE NOT EXISTS (
                    SELECT 1 FROM downloaded_media
                    WHERE peer_id=? AND message_id=?
                )""",
             (item.peer_id, item.message_id, item.target, item.title,
-             item.kind, item.base, item.peer_id, item.message_id),
+             item.kind, item.base, int(comment_only), item.peer_id, item.message_id),
         )
         if cursor.rowcount or item.peer_id <= 0 or item.target == f"-{item.peer_id}":
             return cursor.rowcount
+
+        if not comment_only:
+            # A scan or genuine push independently observed the group message.
+            # Preserve its verified post route as well as allowing direct group work.
+            self._connection.execute(
+                """UPDATE pending_media SET comment_only=0,target=?,title=?,kind=?,base=?
+                   WHERE peer_id=? AND message_id=? AND comment_only=1""",
+                (item.target, item.title, item.kind, item.base, item.peer_id, item.message_id),
+            )
 
         # An untyped legacy basic-group row can occupy the positive key of
         # a Channel with the same raw ID. Archive specifically identifiable
@@ -375,9 +483,9 @@ class DownloadHistory:
         )
         if archived.rowcount:
             self._connection.execute(
-                """UPDATE pending_media SET target=?,title=?,kind=?,base=?
+                """UPDATE pending_media SET target=?,title=?,kind=?,base=?,comment_only=?
                    WHERE peer_id=? AND message_id=?""",
-                (item.target, item.title, item.kind, item.base, item.peer_id, item.message_id),
+                (item.target, item.title, item.kind, item.base, int(comment_only), item.peer_id, item.message_id),
             )
         return archived.rowcount
 
@@ -385,10 +493,88 @@ class DownloadHistory:
         with self._lock, self._connection:
             return sum(self._enqueue(item) for item in items)
 
+    def comment_discovery(self, route: str) -> CommentDiscovery:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT discovered,historical_before,latest,live_upper,live_before,cycle
+                   FROM comment_discovery WHERE route=?""", (route,),
+            ).fetchone()
+            return CommentDiscovery(*row) if row else CommentDiscovery()
+
+    def register_comment_posts(self, route: str, posts: list[int], *,
+                               previous: CommentDiscovery, state: CommentDiscovery) -> bool:
+        """Atomically register a page and advance only its observed discovery cursor."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if self.comment_discovery(route) != previous:
+                return False  # A different scanner committed its page first.
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO comment_threads(route,post_id) VALUES(?,?)",
+                [(route, post) for post in posts],
+            )
+            self._connection.execute(
+                """INSERT INTO comment_discovery(route,discovered,historical_before,latest,live_upper,live_before,cycle)
+                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(route) DO UPDATE SET
+                   discovered=excluded.discovered,historical_before=excluded.historical_before,
+                   latest=excluded.latest,live_upper=excluded.live_upper,live_before=excluded.live_before,
+                   cycle=excluded.cycle""",
+                (route, state.discovered, state.historical_before, state.latest,
+                 state.live_upper, state.live_before, state.cycle),
+            )
+            return True
+
+    def due_comment_thread(self, route: str, now: float, *,
+                           newest: bool = False, revisit: bool = False, old_waiter: bool = False):
+        with self._lock:
+            if newest and not (revisit or old_waiter):
+                # The ascending due index can seek one due group in reverse
+                # post order. Direct ORDER BY due, post DESC sorts the whole
+                # first group, usually the largest (all untouched threads).
+                return self._connection.execute(
+                    """SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                       WHERE route=? AND due=(SELECT min(due) FROM comment_threads WHERE route=? AND due<=?)
+                       ORDER BY post_id DESC LIMIT 1""",
+                    (route, route, now),
+                ).fetchone()
+            filt = "AND due>0" if revisit else ("AND due=0" if old_waiter else "")
+            return self._connection.execute(
+                f"""SELECT post_id,completed,upper_id,offset_id FROM comment_threads
+                    WHERE route=? AND due<=? {filt} ORDER BY due,post_id LIMIT 1""",
+                (route, now),
+            ).fetchone()
+
+    def commit_comment_page(self, route: str, post: int, items: list[PendingMedia],
+                            *, state: str, completed: int, upper: int, offset: int, due: float) -> int:
+        """Advance a single thread only with its durable, routed pending items."""
+        with self._lock, self._connection:
+            queued = sum(self._enqueue(item, comment_only=True) for item in items)
+            self._connection.executemany(
+                """INSERT INTO comment_routes(peer_id,message_id,route,post_id)
+                   SELECT peer_id,message_id,?,? FROM pending_media
+                   WHERE peer_id=? AND message_id=?
+                   ON CONFLICT(peer_id,message_id,route) DO UPDATE SET post_id=excluded.post_id""",
+                [(route, post, item.peer_id, item.message_id) for item in items],
+            )
+            self._connection.execute(
+                """UPDATE comment_threads SET completed=?,upper_id=?,offset_id=?,due=?
+                   WHERE route=? AND post_id=?""",
+                (completed, upper, offset, due, state, post),
+            )
+            return queued
+
+    def comment_parent_post(self, route: str, peer_id: int, message_id: int) -> int | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT post_id FROM comment_routes
+                   WHERE route=? AND peer_id=? AND message_id=? AND post_id>0""",
+                (route, peer_id, message_id),
+            ).fetchone()
+            return row[0] if row else None
+
     def commit_scan_batch(
         self, peer_id: int, items: list[PendingMedia], *,
         completed: int, upper: int, cursor: int, direction: str, media_types: str,
-        account_id: str = "default",
+        account_id: str = "default", comment_route: str | None = None,
     ) -> int:
         """Enqueue media and advance the scan cursor in one SQLite transaction.
 
@@ -396,7 +582,14 @@ class DownloadHistory:
         pending downloads survive restarts even though the cursor advanced.
         """
         with self._lock, self._connection:
-            queued = sum(self._enqueue(item) for item in items)
+            queued = sum(self._enqueue(item, comment_only=comment_route is not None) for item in items)
+            if comment_route is not None:
+                self._connection.executemany(
+                    """INSERT OR IGNORE INTO comment_routes(peer_id,message_id,route)
+                       SELECT peer_id,message_id,? FROM pending_media
+                       WHERE peer_id=? AND message_id=?""",
+                    [(comment_route, item.peer_id, item.message_id) for item in items],
+                )
             if account_id == "default":
                 table = "scan_state"
                 columns = "peer_id,completed_id,upper_id,cursor_id,direction,media_types"
@@ -471,7 +664,7 @@ class DownloadHistory:
             if promote_before is not None and kinds:
                 self._connection.execute(
                     """UPDATE pending_media SET realtime=1
-                       WHERE peer_id=? AND message_id<=? AND realtime=0
+                       WHERE peer_id=? AND message_id<=? AND realtime=0 AND comment_only=0
                        AND NOT (peer_id>0 AND target=('-'||peer_id))
                        AND (kind='' OR instr(','||?||',', ','||kind||',')>0)
                        AND NOT EXISTS (SELECT 1 FROM downloaded_media d
@@ -538,7 +731,7 @@ class DownloadHistory:
             with self._lock:
                 return [PendingMedia(*row) for row in self._connection.execute(
                     f"""SELECT peer_id, message_id, target, title, kind, base
-                       FROM pending_media WHERE target=? AND (? IS NULL OR realtime=?)
+                       FROM pending_media WHERE target=? AND comment_only=0 AND (? IS NULL OR realtime=?)
                        ORDER BY {order} LIMIT ?""",
                     (target, realtime, realtime, limit),
                 )]
@@ -552,7 +745,7 @@ class DownloadHistory:
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.target=?
+                   FROM pending_media p WHERE p.target=? AND p.comment_only=0
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -569,6 +762,7 @@ class DownloadHistory:
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
+                   {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
                 (target, realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
@@ -577,17 +771,21 @@ class DownloadHistory:
     def pending_for_peer(self, peer_id: int, *, account_id: str,
                          limit: int = 16, now: float | None = None,
                          kinds: set[str] | None = None,
-                         realtime: bool | None = None) -> list[PendingMedia]:
+                         realtime: bool | None = None,
+                         comment_route: str | None = None) -> list[PendingMedia]:
         """Claimable files by canonical peer, constrained to this monitor's media."""
         order = "message_id" if realtime is True else "rowid"
         now = time.time() if now is None else now
         selected = ",".join(sorted(kinds)) if kinds is not None else ""
         if kinds is not None and not kinds:
             return []
+        route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
+                           WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
+                        if comment_route is not None else "AND p.comment_only=0")
         with self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.peer_id=?
+                   FROM pending_media p WHERE p.peer_id=? {route_clause}
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -604,8 +802,9 @@ class DownloadHistory:
                          AND (u.retry_after IS NULL OR u.retry_after>?))
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
+                   {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
-                (peer_id, realtime, realtime, selected, selected, now, account_id, now,
+                (peer_id, *((comment_route,) if comment_route is not None else ()), realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
             )]
 
@@ -636,6 +835,8 @@ class DownloadHistory:
                                        AND (retry_after IS NULL OR retry_after>?))
                      {_MEDIA_NOT_READY.format(peer="?", message="?")}
                      {_MONITOR_NOT_HELD.format(peer="?", message="?")}
+                     AND (? OR NOT EXISTS (SELECT 1 FROM media_server_deferrals s
+                           WHERE s.peer_id=? AND s.message_id=? AND s.stopped=1))
                    ON CONFLICT(peer_id,message_id) DO UPDATE SET
                      account_id=excluded.account_id,expires_at=excluded.expires_at,
                      claim_token=excluded.claim_token,transfer_started=0
@@ -646,7 +847,7 @@ class DownloadHistory:
                  account_id, peer_id, message_id, now,
                  account_id, peer_id, message_id, now,
                  peer_id, message_id, now, now, account_id,
-                 peer_id, message_id, now),
+                 peer_id, message_id, manual_link, peer_id, message_id, now),
             )
             return token if result.rowcount == 1 else None
 
@@ -691,6 +892,67 @@ class DownloadHistory:
             if owned:
                 self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
             return owned
+
+    def finish_server_deferral(self, account_id: str, peer: int, mid: int, *,
+                               token: str, cooldown: float, downloaded: int, variant: str | None,
+                               now: float | None = None) -> ServerDeferral | None:
+        """Release one whole-file attempt and record its service wait atomically.
+
+        A typed rate limit is not a bad file. Retain the existing account
+        deadline, but stop handing out this task after repeated no-progress
+        waits. Do not fence an already-admitted realtime publication.
+        """
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            now = time.time() if now is None else now
+            attempt = self._connection.execute(
+                """SELECT transfer_started FROM download_claims
+                   WHERE peer_id=? AND message_id=? AND claim_token=?""", (peer, mid, token),
+            ).fetchone()
+            if not self._release_claim_locked(account_id, peer, mid, token, now):
+                return None
+            self._set_attempt_backoff_locked(account_id, peer, mid, cooldown, now)
+            key = peer, mid
+            # A tdln deadline from a previous invocation can postpone this
+            # claim before any new media request. Do not count the old wait again.
+            if not attempt or not attempt[0]:
+                return None
+            if not self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?", key,
+            ).fetchone() or self.contains(*key):
+                return None
+            previous = self._connection.execute(
+                """SELECT streak,high_water,variant FROM media_server_deferrals
+                   WHERE peer_id=? AND message_id=?""", key,
+            ).fetchone()
+            streak, high_water, previous_variant = previous or (0, 0, None)
+            if variant is not None and previous_variant is not None and variant != previous_variant:
+                # An edited post can carry a different file at the same message ID.
+                streak, high_water = 0, 0
+            if downloaded > high_water:
+                streak, high_water = 0, downloaded
+            else:
+                streak = min(streak + 1, _SERVER_DEFERRAL_LIMIT)
+            stopped = streak >= _SERVER_DEFERRAL_LIMIT
+            self._connection.execute(
+                """INSERT INTO media_server_deferrals VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(peer_id,message_id) DO UPDATE SET
+                       streak=excluded.streak,high_water=excluded.high_water,
+                       variant=excluded.variant,stopped=excluded.stopped""",
+                (*key, streak, high_water, variant or previous_variant, stopped),
+            )
+            return ServerDeferral(streak, stopped)
+
+    def server_deferral_stops(self, keys: Iterable[tuple[int, int]]) -> set[tuple[int, int]]:
+        with self._lock:
+            return {key for key in keys if self._server_deferral_stopped(self._connection, *key)}
+
+    @staticmethod
+    def _server_deferral_stopped(db, peer, mid) -> bool:
+        return db.execute(
+            "SELECT 1 FROM media_server_deferrals WHERE peer_id=? AND message_id=? AND stopped=1",
+            (peer, mid),
+        ).fetchone() is not None
 
     def _set_attempt_backoff_locked(self, account_id: str, peer_id: int, message_id: int,
                                    cooldown: float, now: float) -> None:
@@ -759,8 +1021,8 @@ class DownloadHistory:
             return True
 
     def finish_media_timeout(self, account_id: str, peer_id: int, message_id: int, *,
-                             token: str, cooldown: float = 0,
-                             now: float | None = None) -> MediaRetry | None:
+                             token: str, cooldown: float = 0, downloaded: int = 0,
+                             variant: str | None = None, now: float | None = None) -> MediaRetry | None:
         """Count the timeout and retain this account's server wait in one transaction."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -768,11 +1030,31 @@ class DownloadHistory:
             if not self._release_claim_locked(account_id, peer_id, message_id, token, now):
                 return None
             self._set_attempt_backoff_locked(account_id, peer_id, message_id, cooldown, now)
+            if downloaded > 0 and self._connection.execute(
+                "SELECT 1 FROM pending_media WHERE peer_id=? AND message_id=?", (peer_id, message_id),
+            ).fetchone():
+                self._connection.execute(
+                    """INSERT INTO media_server_deferrals VALUES(?,?,0,?,?,0)
+                       ON CONFLICT(peer_id,message_id) DO UPDATE SET
+                           high_water=CASE
+                               WHEN excluded.variant<>media_server_deferrals.variant THEN excluded.high_water
+                               ELSE MAX(media_server_deferrals.high_water,excluded.high_water)
+                           END,
+                           variant=COALESCE(excluded.variant, media_server_deferrals.variant)
+                       WHERE media_server_deferrals.stopped=0""",
+                    (peer_id, message_id, downloaded, variant),
+                )
             return self._record_media_timeout_locked(account_id, peer_id, message_id, now, token=token)
 
     def _record_media_timeout_locked(self, account: str, peer: int, mid: int, now: float,
                                      *, token: str | None = None,
                                      concurrent: str | None = None) -> MediaRetry:
+        # A proven non-rate transfer failure breaks the consecutive wait
+        # sequence. It never clears an established stop or its high water.
+        self._connection.execute(
+            """UPDATE media_server_deferrals SET streak=0
+               WHERE peer_id=? AND message_id=? AND stopped=0""", (peer, mid),
+        )
         previous = self._connection.execute(
             "SELECT rounds,fallback_token FROM media_timeout_retry WHERE peer_id=? AND message_id=?",
             (peer, mid),
@@ -947,6 +1229,8 @@ class DownloadHistory:
                        WHERE h.peer_id=p.peer_id AND h.message_id=p.message_id AND h.reason IS NOT NULL)
                    OR EXISTS (SELECT 1 FROM media_timeout_retry r
                        WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.retry_after IS NULL)
+                   OR EXISTS (SELECT 1 FROM media_server_deferrals s
+                       WHERE s.peer_id=p.peer_id AND s.message_id=p.message_id AND s.stopped=1)
                    ORDER BY p.rowid DESC LIMIT ?""", (limit,),
             )]
 
@@ -956,12 +1240,16 @@ class DownloadHistory:
             now = time.time() if now is None else now
             if self._has_live_claim_locked(peer_id, message_id, now):
                 return False
-            if self._resume_monitor_file_locked(peer_id, message_id, None):
-                return True
-            return self._connection.execute(
+            resumed = self._resume_monitor_file_locked(peer_id, message_id, None)
+            server_deferred = self._connection.execute(
+                "DELETE FROM media_server_deferrals WHERE peer_id=? AND message_id=? AND stopped=1",
+                (peer_id, message_id),
+            ).rowcount == 1
+            timeout_stopped = self._connection.execute(
                 """DELETE FROM media_timeout_retry WHERE peer_id=? AND message_id=?
                    AND retry_after IS NULL""", (peer_id, message_id),
             ).rowcount == 1
+            return resumed or server_deferred or timeout_stopped
 
     def finish_unreadable_claim(self, account_id: str, peer_id: int, message_id: int, *,
                                 token: str, now: float | None = None) -> UnreadableRetry | None:
@@ -1062,13 +1350,29 @@ class DownloadHistory:
                 ).fetchone()
             return int(row[0])
 
+    def discard_filtered_claim(self, account: str, peer: int, mid: int, *, token: str) -> bool:
+        """Retire pending work only for the caller's live claim; do not record a download.
+
+        All desktop routes share the global filter. Routes for this same physical
+        message disappear with the pending row; a later explicit link can reclaim it.
+        Existing account cooldowns, saved files and publication intents are untouched.
+        """
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self._release_claim_locked(account, peer, mid, token, time.time()):
+                return False
+            self._connection.execute("DELETE FROM pending_media WHERE peer_id=? AND message_id=?", (peer, mid))
+            self._connection.execute("DELETE FROM scan_failures WHERE peer_id=? AND message_id=?", (peer, mid))
+            return True
+
     def remove_pending(self, peer_id: int, message_id: int, *,
                        now: float | None = None) -> None:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if (not self._has_live_claim_locked(peer_id, message_id, now)
-                    and self._monitor_file_current_locked(peer_id, message_id)):
+                    and self._monitor_file_current_locked(peer_id, message_id)
+                    and not self._server_deferral_stopped(self._connection, peer_id, message_id)):
                 self._connection.execute(
                     "DELETE FROM pending_media WHERE peer_id=? AND message_id=?",
                     (peer_id, message_id),
@@ -1080,7 +1384,8 @@ class DownloadHistory:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             if (self._has_live_claim_locked(peer_id, message_id, now) or self.contains(peer_id, message_id)
-                    or not self._monitor_file_current_locked(peer_id, message_id)):
+                    or not self._monitor_file_current_locked(peer_id, message_id)
+                    or self._server_deferral_stopped(self._connection, peer_id, message_id)):
                 return
             self._connection.execute(
                 "INSERT OR IGNORE INTO scan_failures(peer_id, message_id) VALUES (?, ?)",
@@ -1270,7 +1575,7 @@ class DownloadHistory:
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                      uri=True, timeout=0.025)) as db:
             reason, revision = DownloadHistory._monitor_file_control(db, peer, mid)
-            if reason is not None:
+            if reason is not None or DownloadHistory._server_deferral_stopped(db, peer, mid):
                 return False, None, revision
             if db.execute(
                 """SELECT 1 FROM account_attempt_backoff

@@ -40,7 +40,7 @@ def _key(path: str, *, windows: bool):
 
 
 def read_sample(database: Path, destination: Path, namespace: str,
-                since_ms: int, expected_size: int | None) -> Sample | None:
+                since_ms: int, expected_size: int | None, media_matches=None) -> Sample | None:
     windows = os.name == "nt"
     if not database.is_file() or database.is_symlink():
         return None
@@ -57,21 +57,24 @@ def read_sample(database: Path, destination: Path, namespace: str,
             return None
         # Filter by this attempt's start. A stale Running row can survive a
         # kill, but tdln updates the task when it actually attaches/resumes it.
-        rows = db.execute("""
-            SELECT t.id, t.destination, t.total_size, b.total_size, b.completed_bytes, t.state
+        states = "('running','waiting_rate_limit','failed')" if media_matches else "('running','waiting_rate_limit')"
+        variant = "t.media_json" if media_matches else "NULL"
+        rows = db.execute(f"""
+            SELECT t.id, t.destination, t.total_size, b.total_size, b.completed_bytes, t.state, {variant}
             FROM tasks t JOIN chunk_bitmaps b ON b.task_id = t.id
             WHERE t.namespace=? AND t.kind='download'
-              AND t.state IN ('running', 'waiting_rate_limit')
+              AND t.state IN {states}
               AND t.updated_at_ms>=?
             ORDER BY t.updated_at_ms DESC LIMIT 128
         """, (namespace, since_ms))
         matches = []
-        for task, target, total, bitmap_total, written, state in rows:
+        for task, target, total, bitmap_total, written, state, raw_media in rows:
             if (not isinstance(task, str) or not isinstance(target, str)
                     or _key(target, windows=windows) not in allowed
                     or type(total) is not int or type(written) is not int
                     or not 0 <= written <= total or total <= 0 or bitmap_total != total
-                    or expected_size is not None and total != expected_size):
+                    or expected_size is not None and total != expected_size
+                    or media_matches is not None and not media_matches(raw_media)):
                 continue
             matches.append(Sample(task, written, total, state == "waiting_rate_limit"))
             if len(matches) > 1:

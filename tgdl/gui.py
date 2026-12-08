@@ -29,6 +29,8 @@ from pathlib import Path
 
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
+from tgdl import preview_policy
+from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.account_context import current_account_id
 from tgdl.account_identity import account_identity
@@ -37,6 +39,7 @@ from tgdl.log_store import DailyLogStore
 
 from tgdl.browser import list_media, save_items
 from tgdl.channels import list_media_dialogs
+from tgdl import comment_media
 from tgdl.dialog_filter import filter_dialogs
 from tgdl.client import build_client, validate_login_phone
 from tgdl.config import (
@@ -59,6 +62,7 @@ from tgdl.errors import TGDLInputError
 from tgdl.history import DownloadHistory
 from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
+from tgdl.manual_action import ManualAction
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
@@ -307,6 +311,8 @@ class _App(LinkDownloadUI):
         self.type_anim = tk.BooleanVar(value=False)
         self.dl_limit = tk.StringVar()
         self._download_future = None
+        self._manual_jobs = {}
+        self._gallery_generation = 0
         self._link_jobs = {}
         self._download_task = None
         self._stop_download = threading.Event()
@@ -360,6 +366,12 @@ class _App(LinkDownloadUI):
         self._gallery_title = ""
         self._gallery_entity = None
 
+        try:
+            skip_previews = preview_policy.load(data_dir())
+        except (OSError, ValueError) as exc:
+            skip_previews = preview_policy.enabled()
+            self._log_startup(f"[下载设置] 无法读取全局链接预览设置：{exc}\n")
+        self.skip_link_previews_var = tk.BooleanVar(value=skip_previews)
         self.p_no_previews = tk.BooleanVar(value=False)
         self.p_catalog_only = tk.BooleanVar(value=False)
         self.p_no_bt = tk.BooleanVar(value=False)
@@ -543,6 +555,8 @@ class _App(LinkDownloadUI):
         sb = ttk.Scrollbar(chats, orient="vertical", command=self.tree.yview)
         sb.pack(side="left", fill="y", pady=6)
         self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<<TreeviewSelect>>", self._gallery_target_changed)
+        self.manual_var.trace_add("write", self._gallery_target_changed)
 
         side = ttk.Frame(chats)
         side.pack(side="left", fill="y", padx=6, pady=6)
@@ -830,13 +844,16 @@ class _App(LinkDownloadUI):
         ttk.Label(monitor_types, text="监控方式").pack(side="left")
         self.monitor_mode_var = tk.StringVar(value=MONITOR_MODE_LABELS[SCHEDULED])
 
+        self.monitor_comments = tk.BooleanVar(value=False)
+
         def update_scan_controls(*_):
-            realtime = self._monitor_form_mode() == REALTIME
+            realtime_only = self._monitor_form_mode() == REALTIME and not self.monitor_comments.get()
             for entry in (minutes_entry, priority_entry, batch_entry):
-                entry.configure(state="disabled" if realtime else "normal")
-            direction_choice.configure(state="disabled" if realtime else "readonly")
+                entry.configure(state="disabled" if realtime_only else "normal")
+            direction_choice.configure(state="disabled" if realtime_only else "readonly")
 
         self.monitor_mode_var.trace_add("write", update_scan_controls)
+        self.monitor_comments.trace_add("write", update_scan_controls)
         ttk.Combobox(
             monitor_types, textvariable=self.monitor_mode_var, state="readonly",
             width=10, values=tuple(MONITOR_MODE_LABELS.values()),
@@ -848,6 +865,8 @@ class _App(LinkDownloadUI):
         ttk.Checkbutton(monitor_types, text="图片", variable=self.monitor_type_photo).pack(side="left", padx=4)
         ttk.Checkbutton(monitor_types, text="视频", variable=self.monitor_type_video).pack(side="left", padx=4)
         ttk.Checkbutton(monitor_types, text="GIF", variable=self.monitor_type_anim).pack(side="left", padx=4)
+        ttk.Checkbutton(monitor_types, text="额外下载评论媒体（定时，需普通名额）",
+                        variable=self.monitor_comments).pack(side="left", padx=4)
         edit_actions = ttk.Frame(frame)
         edit_actions.pack(fill="x", padx=6, pady=2)
         ttk.Button(edit_actions, text="添加当前频道", command=self._monitor_add).pack(side="left")
@@ -988,12 +1007,13 @@ class _App(LinkDownloadUI):
             history = DownloadHistory(busy_timeout_ms=100)
             try:
                 rows = history.stopped_media_downloads()
-                return rows, history.monitor_file_holds((item.peer_id, item.message_id) for item in rows)
+                keys = [(item.peer_id, item.message_id) for item in rows]
+                return rows, history.monitor_file_holds(keys), history.server_deferral_stops(keys)
             finally:
                 history.close()
 
         try:
-            rows, holds = load()
+            rows, holds, deferrals = load()
         except sqlite3.Error:
             self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
             return
@@ -1009,7 +1029,7 @@ class _App(LinkDownloadUI):
         tree = self.ttk.Treeview(frame, columns=("channel", "id", "file", "state"),
                                  show="headings", height=8, selectmode="browse")
         for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
-                                   ("file", "文件名", 160), ("state", "状态", 125)):
+                                   ("file", "文件名", 160), ("state", "状态", 165)):
             tree.heading(name, text=title)
             tree.column(name, width=width)
         scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
@@ -1017,8 +1037,10 @@ class _App(LinkDownloadUI):
         tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         for index, item in enumerate(rows):
-            reason = holds.get((item.peer_id, item.message_id))
-            status = {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试")
+            key = item.peer_id, item.message_id
+            reason = holds.get(key)
+            status = ("多次限流等待、未完成" if key in deferrals else
+                      {"paused": "手动暂停", "cancelled": "手动取消"}.get(reason, "停止自动重试"))
             tree.insert("", "end", iid=str(index), values=(item.title, item.message_id, item.base, status))
 
         def retry_selected():
@@ -1062,6 +1084,7 @@ class _App(LinkDownloadUI):
         for index, item in enumerate(monitors):
             mode = item.get("mode", SCHEDULED)
             realtime = mode == REALTIME
+            realtime_only = realtime and not item.get("include_comments")
             due = due_map.get(item["target"])
             next_time = (
                 time.strftime("%H:%M:%S", time.localtime(due))
@@ -1069,11 +1092,12 @@ class _App(LinkDownloadUI):
             )
             values = (
                 item.get("name") or "（待获取）", item["target"],
-                self._monitor_types_label(item.get("types", "photo,video")),
-                "-" if realtime else item["minutes"],
-                "-" if realtime else item.get("priority", 0),
-                "-" if realtime else item.get("batch_size", 100),
-                "-" if realtime else ("旧→新" if item.get("direction") == "oldest" else "新→旧"),
+                self._monitor_types_label(item.get("types", "photo,video"))
+                + ("（含评论）" if item.get("include_comments") else ""),
+                "-" if realtime_only else item["minutes"],
+                "-" if realtime_only else item.get("priority", 0),
+                "-" if realtime_only else item.get("batch_size", 100),
+                "-" if realtime_only else ("旧→新" if item.get("direction") == "oldest" else "新→旧"),
                 monitor_enabled_label(item, account_id, slots), next_time, MONITOR_MODE_LABELS[mode],
             )
             iid = str(index)
@@ -1114,7 +1138,9 @@ class _App(LinkDownloadUI):
 
     def _monitor_candidate(self, target: str, old: dict | None, *, name: str = "") -> dict:
         mode = self._monitor_form_mode()
-        if mode == REALTIME:
+        comments_var = getattr(self, "monitor_comments", None)
+        comments = comments_var.get() if comments_var is not None else (old or {}).get("include_comments")
+        if mode == REALTIME and not comments:
             saved = old or {}
             minutes, priority, batch_size = (
                 saved.get("minutes", 15), saved.get("priority", 0), saved.get("batch_size", 100),
@@ -1130,6 +1156,14 @@ class _App(LinkDownloadUI):
             "direction": "oldest" if self.monitor_direction_var.get() == "从旧到新" else "newest",
             "name": (old or {}).get("name") or name, "priority": priority, "batch_size": batch_size,
         }
+        if comments:
+            from uuid import uuid4
+            row["include_comments"] = True
+            if not (old or {}).get("include_comments"):
+                row.update(comments_epoch=uuid4().hex, comments_since=int(time.time()))
+        else:
+            for field in ("include_comments", "comments_epoch", "comments_since"):
+                row.pop(field, None)
         configure_monitor_mode(row, old, mode, getattr(self, "_dialog_rows", ()))
         return row
 
@@ -1148,6 +1182,10 @@ class _App(LinkDownloadUI):
             rows = self._read_visible_monitor_rows()
             old = next((item for item in rows if item["target"] == target), None)
             item = self._monitor_candidate(target, old, name=selected_name)
+            if (item.get("include_comments") and not (old or {}).get("include_comments")
+                    and not self.messagebox.askyesno(
+                        "确认评论监控", f"为「{selected_name or target}」额外开启评论媒体下载？")):
+                return
             item["enabled"] = True
             rows = [row for row in rows if row["target"] != target] + [item]
             self._save_visible_monitors(rows)
@@ -1176,7 +1214,11 @@ class _App(LinkDownloadUI):
             mode_var = getattr(self, "monitor_mode_var", None)
             if mode_var is not None:
                 mode_var.set(MONITOR_MODE_LABELS[item.get("mode", SCHEDULED)])
+            if getattr(self, "monitor_comments", None) is not None:
+                self.monitor_comments.set(bool(item.get("include_comments")))
             self._monitor_set_types(item.get("types", "photo,video"))
+        elif getattr(self, "monitor_comments", None) is not None:
+            self.monitor_comments.set(False)
 
     def _monitor_update(self):
         index = self._monitor_selected_index()
@@ -1359,6 +1401,7 @@ class _App(LinkDownloadUI):
         self._monitor_download_stop.clear()
         self._monitor_batch_used.clear()
         self._monitor_totals.clear()
+        self._comment_bindings = {}
         self._monitor_next = {item["target"]: time.time() for item in self._monitored}
         self._log("[监控] 已启动当前账号监控\n")
         self._monitor_tick()
@@ -1478,6 +1521,9 @@ class _App(LinkDownloadUI):
             if not loop.is_closed():
                 raise
 
+    def _monitor_rows(self):
+        return comment_media.monitor_rows(self._monitored, getattr(self, "_comment_bindings", None))
+
     def _monitor_tick(self):
         self._monitor_job = None
         if not self._monitor_active:
@@ -1490,7 +1536,7 @@ class _App(LinkDownloadUI):
             # channels eligible in this tick.
             gate = self._scheduled_scan_gate
             item, scan_epoch = gate.select(
-                self._monitored, self._monitor_next, now, self._monitor_slice_cursor,
+                self._monitor_rows(), self._monitor_next, now, self._monitor_slice_cursor,
                 ordinary_capacity=self._slots.ordinary_capacity("default", 8),
             )
             if item is not None:
@@ -1511,6 +1557,15 @@ class _App(LinkDownloadUI):
                                     self._monitor_set_name(target, title, peer_id))
                 async def scan():
                     await self._ensure_client()
+                    if "comment_parent" in item:
+                        def bind(source, group):
+                            if not scan_stop.is_set():
+                                self._comment_bindings[target] = (source, group)
+                        return await comment_media.scan_comments(
+                            self.client, item=item, bind=bind, types=parse_types(item["types"]),
+                            slice_size=20, match_limit=min(20, remaining), stop_event=scan_stop,
+                            should_pause=lambda: gate.interrupted(scan_epoch),
+                        )
                     return await scan_monitor_slice(
                         self.client, target=target, types=parse_types(item["types"]),
                         monitor_direction=item.get("direction", "newest"),
@@ -1581,16 +1636,17 @@ class _App(LinkDownloadUI):
         if not self._monitor_active:
             return
         self._monitor_totals.pop(target, None)
-        self._monitor_next[target] = time.time() + 60
-        item = next((x for x in self._monitored if x["target"] == target), None)
+        item = next((x for x in self._monitor_rows() if x["target"] == target), None)
+        delay = comment_media.scan_retry_delay(exc) if item and "comment_parent" in item else 60
+        self._monitor_next[target] = time.time() + delay
         name = (item.get("name") or target) if item else target
-        self._log(f"[扫描异常] {name}：失败｜60秒后重试｜{exc}\n")
+        self._log(f"[扫描异常] {name}：失败｜{delay}秒后重试｜{exc}\n")
 
     def _monitor_slice_done(self, target: str, result) -> bool:
         self._monitor_scan_inflight = False
         if not self._monitor_active:
             return False
-        item = next((x for x in self._monitored if x["target"] == target), None)
+        item = next((x for x in self._monitor_rows() if x["target"] == target), None)
         if item is None:
             return False
         if result.scan_paused:
@@ -1629,7 +1685,7 @@ class _App(LinkDownloadUI):
     async def _monitor_download_dispatch(self, concurrency: int, retries: int, chunks: int):
         """Consume durable media jobs independently from the channel scanner."""
         from tgdl.downloader import (
-            DownloadLeaseLost, DownloadStats, _download_with_retry, monitor_download_folder,
+            DownloadLeaseLost, DownloadStats, _download_with_retry, comment_download_folder, monitor_download_folder,
             recheck_missing_media,
         )
         from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
@@ -1702,11 +1758,12 @@ class _App(LinkDownloadUI):
         def launch(item, job, workers, *, realtime=False, borrow=False):
             nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
-            if not realtime and job.peer_id in slots.reserved_peers():
+            if not realtime and comment_media.directly_reserved(item, job.peer_id, slots.reserved_peers()):
                 return False
-            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key)
+            tdln_session = None if realtime else scheduled_session(monitor_tdln_session, history, key, item=item)
             slot = slots.acquire("default", workers, job.peer_id if realtime else None,
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
+                                 scheduled_comment="comment_parent" in item,
                                  realtime_item=item if realtime else None, tdln_session=tdln_session,
                                  tdln_group=tdln_batches if tdln_session is not None else None)
             if slot is None:
@@ -1716,7 +1773,7 @@ class _App(LinkDownloadUI):
                 token = history.try_claim("default", *key)
                 if token is None or self._monitor_download_stop.is_set():
                     return False
-                label = "实时下载" if realtime else "监控下载"
+                label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
                 pause = MonitorPause()
                 flow = MonitorFlow(
                     pause=pause,
@@ -1734,18 +1791,35 @@ class _App(LinkDownloadUI):
                     server_wait = 0
                     unreadable_reply = False
                     retry_reason = None
+                    pending_transfer = None
+                    deferred = None
+                    ticket = (slots.realtime_races.entry(key, "default")
+                              if realtime and "comment_parent" not in item else None)
+
+                    def claim_committed():
+                        committed.add(claim_token)
+                        if ticket is not None:
+                            ticket.committed()
+
                     try:
                         recovered = await recover_claimed(
                             history, "default", job.peer_id, job.message_id, token=claim_token,
                         )
                         if recovered is not None:
-                            committed.add(claim_token)
+                            claim_committed()
                             self._log_download(f"[{label}] [{job.title}] 已核验并恢复下载记录：{recovered.name}")
                             return
                         alternate = history.is_media_alternate(job.peer_id, job.message_id)
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
-                        if realtime or alternate:
+                        is_comment = "comment_parent" in item
+                        async def resolve_comment():
+                            return await comment_media.transfer_comment(
+                                self.client, history, item, "default", job.peer_id, job.message_id,
+                            )
+                        if is_comment:
+                            entity, message = await resolve_comment()
+                        elif realtime or alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
                                 self.client, target, expected_peer_id=job.peer_id,
@@ -1753,7 +1827,7 @@ class _App(LinkDownloadUI):
                         else:
                             entity = await resolve_channel(self.client, target)
                         resolved_peer = _downloader.history_peer_id(entity)
-                        if resolved_peer != job.peer_id:
+                        if not is_comment and resolved_peer != job.peer_id:
                             cooldown = 3600
                             title = getattr(entity, "title", None) or job.title
                             self.root.after(0, lambda: self._monitor_set_name(
@@ -1761,10 +1835,13 @@ class _App(LinkDownloadUI):
                             ))
                             print("[监控] 监控目标与队列记录不符，跳过旧任务并重新识别频道")
                             return
-                        message = await self.client.get_messages(entity, ids=job.message_id)
+                        if not is_comment:
+                            message = await self.client.get_messages(entity, ids=job.message_id)
                         if getattr(message, "date", None) is None:
                             unreadable_reply = True
                             return
+                        if preview_policy.skips(message):
+                            raise preview_policy.PreviewFiltered
                         history.record_readable_message(
                             "default", job.peer_id, job.message_id, token=claim_token,
                         )
@@ -1781,8 +1858,13 @@ class _App(LinkDownloadUI):
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
                         )
-                        folder = channel_folder / ("photos" if kind == "photo" else "videos")
+                        leaf = "photos" if kind == "photo" else "videos"
+                        folder = (await comment_download_folder(channel_folder, job.peer_id, leaf)
+                                  if is_comment else channel_folder / leaf)
+                        async def refresh_comment():
+                            return (await resolve_comment())[1]
                         stats = DownloadStats()
+                        pending_transfer = stats
                         path = await _download_with_retry(
                             self.client, message, folder,
                             job.base or f"{message.date.strftime('%Y%m%d')}_{message.id}",
@@ -1790,19 +1872,24 @@ class _App(LinkDownloadUI):
                             retries=getattr(self, "_monitor_live_retries", retries),
                             chunk_concurrency=chunks, history=history,
                             peer_id=job.peer_id, account_id="default", claim_token=claim_token,
-                            on_claim_committed=lambda: committed.add(claim_token),
+                            on_claim_committed=claim_committed,
+                            **({"realtime_ticket": ticket} if ticket is not None else {}),
                             on_saved=lambda detail: self._log_download(f"[{label}] [{job.title}] {detail}"),
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"refresh_message": refresh_comment,
+                                "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                             **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
                                if tdln_session is not None
                                else {}),
                         )
+                        pending_transfer = None  # The optional metadata recheck is not a transfer.
                         if stats.media_retry_reason:
                             # Keep the observed transfer failure even if its optional recheck fails.
                             retry_reason = stats.media_retry_reason
-                            unreadable_reply = await recheck_missing_media(self.client, entity, job.message_id)
+                            unreadable_reply = (await refresh_comment() is None if is_comment else
+                                               await recheck_missing_media(self.client, entity, job.message_id))
                             if unreadable_reply:
                                 retry_reason = None
                         if stats.failed:
@@ -1811,9 +1898,13 @@ class _App(LinkDownloadUI):
                             cooldown = 300
                     except asyncio.CancelledError:
                         raise
+                    except preview_policy.PreviewFiltered:
+                        await finish_file_write(history.discard_filtered_claim, "default", job.peer_id, job.message_id, token=claim_token)
                     except DownloadLeaseLost:
                         print(f"[监控] 下载租约已失效，放弃保存 {job.title}/{job.message_id}")
                     except (FloodWaitError, FloodPremiumWaitError) as exc:
+                        deferred = (pending_transfer if pending_transfer is not None
+                                    and pending_transfer.media_server_wait else None)
                         server_wait = max(0, int(exc.seconds))
                         cooldown = max(60, server_wait)
                         print(f"[账号限流] {target}/{job.message_id}；等待{cooldown}秒")
@@ -1821,13 +1912,24 @@ class _App(LinkDownloadUI):
                         cooldown = 60
                         print(f"[监控] 下载 {job.title}/{job.message_id} 失败：{exc}")
                     finally:
+                        if ticket is not None:
+                            ticket.close()
                         if retry_reason:
                             retry = history.finish_media_timeout(
                                 "default", job.peer_id, job.message_id, token=claim_token,
-                                cooldown=server_wait,
+                                cooldown=server_wait, downloaded=stats.attempt_bytes,
+                                variant=stats.media_variant_key,
                             )
                             if retry is not None:
                                 print(f"[{retry_reason}] {job.title}/{job.message_id}｜第{retry.rounds}轮｜{retry.text()}")
+                        elif deferred is not None:
+                            result = history.finish_server_deferral(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                                cooldown=cooldown, downloaded=deferred.attempt_bytes,
+                                variant=deferred.media_variant_key,
+                            )
+                            if result is not None and result.stopped:
+                                print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
@@ -1938,11 +2040,13 @@ class _App(LinkDownloadUI):
                 ordinary_capacity = slots.ordinary_capacity("default", file_cap)
                 stopping = self._monitor_download_stop.is_set()
                 reserved = slots.reserved_peers()
-                by_target = {item["target"]: item for item in self._monitored}
+                rows = self._monitor_rows()
+                by_target = {item["target"]: item for item in rows}
                 # Existing scheduled permits keep their files running even
                 # after the same peer's live lane is activated.
                 draining = {key for key in active_slots
-                            if key[0] in reserved and key not in realtime_jobs and key not in retiring}
+                            if key not in realtime_jobs and key not in retiring
+                            and comment_media.directly_reserved(by_target.get(active_target[key]), key[0], reserved)}
                 # A paused file normally keeps its durable claim while yielding
                 # its permit. If an edit removed its lane, however, it could
                 # never resume: retire it without deleting the pending row.
@@ -1957,7 +2061,8 @@ class _App(LinkDownloadUI):
                             continue
                         active_slots.pop(key)
                     item = by_target.get(active_target[key])
-                    if (item is None or item.get("mode") == "realtime" or key[0] in reserved
+                    if (item is None or item.get("mode") == "realtime"
+                            or comment_media.directly_reserved(item, key[0], reserved)
                             or slots.scheduled_lane_removed("default", configured_workers)):
                         retiring.add(key)
                         active[key].cancel()
@@ -2124,7 +2229,8 @@ class _App(LinkDownloadUI):
                     continue
                 # Preserve existing manual priority for *ordinary* monitor
                 # work; real-time can independently use its reserved slot.
-                manual_busy = self._download_future is not None and not self._download_future.done()
+                manual_busy = (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == DEFAULT_ACCOUNT
+                               and self._download_future is not None and not self._download_future.done())
                 # An active manual batch polls for ordinary permits every
                 # 100 ms. On a sustained-burst return turn give it a chance
                 # to take the freed permit, but don't wait for its next page.
@@ -2154,8 +2260,9 @@ class _App(LinkDownloadUI):
                 if ordinary_capacity:
                     candidates = sorted(
                         (
-                            item for item in self._monitored
-                            if item.get("mode") != "realtime" and item.get("peer_id") not in reserved
+                            item for item in rows
+                            if item.get("mode") != "realtime"
+                            and not comment_media.directly_reserved(item, item.get("peer_id"), reserved)
                             and (item["enabled"] or any(
                                 key not in retiring and key not in active_slots and ctl.suspended
                                 and active_target[key] == item["target"]
@@ -2187,15 +2294,17 @@ class _App(LinkDownloadUI):
                         if peer:
                             eligible_jobs = history.pending_for_peer(
                                 peer, account_id="default", limit=16,
-                                kinds=enabled_kinds,
+                                kinds=enabled_kinds, **comment_media.route_filter(item, "default"),
                             )
+                        elif "comment_parent" in item:
+                            continue  # Not yet resolved for this account/enrollment.
                         else:
                             eligible_jobs = history.pending_for_target(
                                 item["target"], limit=16, account_id="default",
                                 kinds=enabled_kinds,
                             )
                         jobs = [
-                            job for job in eligible_jobs if job.peer_id not in reserved
+                            job for job in eligible_jobs if not comment_media.directly_reserved(item, job.peer_id, reserved)
                             and (key := (job.peer_id, job.message_id)) not in active and slots.file_available(key)
                         ]
                         if jobs:
@@ -2424,9 +2533,128 @@ class _App(LinkDownloadUI):
         if not items:
             ttk.Label(self.gallery_inner, text="没有找到媒体。", foreground="#777").grid(row=0, column=0, padx=8, pady=8)
 
+    def _pin_manual_action(self):
+        account = self._selected_view_account()
+        if account == DEFAULT_ACCOUNT:
+            return ManualAction(account, getattr(self, "client", None), None, getattr(self, "settings", None))
+        runtime = self._extra_runtimes.get(account)
+        if (runtime is None or runtime.client is None or not runtime.status.startswith("已连接")
+                or runtime.stop_event.is_set()):
+            self.messagebox.showinfo("当前账号未连接", "请先恢复当前账号的 Telegram 登录。")
+            return None
+        try:
+            settings = load_settings(env_path=self._account_registry.env_path(account),
+                                     session_path=self._account_registry.session_path(account))
+        except (ValueError, OSError) as exc:
+            self.messagebox.showwarning("当前账号设置", str(exc))
+            return None
+        return ManualAction(account, runtime.client, runtime, settings)
+
+    def _submit_manual(self, job, button, work, *, transfer=False):
+        if getattr(self, "_closing", False) or self._task_running(button):
+            return
+        if transfer and self._manual_transfer_busy():
+            return
+        jobs = getattr(self, "_manual_jobs", None)
+        if jobs is None:
+            jobs = self._manual_jobs = {}
+        if transfer:
+            self._stop_download = job.stop
+            self._download_owner = job.account
+        job.transfer = transfer
+        jobs[button] = job
+
+        async def run():
+            task = job.task = asyncio.current_task()
+            token = current_account_id.set(job.account)
+            try:
+                await job.bind(self)
+                if job.interrupted.is_set() or getattr(self, "_closing", False):
+                    raise asyncio.CancelledError
+                if job.runtime is not None:
+                    job.runtime.manual_actions.add(job)
+                if transfer:
+                    self._download_task = task
+                await work(job.client, job.settings)
+            except asyncio.CancelledError:
+                self._log("[下载] 已取消浏览媒体、解析或手动下载任务；已保存的文件不会删除\n")
+            except Exception as exc:
+                self._log(f"[手动操作] 失败：{exc}\n")
+            finally:
+                if job.runtime is not None:
+                    job.runtime.manual_actions.discard(job)
+                if transfer and getattr(self, "_download_task", None) is task:
+                    self._download_task = None
+                current_account_id.reset(token)
+                job.task = None
+
+        try:
+            future = self._run_task(run(), button)
+        except BaseException:
+            jobs.pop(button, None)
+            raise
+        if future is None:
+            jobs.pop(button, None)
+            return
+        if transfer:
+            self._download_future = future
+
+        def finished(_future):
+            def retire():
+                if jobs.get(button) is job:
+                    jobs.pop(button)
+                if getattr(self, "_closing", False):
+                    self._finish_close()
+            self.root.after(0, retire)
+        future.add_done_callback(finished)
+
+    def _manual_busy_notice(self):
+        owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
+        viewer = self._selected_view_account()
+        token = current_account_id.set(viewer)
+        try:
+            suffix = ("请先完成或取消当前任务。" if viewer == owner else
+                      f"请等账号 {account_identity.label(owner)} 的任务完成，或切到该账号取消。")
+            self._log("[下载] 已有下载任务在执行，" + suffix + "\n")
+        finally:
+            current_account_id.reset(token)
+
+    def _manual_transfer_busy(self):
+        future = getattr(self, "_download_future", None)
+        return future is not None and not future.done()
+
+    def _manual_options(self, job):
+        if job.account == DEFAULT_ACCOUNT:
+            return self._media_options()
+        s = job.settings
+        return s.media_concurrency, s.media_retries, s.chunk_concurrency
+
+    def _manual_progress(self, account):
+        prefix = "" if account == DEFAULT_ACCOUNT else account + ":"
+        def progress(key, label, done, total, state, *rate):
+            self._update_download_progress(f"{prefix}manual:{key}", label, done, total, state, *rate)
+        return progress
+
+    def _clear_manual_gallery(self):
+        self._gallery_generation = getattr(self, "_gallery_generation", 0) + 1
+        self._gallery_source = self._gallery_target = None
+        stale = getattr(self, "_manual_jobs", {}).get(self.load_gallery_btn)
+        if stale is not None:
+            stale.cancel()
+        self._populate_gallery([])
+        self._gallery_entity = None
+        self._gallery_title = ""
+
+    def _gallery_target_changed(self, *_):
+        target = getattr(self, "_gallery_target", None)
+        if target is not None and target != self._selected_target():
+            self._clear_manual_gallery()
+
     def on_load_gallery(self) -> None:
-        if self._selected_view_account() != "default":
-            self.messagebox.showinfo("媒体浏览", "此入口尚未适配多账号下载，请先切回原账号。")
+        if self._task_running(self.load_gallery_btn):
+            return
+        job = self._pin_manual_action()
+        if job is None:
             return
         target = self._selected_target()
         if not target:
@@ -2434,96 +2662,59 @@ class _App(LinkDownloadUI):
             return
         limit_raw = self.g_limit.get().strip()
         types_raw = self._types_string()
+        self._gallery_target_changed()
+        self._gallery_target = target
+        generation = self._gallery_generation = getattr(self, "_gallery_generation", 0) + 1
 
-        async def coro():
-            await self._ensure_client()
-            entity = await resolve_channel(self.client, target)
-            gallery_title = (
-                getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
-            )
-            print(f"正在加载『{gallery_title}』的媒体缩略图…")
-            items = await list_media(
-                self.client,
-                entity,
-                limit=int(limit_raw) if limit_raw else 60,
-                types=set(types_raw.split(",")) if types_raw else None,
-            )
+        async def load(client, _settings):
+            entity = await resolve_channel(client, target)
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
+            print(f"正在加载『{title}』的媒体缩略图…")
+            items = await list_media(client, entity, limit=int(limit_raw) if limit_raw else 60,
+                                     types=set(types_raw.split(",")) if types_raw else None)
             def apply():
-                if self._selected_view_account() == "default":
-                    self._gallery_entity = entity
-                    self._gallery_title = gallery_title
+                if (not self._closing and generation == self._gallery_generation
+                        and self._selected_view_account() == job.account and job.current(self)
+                        and self._selected_target() == target and not job.interrupted.is_set()):
+                    self._gallery_source = job
+                    self._gallery_entity, self._gallery_title = entity, title
                     self._populate_gallery(items)
             self.root.after(0, apply)
-            print(f"已加载 {len(items)} 个媒体。勾选要保存的,点『保存所选』。")
-
-        self._run_task(coro(), self.load_gallery_btn)
+            print(f"已加载 {len(items)} 个媒体。")
+        self._submit_manual(job, self.load_gallery_btn, load)
 
     def on_save_selected(self) -> None:
-        if self._selected_view_account() != "default":
-            self.messagebox.showinfo("保存媒体", "请先切回原账号；不会使用 A 账号替 B 下载。")
+        if self._manual_transfer_busy():
+            self._manual_busy_notice()
             return
-        if self._download_future is not None and not self._download_future.done():
-            self._log("[下载] 已有下载任务在执行，请先完成或取消当前任务。\n")
+        job = self._pin_manual_action()
+        if job is None:
+            return
+        source = getattr(self, "_gallery_source", None)
+        if source is not None and (source.account != job.account or not source.current(self)
+                                   or self._selected_target() != self._gallery_target):
+            self._clear_manual_gallery()
+            self.messagebox.showinfo("媒体列表已过期", "请重新加载当前频道的媒体。")
             return
         selected = [item for var, item in self.gallery_cells if var.get()]
         if not selected:
             self.messagebox.showwarning("未选择", "请先勾选要保存的图片/视频。")
             return
-        try:
-            concurrency, retries, chunk_concurrency = self._media_options()
-        except ValueError as exc:
-            self.messagebox.showwarning("设置错误", str(exc))
+        concurrency, retries, chunks = self._manual_options(job)
+        if not self._manual_capacity_available(job.account, concurrency):
             return
-
-        if not self._manual_capacity_available(concurrency):
-            return
-        self._stop_download.clear()
-        entity = self._gallery_entity
-        title = self._gallery_title
-
-        async def coro():
-            self._download_task = asyncio.current_task()
-            try:
-                await self._ensure_client()
-                settings = self.settings
-                await save_items(
-                    self.client,
-                    selected,
-                    download_dir=settings.download_dir,
-                    title=title or "gallery",
-                    entity=entity,
-                    concurrency=concurrency,
-                    retries=retries,
-                    chunk_concurrency=chunk_concurrency,
-                    temp_download_dir=settings.temp_download_dir,
-                    on_progress=self._update_download_progress,
-                    gui_slots=getattr(self, "_slots", None), stop_event=self._stop_download,
-                )
-                print("保存完成。点『打开下载文件夹』查看。\n")
-            finally:
-                self._download_task = None
-
-        self.save_sel_btn.config(state="disabled")
-        future = self.loop.submit(coro())
-        self._download_future = future
-
-        def finished(fut: concurrent.futures.Future) -> None:
-            try:
-                fut.result()
-            except concurrent.futures.CancelledError:
-                self._log("[下载] 已取消浏览媒体中选定的下载任务\n")
-            except Exception as exc:
-                self._log(f"[下载错误] 保存所选失败：{exc}\n")
-            finally:
-                def on_ui() -> None:
-                    self.save_sel_btn.config(
-                        state="normal" if self._selected_view_account() == "default" else "disabled"
-                    )
-                    if self._closing:
-                        self._finish_close()
-                self.root.after(0, on_ui)
-
-        future.add_done_callback(finished)
+        entity, title = self._gallery_entity, self._gallery_title
+        async def save(client, settings):
+            await save_items(client, selected, download_dir=settings.download_dir,
+                             title=title or "gallery", entity=entity, concurrency=concurrency,
+                             retries=retries, chunk_concurrency=chunks,
+                             temp_download_dir=settings.temp_download_dir,
+                             on_progress=self._manual_progress(job.account),
+                             on_saved=lambda detail: self._log_download(f"[手动下载] {detail}"),
+                             gui_slots=getattr(self, "_slots", None), stop_event=job.stop,
+                             account_id=job.account)
+            print("保存完成。点『打开下载文件夹』查看。")
+        self._submit_manual(job, self.save_sel_btn, save, transfer=True)
 
     def _build_download_tab(self, parent=None):
         ttk = self.ttk
@@ -2605,11 +2796,18 @@ class _App(LinkDownloadUI):
             return
         self._tdln_setup_dialog = TdlnSetupDialog(self, account, path, saved)
 
+    def _save_link_preview_filter(self):
+        try:
+            preview_policy.save(data_dir(), self.skip_link_previews_var.get())
+        except (OSError, ValueError) as exc:
+            self.skip_link_previews_var.set(preview_policy.enabled())
+            self.messagebox.showwarning("全局下载设置", f"设置未生效：{exc}")
+
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
         pad = {"padx": 6, "pady": 4}
         frame = ttk.Frame(self.root if parent is None else parent)
-        ttk.Label(frame, text="这些设置只应用于当前账号。", foreground="#555").grid(
+        ttk.Label(frame, text="并发、限速和内核设置只应用于当前账号。", foreground="#555").grid(
             row=0, column=0, columnspan=4, sticky="w", **pad
         )
         self._tdln_incompatible_widgets = []
@@ -2645,6 +2843,10 @@ class _App(LinkDownloadUI):
         )
         self._tdln_status = ttk.Label(frame, foreground="#555", wraplength=440)
         self._tdln_status.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
+        ttk.Checkbutton(frame, text="跳过链接预览媒体", variable=self.skip_link_previews_var,
+                        command=self._save_link_preview_filter).grid(row=7, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Label(frame, text="所有账号、所有下载入口；勾选后立即保存。", foreground="#555").grid(
+            row=7, column=2, columnspan=2, sticky="w", **pad)
         frame.columnconfigure(0, weight=1, uniform="settings_labels")
         frame.columnconfigure(2, weight=1, uniform="settings_labels")
         return frame
@@ -2658,7 +2860,8 @@ class _App(LinkDownloadUI):
         )
         ttk.Label(frame, text="数量上限(可空)").grid(row=1, column=0, sticky="w", **pad)
         ttk.Entry(frame, textvariable=self.p_limit, width=10).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="不下预览", variable=self.p_no_previews).grid(row=2, column=0, sticky="w", **pad)
+        ttk.Checkbutton(frame, text="解析时不另存带链接消息的媒体", variable=self.p_no_previews).grid(
+            row=2, column=0, sticky="w", **pad)
         ttk.Checkbutton(frame, text="只存清单", variable=self.p_catalog_only).grid(row=2, column=1, sticky="w", **pad)
         ttk.Checkbutton(frame, text="不下磁力/种子", variable=self.p_no_bt).grid(row=2, column=2, sticky="w", **pad)
         ttk.Checkbutton(frame, text="试运行", variable=self.p_dry).grid(row=2, column=3, sticky="w", **pad)
@@ -2850,19 +3053,16 @@ class _App(LinkDownloadUI):
         mode_var = getattr(self, "monitor_mode_var", None)
         if mode_var is not None:
             mode_var.set(MONITOR_MODE_LABELS[SCHEDULED])
+        if getattr(self, "monitor_comments", None) is not None:
+            self.monitor_comments.set(False)
         self._monitor_set_types("photo,video")
         self._monitor_refresh()
-        # Only A's manual download/parse/gallery tasks have an independent
-        # cancellation and lifecycle in the legacy main window. Never direct
-        # those actions to account A while B is selected.
+        self._clear_manual_gallery()
         for widget in (
             self.download_btn, self.load_gallery_btn, self.save_sel_btn,
             self.parse_btn,
         ):
             self._restore_task_button(widget)
-        self._populate_gallery([])
-        self._gallery_entity = None
-        self._gallery_title = ""
         self._link_controls()
         self._set_main_log_account_filter(account_id)
         self._refresh_log_views()
@@ -3379,15 +3579,10 @@ class _App(LinkDownloadUI):
         return future is not None and not future.done()
 
     def _restore_task_button(self, button) -> None:
-        legacy_only = button in (
-            self.load_gallery_btn, self.parse_btn, self.download_btn, self.save_sel_btn,
-        )
-        disabled = self._task_running(button) or (
-            legacy_only and self._selected_view_account() != "default"
-        )
+        disabled = self._task_running(button) or getattr(self, "_closing", False)
         button.config(state="disabled" if disabled else "normal")
 
-    def _run_task(self, coro, button) -> None:
+    def _run_task(self, coro, button):
         if button is not None and self._task_running(button):
             coro.close()
             return
@@ -3423,6 +3618,7 @@ class _App(LinkDownloadUI):
                     self.root.after(0, restore)
 
         future.add_done_callback(finished)
+        return future
 
     def _save_dir_only(self) -> None:
         account_id = self._selected_view_account()
@@ -3822,11 +4018,11 @@ class _App(LinkDownloadUI):
         )
 
     def on_download(self) -> None:
-        if self._selected_view_account() != "default":
-            self.messagebox.showinfo("批量下载", "此入口尚未接入 B 账号，请使用 B 的频道监控。")
+        if self._manual_transfer_busy():
+            self._manual_busy_notice()
             return
-        if self._download_future is not None and not self._download_future.done():
-            self._log("[下载] 已有批量任务在执行，本次跳过。\n")
+        job = self._pin_manual_action()
+        if job is None:
             return
         target = self._selected_target()
         if not target:
@@ -3837,102 +4033,32 @@ class _App(LinkDownloadUI):
             self.messagebox.showwarning("未选择", "至少选择一种下载类型。")
             return
         limit = self.dl_limit.get().strip()
-        try:
-            concurrency, retries, chunk_concurrency = self._media_options()
-        except ValueError as exc:
-            self.messagebox.showwarning("设置错误", str(exc))
+        concurrency, retries, chunks = self._manual_options(job)
+        if not self._manual_capacity_available(job.account, concurrency):
             return
 
-        self._start_channel_download(
-            target, types_raw, limit, concurrency, retries, chunk_concurrency
-        )
+        async def download(client, settings):
+            await download_channel(client, target=target, download_dir=settings.download_dir,
+                                   temp_download_dir=settings.temp_download_dir,
+                                   types=parse_types(types_raw), limit=int(limit) if limit else None,
+                                   since=None, until=None, skip_existing=True, dry_run=False,
+                                   concurrency=concurrency, retries=retries, chunk_concurrency=chunks,
+                                   on_saved=lambda detail: self._log_download(f"[手动下载] {detail}"),
+                                   on_progress=self._manual_progress(job.account),
+                                   gui_slots=getattr(self, "_slots", None),
+                                   stop_event=job.stop, account_id=job.account)
+            print("下载完成。点『打开下载文件夹』查看。")
+        self._submit_manual(job, self.download_btn, download, transfer=True)
 
-    def _manual_capacity_available(self, workers: int) -> bool:
+    def _manual_capacity_available(self, account: str, workers: int) -> bool:
         slots = getattr(self, "_slots", None)
-        if slots is not None and slots.ordinary_capacity("default", workers) == 0:
+        if slots is not None and slots.ordinary_capacity(account, workers) == 0:
             self.messagebox.showinfo(
                 "没有普通下载名额", "本账号的文件并发名额已全部预留给实时频道。"
                 "请先将一个频道切回定时扫描、暂停该频道，或手动增加本账号的文件并发。"
             )
             return False
         return True
-
-    def _start_channel_download(
-        self, target, types_raw, limit, concurrency, retries, chunk_concurrency,
-        monitor_item=None,
-    ) -> None:
-        if self._closing:
-            return
-        if self._download_future is not None and not self._download_future.done():
-            self._log("[定时] 上一次下载尚未结束，跳过本轮。\n")
-            return
-
-        if not self._manual_capacity_available(concurrency):
-            return
-        self._stop_download.clear()
-
-        def channel_resolved(title: str, peer_id: int) -> None:
-            if monitor_item is not None:
-                self.root.after(0, lambda: self._monitor_set_name(target, title, peer_id))
-
-        async def coro():
-            self._download_task = asyncio.current_task()
-            try:
-                await self._ensure_client()
-                settings = self.settings
-                result = await download_channel(
-                    self.client,
-                    target=target,
-                    download_dir=settings.download_dir,
-                    temp_download_dir=settings.temp_download_dir,
-                    types=parse_types(types_raw),
-                    limit=int(limit) if limit else None,
-                    since=None,
-                    until=None,
-                    skip_existing=True,
-                    dry_run=False,
-                    concurrency=concurrency,
-                    retries=retries,
-                    chunk_concurrency=chunk_concurrency,
-                    on_saved=self._log_download,
-                    on_progress=self._update_download_progress,
-                    gui_slots=getattr(self, "_slots", None),
-                    monitor_direction=monitor_item.get("direction", "newest") if monitor_item else None,
-                    monitor_batch_size=100,
-                    stop_event=self._stop_download,
-                    on_channel_resolved=channel_resolved,
-                )
-                print("下载完成。点『打开下载文件夹』查看。\n")
-                return result
-            finally:
-                self._download_task = None
-
-        self.download_btn.config(state="disabled")
-        future = self.loop.submit(coro())
-        self._download_future = future
-
-        def finished(fut: concurrent.futures.Future) -> None:
-            try:
-                result = fut.result()
-                if monitor_item is not None and result.more_pending:
-                    # Run the next bounded batch soon, after giving other channels a turn.
-                    self._monitor_next[target] = time.time()
-                if monitor_item is not None:
-                    self.root.after(0, lambda: self._monitor_log_progress(target, result))
-            except concurrent.futures.CancelledError:
-                self._log("[下载] 已取消当前任务\n")
-            except Exception as exc:
-                self._log(f"[下载错误] {exc}\n")
-            finally:
-                def on_ui():
-                    self.download_btn.config(
-                        state="normal" if self._selected_view_account() == "default" else "disabled"
-                    )
-                    if self._closing:
-                        self._finish_close()
-                self.root.after(0, on_ui)
-
-        future.add_done_callback(finished)
 
     def _monitor_log_progress(self, target: str, result, *, quota_reached: bool = False) -> None:
         """Accumulate slices silently; report only a completed scan round."""
@@ -3945,7 +4071,7 @@ class _App(LinkDownloadUI):
             total[key] += getattr(result, key, 0)
         if result.more_pending and not quota_reached:
             return
-        channel = next((item for item in self._monitored if item["target"] == target), None)
+        channel = next((item for item in self._monitor_rows() if item["target"] == target), None)
         name = (channel.get("name") or target) if channel else target
         suffix = ""
         if quota_reached:
@@ -3964,8 +4090,8 @@ class _App(LinkDownloadUI):
         if self._task_running(self.parse_btn):
             self._restore_task_button(self.parse_btn)
             return
-        if self._selected_view_account() != "default":
-            self.messagebox.showinfo("解析链接", "此入口尚未接入 B 账号，请先切回原账号。")
+        job = self._pin_manual_action()
+        if job is None:
             return
         target = self._selected_target()
         if not target:
@@ -3979,11 +4105,11 @@ class _App(LinkDownloadUI):
             "dry": self.p_dry.get(),
         }
 
-        async def coro():
-            await self._ensure_client()
+        async def parse(client, settings):
             kwargs = dict(
                 target=target,
-                download_dir=self.settings.download_dir,
+                download_dir=settings.download_dir,
+                account_id=job.account,
                 limit=int(limit) if limit else None,
                 since=None,
                 until=None,
@@ -3993,10 +4119,10 @@ class _App(LinkDownloadUI):
                 show_sensitive_details=False,
                 dry_run=opts["dry"],
             )
-            await parse_channel(self.client, **kwargs)
+            await parse_channel(client, **kwargs)
             print("解析完成。\n")
 
-        self._run_task(coro(), self.parse_btn)
+        self._submit_manual(job, self.parse_btn, parse)
 
     def _change_dir(self) -> None:
         from tkinter import filedialog
@@ -4225,6 +4351,10 @@ class _App(LinkDownloadUI):
             return
         account_id = self._selected_view_account()
         cancelled = self._cancel_link(account_id)
+        for job in tuple(getattr(self, "_manual_jobs", {}).values()):
+            if job.account == account_id:
+                job.cancel()
+                cancelled = True
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
             if runtime is not None and runtime.active_count:
@@ -4234,11 +4364,14 @@ class _App(LinkDownloadUI):
             elif not cancelled:
                 self._log_account(account_id, "[下载] 当前没有可取消的下载任务")
             return
-        self._stop_download.set()
-        if self._download_future is not None and not self._download_future.done():
-            self._download_future.cancel()
-            self._log("[下载] 正在取消当前扫描及未完成文件；已成功的文件不会删除\n")
-            cancelled = True
+        # A secondary-owned manual transfer shares the global manual admission
+        # limit, not the primary account's cancellation or monitor ownership.
+        if getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id:
+            self._stop_download.set()
+            if (self._manual_transfer_busy() and not any(
+                    job.transfer for job in getattr(self, "_manual_jobs", {}).values())):
+                self._download_future.cancel()
+                cancelled = True
         future = getattr(self, "_monitor_download_future", None)
         worker_running = future is not None and not future.done()
         if worker_running and getattr(self, "_monitor_total_transfers", 0) > 0:
@@ -4250,7 +4383,7 @@ class _App(LinkDownloadUI):
             self._log("[下载] 当前没有可取消的下载任务\n")
 
     def _finish_close(self) -> None:
-        if getattr(self, "_link_jobs", None):
+        if getattr(self, "_link_jobs", None) or getattr(self, "_manual_jobs", None):
             return
         if self._download_future is not None and not self._download_future.done():
             return
@@ -4334,7 +4467,8 @@ class _App(LinkDownloadUI):
             runtime.active_count > 0 for runtime in getattr(self, "_extra_runtimes", {}).values()
         )
         link_jobs = getattr(self, "_link_jobs", {})
-        busy = manual_busy or monitor_busy or extra_busy or bool(link_jobs)
+        manual_jobs = tuple(getattr(self, "_manual_jobs", {}).values())
+        busy = manual_busy or monitor_busy or extra_busy or bool(link_jobs or manual_jobs)
         decision = True
         if busy:
             decision = self.messagebox.askyesnocancel(
@@ -4355,6 +4489,11 @@ class _App(LinkDownloadUI):
                 self.root.winfo_screenheight(),
             )
         self._closing = True
+        for job in manual_jobs:
+            if not decision or not job.transfer:
+                job.cancel()
+            else:
+                job.stop.set()
         if decision:
             for owner, job in tuple(link_jobs.items()):
                 if not job.started:
@@ -4376,7 +4515,7 @@ class _App(LinkDownloadUI):
             if not decision:
                 for owner in tuple(link_jobs):
                     self._cancel_link(owner)
-                if manual_busy:
+                if manual_busy and not any(job.transfer for job in manual_jobs):
                     self._download_future.cancel()
                 if monitor_busy:
                     self._interrupt_primary_monitor()
