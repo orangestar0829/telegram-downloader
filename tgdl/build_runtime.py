@@ -31,7 +31,17 @@ def version_tuple(value):
 def verify_versions(python, openssl, openssl_info, sqlite, expat_version):
     if tuple(python[:3]) != PYTHON_VERSION:
         raise ValueError(f"Expected CPython {PYTHON_VERSION}, got {python}")
-    if not openssl.startswith("OpenSSL ") or tuple(openssl_info[:2]) != (3, 5) or tuple(openssl_info[:3]) < OPENSSL_MIN:
+    # CPython preserves OpenSSL's historical (major, minor, fix, patch,
+    # status) tuple. In OpenSSL 3.x, the version's third number is patch.
+    match = re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)(?:\s|$)", openssl)
+    version = tuple(map(int, match.groups())) if match else ()
+    info = tuple(openssl_info)
+    if (
+        len(info) != 5
+        or version != (info[0], info[1], info[3])
+        or version[:2] != OPENSSL_MIN[:2]
+        or version < OPENSSL_MIN
+    ):
         raise ValueError(f"Expected OpenSSL 3.5 LTS at least {OPENSSL_MIN}, got {openssl}")
     if version_tuple(sqlite) < SQLITE_MIN:
         raise ValueError(f"SQLite is below the build baseline: {sqlite}")
