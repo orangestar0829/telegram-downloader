@@ -63,3 +63,20 @@ makensis /DVERSION=1.3.4 packaging\installer.nsi
 
 双击仓库根目录的 `start-gui.cmd`（首次会自动建 venv、装依赖、复制 `.env`），
 或命令行 `python -m tgdl gui`。
+
+### Windows release runtime
+
+Build from a fresh 64-bit CPython 3.14.10 virtual environment. The Windows
+release workflow and `build_windows.cmd` use the hash-locked Windows dependency
+set; it is separate from the requirements for running from source. Regenerate
+the lock using the command in its header, and keep the standalone setuptools
+bootstrap pin and hashes identical to its entry in the main lock. The separate
+bootstrap permits building the pinned pure-Python pyaes source package without
+fetching unpinned isolated build dependencies.
+
+The packaged executable must generate `runtime-dependencies.json` before the
+installer or ZIP is assembled. This verifies the runtime actually loaded by the
+Windows executable, not just the interpreter used to build it. Official and
+preview CI assets include the report and SHA-256 checksums. When changing Python
+versions, verify the official AMD64 binary's OpenSSL, SQLite and Expat versions,
+then update the build pin, version guard and tests together.
