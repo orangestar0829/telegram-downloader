@@ -5,7 +5,7 @@
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 # Resolve everything from the spec's own directory (absolute), NOT the current
 # working directory: PyInstaller does not reliably chdir to the spec folder on
@@ -39,6 +39,11 @@ for pkg in ("telethon", "aiohttp", "dotenv", "tqdm", "rsa", "pyaes", "PIL", "qrc
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
 hiddenimports += collect_submodules("tgdl")
+# The frozen runtime probe requires distribution metadata even when an
+# indirect dependency is included by a module hook without its dist-info.
+from tgdl.build_runtime import BUNDLED_WITH_METADATA
+for distribution in BUNDLED_WITH_METADATA:
+    datas += copy_metadata(distribution)
 
 # Bundle the window icon so the GUI can load it at runtime.
 datas += [(os.path.join(_ROOT, "tgdl", "assets", "app.png"), os.path.join("tgdl", "assets"))]
