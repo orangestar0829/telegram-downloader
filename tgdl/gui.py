@@ -400,6 +400,7 @@ class _App(LinkDownloadUI):
         self.root.after_idle(self._check_saved_sessions_at_startup)
         self._startup_cache_started = False
         self.root.bind("<Map>", self._on_startup_cache_map, add="+")
+        ui_theme.repaint_after_restore(self.root)
         self.root.deiconify()
 
     # ---------- UI ----------
