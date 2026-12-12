@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tgdl.history import PendingMedia, UnreadableRetry
-from tgdl.paths import prepare_data_dir
+from tgdl.paths import monitor_migration_error, prepare_data_dir
 
 
 SCHEDULED = "scheduled"
@@ -240,13 +241,32 @@ def configure_monitor_mode(row: dict, old: dict | None, mode: str, dialogs) -> N
     )
 
 
-def load_channels(path: Path | None = None) -> list[dict]:
-    path = path or monitor_path()
-    if not path.exists():
-        return []
+def _channel_data(path: Path) -> list | None:
+    # Path.exists() suppresses even access errors on Python 3.14. Only an
+    # absent directory entry permits starting a new file, not a broken link
+    # or an existing file that disappeared while being read.
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if path.parent.name == "default" and path.parent.parent.name == "accounts":
+            if error := monitor_migration_error(path.parent.parent.parent):
+                raise ValueError(f"旧监控配置未迁移，请修复后重启：{error}") from None
+        return None
+    if stat.S_ISLNK(mode):
+        mode = path.stat().st_mode
+    if not stat.S_ISREG(mode):
+        raise OSError(f"监控配置不是普通文件：{path}")
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("Invalid channel monitor configuration")
+    return data
+
+
+def load_channels(path: Path | None = None) -> list[dict]:
+    return normalize_channels(_channel_data(path or monitor_path()) or [])
+
+
+def normalize_channels(data: list) -> list[dict]:
     result = []
     for item in data:
         if not isinstance(item, dict):
@@ -302,6 +322,39 @@ def load_channels(path: Path | None = None) -> list[dict]:
                 if type(since) is int and 0 < since < 2**32:
                     result[-1]["realtime_since"] = since
     return result
+
+
+@dataclass
+class MonitorEdit:
+    """One account's fresh, editable snapshot; never write a filtered list."""
+
+    path: Path
+    original: list | None
+    rows: list[dict]
+
+    @classmethod
+    def read(cls, path: Path) -> MonitorEdit:
+        data = _channel_data(path)
+        rows = normalize_channels(data or [])
+        if len({row["target"] for row in rows}) != len(data or []):
+            raise ValueError("监控列表含无效或重复频道，未覆盖原配置。")
+        return cls(path, data, rows)
+
+    def save(self, rows: list[dict]) -> None:
+        # Keep untouched rows verbatim, including fields from newer versions.
+        previous = {row["target"]: (row, raw) for row, raw in zip(self.rows, self.original or [])}
+        output = []
+        for row in rows:
+            if row["target"] not in previous:
+                output.append(row)
+                continue
+            old, raw = previous[row["target"]]
+            saved = {key: value for key, value in raw.items() if key not in old or key in row}
+            saved.update({key: value for key, value in row.items() if old.get(key) != value})
+            output.append(saved)
+        if _channel_data(self.path) != self.original:
+            raise ValueError("监控配置已变更，请重新选择。")
+        save_channels(output, self.path)
 
 
 def save_channels(items: list[dict], path: Path | None = None) -> None:

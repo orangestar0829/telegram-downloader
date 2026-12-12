@@ -71,7 +71,7 @@ def save_dialog_directory(app):
         drafts.append(var)
         return var
 
-    def button(_parent, *, text, command):
+    def button(_parent, *, text, command, **_options):
         buttons[text] = command
         return SimpleNamespace(grid=lambda **_kwargs: None)
 
@@ -80,7 +80,8 @@ def save_dialog_directory(app):
         title=lambda _: None, transient=lambda _: None, withdraw=lambda: None, destroy=lambda: None,
     ), StringVar=variable)
     widget = lambda *_args, **_kwargs: SimpleNamespace(grid=lambda **_kwargs: None)
-    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button)
+    frame = lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kwargs: None)
+    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button, Frame=frame)
     app._show_centered_settings = lambda _: None
     app._open_settings()
     drafts[6].set("user-directory")

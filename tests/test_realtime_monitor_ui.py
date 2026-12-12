@@ -7,7 +7,7 @@ from telethon.tl.types import PeerChannel
 
 from tests.test_accounts_gui_consistency import FakeTree, FakeVar
 from tests.test_monitor_types_ui import app_with_channels
-from tgdl import gui, monitor
+from tgdl import monitor
 from tgdl.account_view import monitor_enabled_label
 from tgdl.accounts import AccountRegistry
 from tgdl.accounts_gui import AccountWindow, _ACCOUNT_FIELDS
@@ -88,7 +88,7 @@ def test_unjoined_ids_and_basic_groups_cannot_be_enrolled_realtime():
     assert row["peer_id"] == 321
 
 
-def test_main_mode_over_capacity_does_not_change_existing_row_or_file(tmp_path, monkeypatch):
+def test_main_mode_over_capacity_does_not_change_existing_row_or_file(tmp_path):
     registry = AccountRegistry(tmp_path)
     first = _row(123, mode=REALTIME, realtime_epoch="first", peer_id=123)
     second = _row(321, mode=SCHEDULED)
@@ -102,7 +102,6 @@ def test_main_mode_over_capacity_does_not_change_existing_row_or_file(tmp_path, 
     app._dialog_rows = [_dialog(123), _dialog(321)]
     path = registry.monitor_path("default")
     monitor.save_channels([first, second], path)
-    monkeypatch.setattr(gui, "save_channels", lambda items: monitor.save_channels(items, path))
     _bind_plan(app, registry, lambda: app._monitored)
 
     previous = path.read_bytes()
@@ -196,7 +195,7 @@ def test_same_channel_is_enabled_on_both_accounts():
     assert monitor_enabled_label({**row, "enabled": False}, "second", slots) == "暂停"
 
 
-def test_removing_live_channel_does_not_stop_other_account(tmp_path, monkeypatch):
+def test_removing_live_channel_does_not_stop_other_account(tmp_path):
     registry = AccountRegistry(tmp_path)
     backup = registry.add("backup")
     update_env({"media_concurrency": "2"}, registry.env_path(backup.id))
@@ -208,7 +207,6 @@ def test_removing_live_channel_does_not_stop_other_account(tmp_path, monkeypatch
     path = registry.monitor_path("default")
     monitor.save_channels([owner_row], path)
     monitor.save_channels(backup_rows, registry.monitor_path(backup.id))
-    monkeypatch.setattr(gui, "save_channels", lambda items: monitor.save_channels(items, path))
     app = app_with_channels([owner_row])
     app._account_registry = registry
     warnings = []
@@ -223,7 +221,7 @@ def test_removing_live_channel_does_not_stop_other_account(tmp_path, monkeypatch
     assert app._slots.owner(123) == backup.id
 
 
-def test_realtime_alias_cannot_duplicate_canonical_peer_in_same_account(tmp_path, monkeypatch):
+def test_realtime_alias_cannot_duplicate_canonical_peer_in_same_account(tmp_path):
     registry = AccountRegistry(tmp_path)
     first = _row(123, mode=REALTIME, realtime_epoch="first", peer_id=123)
     alias = _row(123, target="@channel_123", mode=SCHEDULED)
@@ -236,7 +234,6 @@ def test_realtime_alias_cannot_duplicate_canonical_peer_in_same_account(tmp_path
     app._dialog_rows = [_dialog(123)]
     path = registry.monitor_path("default")
     monitor.save_channels([first, alias], path)
-    monkeypatch.setattr(gui, "save_channels", lambda items: monitor.save_channels(items, path))
     _bind_plan(app, registry, lambda: app._monitored)
 
     original = path.read_bytes()

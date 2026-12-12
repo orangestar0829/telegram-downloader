@@ -192,10 +192,10 @@ def test_config_cross_account_effects(tmp_path, monkeypatch):
     app._selected_view_account = lambda: second.id
     for edit in ([{**rows[0], "enabled": False}, *rows[1:]], rows[1:]):
         save_channels(rows, reg.monitor_path(second.id))
-        app._save_visible_monitors(edit)
+        app._save_visible_monitors(edit, edit=app._visible_monitor_edit())
         assert len(app._slots.streams(second.id)) == 2
         with pytest.raises(ValueError, match="需要 3 个"):
-            app._save_visible_monitors(rows)
+            app._save_visible_monitors(rows, edit=app._visible_monitor_edit())
     update_env({"realtime_extra_slots": "9"}, reg.env_path(second.id))
     save_channels([row(8)], reg.monitor_path("default"))
     for account in (None, "default"):

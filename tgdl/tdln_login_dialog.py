@@ -28,7 +28,9 @@ class TdlnSetupDialog:
         win.transient(app.root)
         win.title(f"tdln 下载内核：{account_identity.label(account)}")
         win.protocol("WM_DELETE_WINDOW", self.cancel)
-        pad = {"padx": 8, "pady": 5}
+        px = getattr(app, "_px", int)
+        win.configure(padx=px(10), pady=px(10))
+        pad = {"padx": px(8), "pady": px(5)}
         win.columnconfigure(1, weight=1)
         self.enabled = tk.BooleanVar(master=win, value=tdln_requested(
             saved["tdln_enabled"], saved["tdln_executable"],
@@ -61,7 +63,7 @@ class TdlnSetupDialog:
             button = ttk.Button(win, text="选择", command=lambda k=key: pick(k))
             button.grid(row=row, column=2, **pad)
             self.editors.extend((entry, button))
-        self.hint = ttk.Label(win, wraplength=435)
+        self.hint = ttk.Label(win, wraplength=px(435), style="Muted.TLabel")
         self.hint.grid(row=3, column=0, columnspan=3, sticky="w", **pad)
         self.qr = ttk.Label(win, anchor="center")
         self.qr.grid(row=4, column=0, columnspan=3)
@@ -72,7 +74,7 @@ class TdlnSetupDialog:
         self.send = ttk.Button(self.auth, text="确认", command=self._send_answer)
         self.send.grid(row=0, column=1, padx=5)
         self.auth.grid_remove()
-        self.submit = ttk.Button(win, text="匹配并保存", command=self.start)
+        self.submit = ttk.Button(win, text="匹配并保存", command=self.start, style="Accent.TButton")
         self.submit.grid(row=6, column=1, sticky="e", **pad)
         self.close = ttk.Button(win, text="取消", command=self.cancel)
         self.close.grid(row=6, column=2, sticky="e", **pad)

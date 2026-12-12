@@ -13,7 +13,7 @@ def test_every_progress_column_can_absorb_a_header_drag():
     app.ttk = SimpleNamespace(Treeview=Mock())
     tree = app._build_progress_table(object())
     assert {column: options["stretch"] for (column,), options in tree.column.call_args_list} == {
-        "file": True, "progress": True, "speed": True, "status": True,
+        "#0": True, "file": True, "progress": True, "speed": True, "status": True,
     }
 
 
@@ -37,7 +37,8 @@ def test_drag_progress_dividers_survives_live_updates():
         app._update_download_progress("id", "channel / photo", 0, 100, "准备文件")
         app._drain_progress()
         root.update()
-        cols = tree["columns"]
+        # The tree column shows the progress bar and file label; the rest are data columns.
+        cols = ("#0", *tree["displaycolumns"])
 
         def widths():
             return [tree.column(col, "width") for col in cols]
@@ -84,7 +85,7 @@ def test_progress_actions_require_a_selected_controllable_file():
     app._build_progress_actions(object())
     assert [(call.kwargs["text"], call.kwargs["state"])
             for call in app.ttk.Button.call_args_list] == [
-        ("暂停", "disabled"), ("继续", "disabled"), ("取消", "disabled"),
+        ("暂停文件", "disabled"), ("继续下载", "disabled"), ("取消文件", "disabled"),
     ]
 
     def check(*enabled):
@@ -141,7 +142,7 @@ def test_mouse_selection_survives_live_refresh_and_dispatches_to_exact_row():
         root.update()
 
         def click(row):
-            x, y, _, _ = tree.bbox(row, "file")
+            x, y, _, _ = tree.bbox(row, "#0")
             tree.event_generate("<ButtonPress-1>", x=x + 5, y=y + 5)
             tree.event_generate("<ButtonRelease-1>", x=x + 5, y=y + 5)
             root.update()

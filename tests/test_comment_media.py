@@ -265,7 +265,7 @@ def test_dedup_and_route_filter_for_accounts(local_history):
     assert not db._connection.execute("SELECT 1 FROM comment_routes WHERE message_id=6").fetchone()
 
 
-def test_saved_ui_switch_is_additive_per_enrollment(tmp_path, monkeypatch):
+def test_saved_ui_switch_is_additive_per_enrollment(tmp_path):
     from tgdl import gui
     from tests.test_monitor_types_ui import app_with_channels, Var
     row = source_row(mode="scheduled", types="photo")
@@ -273,8 +273,9 @@ def test_saved_ui_switch_is_additive_per_enrollment(tmp_path, monkeypatch):
         row.pop(key)
     app = app_with_channels([row])
     app.monitor_comments = Var(False)
-    path = tmp_path / "monitored.json"
-    monkeypatch.setattr(gui, "save_channels", lambda items: monitor.save_channels(items, path))
+    app._account_registry = gui.AccountRegistry(tmp_path)
+    path = app._account_registry.monitor_path("default")
+    monitor.save_channels(app._monitored, path)
     app._monitor_selection_changed()
     assert not app.monitor_comments.get()
     app.monitor_comments.set(True)
