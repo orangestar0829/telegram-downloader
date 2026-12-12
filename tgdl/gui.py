@@ -867,11 +867,31 @@ class _App(LinkDownloadUI):
             scrollbar, lambda: scrollbar.pack(side="right", fill="y", before=canvas)))
         notebook.add(page, text=title)
 
-        def update_content(_event):
+        layout_pending = False
+
+        def sync_content():
+            nonlocal layout_pending
+            layout_pending = False
             height = content.winfo_reqheight()
+            viewport = canvas.winfo_height()
             if int(canvas.cget("height")) != height:
                 canvas.configure(height=height)
+            target = max(viewport, height)
+            if int(canvas.itemcget(window, "height")) != target:
+                canvas.itemconfigure(window, height=target)
             canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
+            # A resized Tk canvas can retain its old origin after the last
+            # wrapped line goes away. Never reset a still-scrollable page.
+            if height <= viewport and canvas.canvasy(0) != 0:
+                canvas.yview_moveto(0)
+
+        def update_content(_event):
+            nonlocal layout_pending
+            # Let wrapping and geometry requests settle before measuring;
+            # coalesce the canvas and embedded frame's Configure events.
+            if not layout_pending:
+                layout_pending = True
+                canvas.after_idle(sync_content)
 
         def fit_width(event):
             # Pages fill the viewport so their tables and logs can grow with it.
