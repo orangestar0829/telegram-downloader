@@ -250,6 +250,7 @@ def _monitor_app(root, tk, ttk):
     app = object.__new__(gui._App)
     app.root, app.tk, app.ttk = root, tk, ttk
     app._closing = False
+    app._monitored = []
     app._monitor_refresh = lambda: None
     app.messagebox = SimpleNamespace(showwarning=lambda *a, **kw: None,
                                      showinfo=lambda *a, **kw: None)
@@ -274,8 +275,8 @@ def test_monitor_table_keeps_all_values_but_shows_the_useful_columns():
         tree = app.monitor_tree
         assert int(tree.cget("height")) == 5
         assert len(tree["columns"]) == 10
-        assert tree["displaycolumns"] == ("name", "mode", "types", "minutes", "direction",
-                                          "enabled", "next")
+        assert tree["displaycolumns"] == ("name", "enabled", "next", "mode", "types",
+                                          "minutes", "direction")
         assert tree.cget("yscrollcommand") and tree.cget("xscrollcommand")
         assert app.monitor_button.cget("style") == "Accent.TButton"
     finally:

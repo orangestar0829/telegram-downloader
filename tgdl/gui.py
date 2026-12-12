@@ -773,9 +773,23 @@ class _App(LinkDownloadUI):
         tree_box, self.tree = ui_theme.scrolled(sidebar, make_tree)
         tree_box.pack(side="top", fill="both", expand=True)
         self._tree_empty_hint = ttk.Label(self.tree, style="Placeholder.TLabel", justify="center")
-        self.tree.bind("<<TreeviewSelect>>", self._gallery_target_changed)
-        self.manual_var.trace_add("write", self._gallery_target_changed)
+        self.tree.bind("<<TreeviewSelect>>", self._sidebar_selection_changed)
+        self.manual_var.trace_add("write", self._manual_target_changed)
         self._update_tree_empty_hint(0, 0)
+
+    def _manual_target_changed(self, *_):
+        # Typing a new destination must not leave the old channel highlighted.
+        selected = self.tree.selection()
+        if self.manual_var.get().strip() and selected:
+            self.tree.selection_remove(selected)
+        self._gallery_target_changed()
+
+    def _sidebar_selection_changed(self, _event=None):
+        # Deselecting (also during filter/reload) is not a new target.
+        if self.tree.selection() and self.manual_var.get():
+            self.manual_var.set("")  # The trace also invalidates any stale gallery.
+        else:
+            self._gallery_target_changed()
 
     def _update_tree_empty_hint(self, total: int, shown: int) -> None:
         hint = getattr(self, "_tree_empty_hint", None)
@@ -1040,9 +1054,15 @@ class _App(LinkDownloadUI):
         self._monitor_add_button = ttk.Button(edit, text="添加当前频道…",
                                               command=lambda: self._open_monitor_dialog(editing=False))
         self._monitor_add_button.pack(side="left")
-        for text, command in (("编辑所选…", lambda: self._open_monitor_dialog(editing=True)),
-                              ("启用 / 暂停", self._monitor_toggle), ("删除", self._monitor_remove)):
-            ttk.Button(edit, text=text, command=command).pack(side="left", padx=(p(8), 0))
+        self._monitor_edit_button = ttk.Button(
+            edit, text="编辑所选…", command=lambda: self._open_monitor_dialog(editing=True))
+        self._monitor_toggle_button = ttk.Button(edit, text="暂停此频道", command=self._monitor_toggle)
+        self._monitor_remove_button = ttk.Button(edit, text="移除监控", command=self._monitor_remove)
+        self._monitor_row_buttons = (
+            self._monitor_edit_button, self._monitor_toggle_button, self._monitor_remove_button)
+        for button in self._monitor_row_buttons:
+            button.state(("disabled",))
+            button.pack(side="left", padx=(p(8), 0))
         self._monitor_add_hint = ttk.Label(edit, text="展开左侧频道列表后才能添加",
                                            style="Muted.TLabel")
 
@@ -1051,8 +1071,8 @@ class _App(LinkDownloadUI):
         table = ttk.Frame(frame)
         table.pack(side="top", fill="both", expand=True)
         self.monitor_tree = ttk.Treeview(
-            table, columns=columns, show="headings", height=5,
-            displaycolumns=("name", "mode", "types", "minutes", "direction", "enabled", "next"),
+            table, columns=columns, show="headings", height=5, selectmode="browse",
+            displaycolumns=("name", "enabled", "next", "mode", "types", "minutes", "direction"),
         )
         monitor_scroll = ttk.Scrollbar(table, orient="vertical", command=self.monitor_tree.yview)
         monitor_horizontal = ttk.Scrollbar(table, orient="horizontal",
@@ -1075,8 +1095,8 @@ class _App(LinkDownloadUI):
             ("priority", "优先级", 60, False),
             ("batch_size", "每轮数量", 72, False),
             ("direction", "方向", 60, False),
-            ("enabled", "状态", 76, False),
-            ("next", "下次扫描", 80, False),
+            ("enabled", "状态", 60, False),
+            ("next", "下次扫描", 122, False),
             ("mode", "方式", 72, False),
         ):
             self.monitor_tree.heading(column, text=label, anchor="w")
@@ -1091,32 +1111,72 @@ class _App(LinkDownloadUI):
         self._monitor_refresh()
         return frame
 
+    def _monitor_target_index(self, rows: list[dict], target: str) -> int | None:
+        """Match a saved target or its aliases in this account's local dialog cache."""
+        from telethon import utils
+        from telethon.tl.types import PeerChannel
+        from tgdl.account_view import joined_channel_peer
+
+        def key(raw):
+            username, invite = utils.parse_username(raw)
+            return f"@{username}" if username and not invite else raw
+
+        for index, item in enumerate(rows):
+            if item["target"] == target:
+                return index
+        candidates = {key(target)}
+        dialogs = getattr(self, "_dialog_rows", ())
+        try:
+            peer = joined_channel_peer(dialogs, target)
+        except ValueError:
+            peer = None
+        else:
+            marked = str(utils.get_peer_id(PeerChannel(peer)))
+            candidates.update((marked, str(peer)))
+            candidates.update(f"@{name.casefold()}" for mid, _, _, name in dialogs
+                              if mid == marked and name)
+        for index, item in enumerate(rows):
+            if peer is not None and item.get("peer_id"):
+                if item["peer_id"] == peer:
+                    return index
+            elif key(item["target"]) in candidates:
+                return index
+        return None
+
     def _open_monitor_dialog(self, *, editing: bool):
         """Add the selected channel, or edit the selected monitor row, in a dialog."""
         tk, ttk = self.tk, self.ttk
         p = self._px
-        if editing:
-            index = self._monitor_selected_index()
-            visible = self._visible_monitors()
-            if index is None or index >= len(visible):
-                self.messagebox.showwarning("监控", "请先在监控列表中选一个频道")
-                return None
-            item = visible[index]
-            self._monitor_selection_changed()
-            title, subtitle = item.get("name") or "（待获取）", str(item["target"])
-        else:
+        account_id = self._selected_view_account()
+        if not editing:
             if self._channel_list_hidden():
                 return None
             target = self._selected_target()
             if not target:
                 self.messagebox.showwarning("监控", "请先选择或输入频道")
                 return None
+            index = self._monitor_target_index(self._visible_monitors(), target)
+            if index is not None:
+                # Tree iids are storage indices, not the displayed priority ranks.
+                self.monitor_tree.selection_set(str(index))
+                self.monitor_tree.focus(str(index))
+                self.monitor_tree.see(str(index))
+                editing = True
+        if editing:
+            item = self._selected_monitor()
+            if item is None:
+                self.messagebox.showwarning("监控", "请先在监控列表中选一个频道")
+                return None
+            self._monitor_selection_changed()
+            target = item["target"]
+            title, subtitle = item.get("name") or "（待获取）", target
+        else:
             title, subtitle = target, "手动输入"
             selected = self.tree.selection()
             if selected:
                 values = self.tree.item(selected[0], "values")
                 if values and str(values[0]) == target and len(values) > 2:
-                    title, subtitle = str(values[2]), f"{values[1]} · {target}"
+                    title, subtitle = str(values[2]), f"列表所选 · {target}"
         variables = (self.monitor_minutes_var, self.monitor_priority_var, self.monitor_batch_var,
                      self.monitor_direction_var, self.monitor_mode_var, self.monitor_comments,
                      self.monitor_type_photo, self.monitor_type_video, self.monitor_type_anim)
@@ -1194,6 +1254,15 @@ class _App(LinkDownloadUI):
 
         def save(_event=None):
             if self._closing:
+                return
+            if editing:
+                selected = self._selected_monitor()
+                current = selected["target"] if selected else None
+            else:
+                current = self._selected_target()
+            if account_id != self._selected_view_account() or current != target:
+                self.messagebox.showwarning("监控", "账号或频道已变更，请重新选择。", parent=win)
+                close(restore=False)
                 return
             saved = self._monitor_update() if editing else self._monitor_add()
             if saved:
@@ -1387,11 +1456,18 @@ class _App(LinkDownloadUI):
             mode = item.get("mode", SCHEDULED)
             realtime = mode == REALTIME
             realtime_only = realtime and not item.get("include_comments")
-            due = due_map.get(item["target"])
-            next_time = (
-                time.strftime("%H:%M:%S", time.localtime(due))
-                if not realtime and due and item["enabled"] and is_running else "-"
-            )
+            next_time = "-"
+            if not realtime_only and item["enabled"] and is_running:
+                scan = item
+                if realtime:
+                    # The comment lane is scheduled independently of the live listener.
+                    _, scan = comment_media.monitor_rows((item,))
+                due = due_map.get(scan["target"])
+                if due:
+                    stamp = time.strftime("%H:%M:%S", time.localtime(due))
+                    next_time = f"评论 {stamp}" if realtime else stamp
+                elif realtime:
+                    next_time = "评论待扫描"
             values = (
                 item.get("name") or "（待获取）", item["target"],
                 self._monitor_types_label(item.get("types", "photo,video"))
@@ -1413,6 +1489,7 @@ class _App(LinkDownloadUI):
             key=lambda i: -int(monitors[i].get("priority", 0)),
         )):
             self.monitor_tree.move(str(index), "", rank)
+        self._refresh_monitor_row_actions()
 
     def _monitor_set_name(self, target: str, title: str, peer_id: int | None = None) -> None:
         """Persist canonical channel peer ID for cross-account task matching."""
@@ -1470,6 +1547,8 @@ class _App(LinkDownloadUI):
         return row
 
     def _monitor_add(self):
+        if self._channel_list_hidden():
+            return
         target = self._selected_target()
         if not target:
             self.messagebox.showwarning("监控", "请先选择或输入频道")
@@ -1481,16 +1560,20 @@ class _App(LinkDownloadUI):
             if values and str(values[0]) == target and len(values) > 2:
                 selected_name = str(values[2])
         try:
+            account_id = self._selected_view_account()
+            item = self._monitor_candidate(target, None, name=selected_name)
+            if item.get("include_comments"):
+                if not self.messagebox.askyesno(
+                        "确认评论监控", f"为「{selected_name or target}」额外开启评论媒体下载？"):
+                    return
+                if account_id != self._selected_view_account() or self._selected_target() != target:
+                    raise ValueError("账号或频道已变更，请重新选择。")
+            # Re-read after any modal prompt. Another window may have added the
+            # target while this form was open; Add must never turn into Replace.
             rows = self._read_visible_monitor_rows()
-            old = next((item for item in rows if item["target"] == target), None)
-            item = self._monitor_candidate(target, old, name=selected_name)
-            if (item.get("include_comments") and not (old or {}).get("include_comments")
-                    and not self.messagebox.askyesno(
-                        "确认评论监控", f"为「{selected_name or target}」额外开启评论媒体下载？")):
-                return
-            item["enabled"] = True
-            rows = [row for row in rows if row["target"] != target] + [item]
-            self._save_visible_monitors(rows)
+            if self._monitor_target_index(rows, target) is not None:
+                raise ValueError("此频道已在监控列表中，请选择「编辑所选…」。")
+            self._save_visible_monitors([*rows, item])
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("监控配置无效", str(exc))
             return
@@ -1501,13 +1584,30 @@ class _App(LinkDownloadUI):
 
     def _monitor_selected_index(self):
         selected = self.monitor_tree.selection()
-        return int(selected[0]) if selected else None
+        return int(selected[0]) if len(selected) == 1 else None
 
-    def _monitor_selection_changed(self, _event=None):
+    def _selected_monitor(self):
         index = self._monitor_selected_index()
         monitors = self._visible_monitors()
-        if index is not None and index < len(monitors):
-            item = monitors[index]
+        return monitors[index] if index is not None and 0 <= index < len(monitors) else None
+
+    def _refresh_monitor_row_actions(self):
+        if not hasattr(self, "_monitor_row_buttons"):
+            return
+        item = self._selected_monitor()
+        for button in self._monitor_row_buttons:
+            button.state(("disabled",) if item is None else ("!disabled",))
+        action = "启用此频道" if item and not item.get("enabled", True) else "暂停此频道"
+        if self._monitor_toggle_button.cget("text") != action:
+            self._monitor_toggle_button.configure(text=action)
+
+    def _monitor_selection_changed(self, _event=None):
+        self._refresh_monitor_row_actions()
+        dialog = getattr(self, "_monitor_dialog", None)
+        if _event is not None and dialog is not None and dialog.winfo_exists():
+            return  # A queued selection event must not overwrite the open draft.
+        item = self._selected_monitor()
+        if item is not None:
             self.monitor_minutes_var.set(str(item["minutes"]))
             self.monitor_priority_var.set(str(item.get("priority", 0)))
             self.monitor_batch_var.set(str(item.get("batch_size", 100)))
@@ -1524,12 +1624,11 @@ class _App(LinkDownloadUI):
             self.monitor_comments.set(False)
 
     def _monitor_update(self):
-        index = self._monitor_selected_index()
-        visible = self._visible_monitors()
-        if index is None or index >= len(visible):
+        selected = self._selected_monitor()
+        if selected is None:
             self.messagebox.showwarning("监控", "请先在监控列表中选一个频道")
             return
-        target = visible[index]["target"]
+        target = selected["target"]
         try:
             rows = self._read_visible_monitor_rows()
             row_index = next((i for i, item in enumerate(rows) if item["target"] == target), None)
@@ -1597,11 +1696,10 @@ class _App(LinkDownloadUI):
         self._monitor_edit_enabled(remove=False)
 
     def _monitor_edit_enabled(self, *, remove: bool) -> None:
-        index = self._monitor_selected_index()
-        visible = self._visible_monitors()
-        if index is None or index >= len(visible):
+        selected = self._selected_monitor()
+        if selected is None:
             return
-        target = visible[index]["target"]
+        target = selected["target"]
         try:
             rows = self._read_visible_monitor_rows()
             row_index = next((i for i, item in enumerate(rows) if item["target"] == target), None)
@@ -1610,8 +1708,7 @@ class _App(LinkDownloadUI):
             if remove:
                 rows.pop(row_index)
             else:
-                item = rows[row_index]
-                rows[row_index] = {**item, "enabled": not item.get("enabled", True)}
+                rows[row_index] = {**rows[row_index], "enabled": not selected.get("enabled", True)}
             self._save_visible_monitors(rows)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("监控配置无效", str(exc))
@@ -3859,13 +3956,15 @@ class _App(LinkDownloadUI):
         return workers, retries, chunks
 
     def _selected_target(self) -> str | None:
+        manual = self.manual_var.get().strip()
+        if manual:
+            return manual
         sel = self.tree.selection()
         if sel:
             values = self.tree.item(sel[0], "values")
             if values:
                 return str(values[0])
-        manual = self.manual_var.get().strip()
-        return manual or None
+        return None
 
     def _show_login_prompt(self, prompt: str, secret: bool, submit):
         # Do not use simpledialog.askstring: its nested Tk event loop is
