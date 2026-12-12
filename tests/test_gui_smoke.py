@@ -190,6 +190,25 @@ def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(monkey
         root.geometry("1100x900+20+20")
         _settle(root, 0.3)
         assert canvas.winfo_height() > compact_height
+
+        # A 900 px window is not a promise of enough space: font metrics and
+        # display scaling affect both the monitor form and the log pane.
+        content, = canvas.winfo_children()
+        if canvas.winfo_height() < content.winfo_reqheight():
+            first, last = canvas.yview()
+            assert last - first < 1
+            # Growing the window by just the missing pixels can grow only the
+            # logs. Budget for their natural height and the measured chrome.
+            logs = app.log_tabs.master
+            chrome = root.winfo_height() - canvas.winfo_height() - logs.winfo_height()
+            height = (chrome + content.winfo_reqheight()
+                      + max(logs.winfo_height(), logs.winfo_reqheight()) + app._px(24))
+            # Tk can otherwise cap the test window at the runner's desktop size.
+            max_width, max_height = root.maxsize()
+            root.maxsize(max(max_width, 1100), max(max_height, height))
+            root.geometry(f"1100x{height}+20+20")
+            _settle(root, 0.3)
+        assert canvas.winfo_height() >= content.winfo_reqheight()
         assert canvas.yview() == (0.0, 1.0)
     finally:
         root.destroy()
