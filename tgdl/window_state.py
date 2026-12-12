@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
+from typing import NamedTuple
 
 from tgdl.paths import data_dir
 
@@ -20,11 +22,55 @@ MIN_HEIGHT = 620
 _GEOMETRY = re.compile(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$")
 
 
+class ClientArea(NamedTuple):
+    """Allowed outer origin and maximum Tk client size on the primary screen."""
+
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+def primary_client_area(screen_width: int, screen_height: int, scale: float) -> ClientArea | None:
+    """Reserve the Windows taskbar and the normal resizable window's frame.
+
+    Use Tk's original screen-only behavior if the Win32 measurements are not
+    available or are in a different coordinate space. Never cap maximization.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes.wintypes import RECT
+
+        user32 = ctypes.windll.user32
+        work, frame = RECT(), RECT()
+        # SPI_GETWORKAREA returns physical pixels, even for virtualized callers.
+        if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):
+            return None
+        if not (0 <= work.left < work.right <= screen_width
+                and 0 <= work.top < work.bottom <= screen_height):
+            return None
+        # WS_OVERLAPPEDWINDOW, no menu; the empty client rect yields just the chrome.
+        if not user32.AdjustWindowRectExForDpi(
+            ctypes.byref(frame), 0x00CF0000, False, 0, round(96 * scale)
+        ):
+            return None
+    except (ImportError, AttributeError, OSError):
+        return None
+    border_w, border_h = frame.right - frame.left, frame.bottom - frame.top
+    width, height = work.right - work.left, work.bottom - work.top
+    if not (0 < border_w < width and 0 < border_h < height):
+        return None
+    return ClientArea(work.left, work.top, width - border_w, height - border_h)
+
+
 def window_state_path() -> Path:
     return data_dir() / "window_state.json"
 
 
-def safe_geometry(value: object, screen_width: int, screen_height: int) -> str | None:
+def safe_geometry(value: object, screen_width: int, screen_height: int, *,
+                  scale: float = 1.0, area: ClientArea | None = None) -> str | None:
     """Validate saved geometry; never restore an invisible/off-screen window."""
     if not isinstance(value, str):
         return None
@@ -32,16 +78,19 @@ def safe_geometry(value: object, screen_width: int, screen_height: int) -> str |
     if matched is None:
         return None
     width, height, x, y = map(int, matched.groups())
-    if width < min(MIN_WIDTH, screen_width) or height < min(MIN_HEIGHT, screen_height):
+    bounds = area or ClientArea(0, 0, screen_width, screen_height)
+    min_width, min_height = minimum_size(bounds.width, bounds.height, scale)
+    if width < min_width or height < min_height:
         return None
     if width > screen_width or height > screen_height:
         return None
     if x < 0 or y < 0 or x + 100 > screen_width or y + 80 > screen_height:
         return None
-    # Preserve the saved size while ensuring the close button/title bar can
-    # still be reached after changing resolution or disconnecting a display.
-    x = min(x, max(0, screen_width - width))
-    y = min(y, max(0, screen_height - height))
+    # Fit a previously full-height client or a moved taskbar without discarding
+    # the user's other dimension. Tk positions include the outer frame.
+    width, height = min(width, bounds.width), min(height, bounds.height)
+    x = max(bounds.left, min(x, bounds.left + bounds.width - width))
+    y = max(bounds.top, min(y, bounds.top + bounds.height - height))
     return f"{width}x{height}+{x}+{y}"
 
 
@@ -79,29 +128,21 @@ def _rescale(value: object, ratio: float) -> object:
             f"{round(x * ratio):+d}{round(y * ratio):+d}")
 
 
-def _safe_scaled(value: object, screen_width: int, screen_height: int, scale: float) -> str | None:
-    if not isinstance(value, str):
-        return None
-    matched = _GEOMETRY.fullmatch(value)
-    if matched is None:
-        return None
-    width, height, x, y = map(int, matched.groups())
-    min_width, min_height = minimum_size(screen_width, screen_height, scale)
-    if width < min_width or height < min_height:
-        return None
-    return safe_geometry(value, screen_width, screen_height)
-
-
-def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1.0) -> str:
+def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1.0, *,
+                         area: ClientArea | None = None) -> str:
     payload = _read_state() or {}
-    restored = _safe_scaled(_rescale(payload.get("geometry"), scale / _saved_scale(payload)),
-                            screen_width, screen_height, scale)
+    restored = safe_geometry(_rescale(payload.get("geometry"), scale / _saved_scale(payload)),
+                             screen_width, screen_height, scale=scale, area=area)
     if restored is not None:
         return restored
     # A laptop or a smaller replacement display can be below the desktop
     # default. Do not ask the window manager for an already oversized window.
-    return (f"{min(round(DEFAULT_WIDTH * scale), screen_width)}"
-            f"x{min(round(DEFAULT_HEIGHT * scale), screen_height)}")
+    width = min(round(DEFAULT_WIDTH * scale), area.width if area else screen_width)
+    height = min(round(DEFAULT_HEIGHT * scale), area.height if area else screen_height)
+    if area is None:
+        return f"{width}x{height}"
+    x, y = area.left + (area.width - width) // 2, area.top + (area.height - height) // 2
+    return f"{width}x{height}+{x}+{y}"
 
 
 def load_sidebar_state() -> tuple[bool, int | None]:
@@ -117,8 +158,9 @@ def load_sidebar_state() -> tuple[bool, int | None]:
 
 
 def save_window_geometry(geometry: str, screen_width: int, screen_height: int, *,
-                         scale: float = 1.0, sidebar: tuple[bool, int] | None = None) -> bool:
-    checked = safe_geometry(geometry, screen_width, screen_height)
+                         scale: float = 1.0, sidebar: tuple[bool, int] | None = None,
+                         area: ClientArea | None = None) -> bool:
+    checked = safe_geometry(geometry, screen_width, screen_height, scale=scale, area=area)
     if checked is None:
         return False
     payload = _read_state()

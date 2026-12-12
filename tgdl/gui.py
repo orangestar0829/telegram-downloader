@@ -82,7 +82,8 @@ from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl import ui_theme
 from tgdl.window_state import (
-    load_sidebar_state, load_window_geometry, minimum_size, save_sidebar_state, save_window_geometry,
+    load_sidebar_state, load_window_geometry, minimum_size, primary_client_area,
+    save_sidebar_state, save_window_geometry,
 )
 
 from tgdl import downloader as _downloader
@@ -273,10 +274,7 @@ class _App(LinkDownloadUI):
         self.log_account_filter = tk.StringVar(value="全部账号")
         self._log_filter_options: dict[str, str | None] = {"全部账号": None}
         self.root.title("Telegram 下载器")
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
-        self.root.geometry(load_window_geometry(screen_width, screen_height, self._ui.scale))
-        self.root.minsize(*minimum_size(screen_width, screen_height, self._ui.scale))
+        self._restore_window_layout()
         self._app_icon = None
         try:
             icon = _icon_path()
@@ -4934,18 +4932,26 @@ class _App(LinkDownloadUI):
         self.loop.stop()
         self.root.destroy()
 
+    def _restore_window_layout(self) -> None:
+        width, height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        scale = self._ui.scale
+        area = primary_client_area(width, height, scale)
+        self.root.geometry(load_window_geometry(width, height, scale, area=area))
+        if area is not None:
+            width, height = area.width, area.height
+        self.root.minsize(*minimum_size(width, height, scale))
+
     def _save_window_layout(self) -> None:
         if getattr(self, "root", None) is None:
             return
         sidebar = self._sidebar_layout()
         if self.root.state() == "normal":
             ui = getattr(self, "_ui", None)
+            scale = ui.scale if ui is not None else 1.0
+            width, height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
             if save_window_geometry(
-                self.root.geometry(),
-                self.root.winfo_screenwidth(),
-                self.root.winfo_screenheight(),
-                scale=ui.scale if ui is not None else 1.0,
-                sidebar=sidebar,
+                self.root.geometry(), width, height, scale=scale, sidebar=sidebar,
+                area=primary_client_area(width, height, scale),
             ):
                 return
         # A zoomed, iconic or invalid rectangle says nothing about the last
