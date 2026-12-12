@@ -49,6 +49,44 @@ def test_read_failure_at_startup_then_recover_and_append(account, monkeypatch):
     assert other_path.read_bytes() == other_before
 
 
+@pytest.mark.parametrize("secondary", [False, True])
+def test_missing_loaded_file_is_not_recreated_by_add(account, secondary):
+    app, path, other, warnings = account
+    if secondary:
+        app._switch_main_account(other.id)
+        path = app._account_registry.monitor_path(other.id)
+    visible = app._visible_monitors()
+    old = path.read_bytes()
+    app.monitor_tree.selected = ("0",)
+    app.manual_var.set("@newchannel")
+    moved = path.rename(path.with_suffix(".moved"))
+    if secondary:
+        app._sync_secondary_monitor_settings(other.id)
+    assert not app._monitor_add() and "恢复文件" in warnings[-1]
+    assert not path.exists() and moved.read_bytes() == old
+    assert app._visible_monitors() is visible and app.monitor_tree.selection() == ("0",)
+    assert "@newchannel" not in app._visible_monitor_next()
+    moved.rename(path)
+    assert app._monitor_add()
+    assert monitor.load_channels(path) == [*visible, app._visible_monitors()[-1]]
+    assert app._visible_monitors()[-1]["target"] == "@newchannel"
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+def test_first_add_still_creates_a_new_accounts_file(account, secondary):
+    app, path, other, warnings = account
+    if secondary:
+        path = app._account_registry.monitor_path(other.id)
+    path.rename(path.with_suffix(".unused"))
+    if secondary:
+        app._switch_main_account(other.id)
+    else:
+        app._monitored = monitor.load_channels(path)
+    app.manual_var.set("@firstchannel")
+    assert app._monitor_add() and not warnings
+    assert [row["target"] for row in monitor.load_channels(path)] == ["@firstchannel"]
+
+
 @pytest.mark.parametrize("action", ["_monitor_toggle", "_monitor_remove", "_monitor_update"])
 @pytest.mark.parametrize("secondary", [False, True])
 def test_stale_selection_cannot_edit_replacement_or_another_row(account, action, secondary):

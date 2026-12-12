@@ -3433,7 +3433,11 @@ class _App(LinkDownloadUI):
         return bool(getattr(runtime, "monitoring", False))
 
     def _visible_monitor_edit(self) -> MonitorEdit:
-        return MonitorEdit.read(self._account_registry.monitor_path(self._selected_view_account()))
+        edit = MonitorEdit.read(self._account_registry.monitor_path(self._selected_view_account()))
+        # An absent file is normal for a new account, not one showing saved rows.
+        if edit.original is None and self._visible_monitors():
+            raise ValueError("原监控配置文件暂时找不到，请恢复文件后重试。")
+        return edit
 
     def _checked_monitor_index(self, rows: list[dict], selected: dict) -> int:
         # Tree iids are positions. Never silently apply a stale selection to
@@ -3625,13 +3629,18 @@ class _App(LinkDownloadUI):
 
     def _sync_secondary_monitor_settings(self, account_id: str) -> None:
         """Observe edits to this account's on-disk monitors without Telegram polls."""
-        if account_id == "default":
+        if account_id == DEFAULT_ACCOUNT or account_id != self._selected_view_account():
             return
         path = self._account_registry.monitor_path(account_id)
-        stamp = path.stat().st_mtime_ns if path.exists() else None
-        if stamp == getattr(self, "_view_monitor_stamp", None):
+        try:
+            stamp = path.stat().st_mtime_ns
+            if stamp == getattr(self, "_view_monitor_stamp", None):
+                return
+            rows = self._visible_monitor_edit().rows
+        except (OSError, ValueError):
+            # Keep the last good view and retry on the next status tick.
             return
-        self._view_monitored = load_channels(path)
+        self._view_monitored = rows
         self._view_monitor_stamp = stamp
         self.monitor_tree.selection_remove(self.monitor_tree.selection())
         self._monitor_refresh()
