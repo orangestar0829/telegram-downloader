@@ -53,6 +53,14 @@ jobs:
 
       - name: Freeze and inspect the Windows executable
         run: |
+          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = "security-$($env:GITHUB_SHA.Substring(0, 12))"
+          }
+          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') { throw "Invalid package version" }
+          $env:TGDL_PACKAGE_VERSION = $version
+          "TGDL_PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
           python -m PyInstaller --noconfirm --clean packaging/tgdl.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/verify_frozen_runtime.py dist/TelegramDownloader
@@ -81,12 +89,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
-            $version = $env:GITHUB_REF_NAME.Substring(1)
-          } else {
-            $version = "security-$($env:GITHUB_SHA.Substring(0, 12))"
-          }
-          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') { throw "Invalid package version" }
+          $version = $env:TGDL_PACKAGE_VERSION
           $root = "dist/TelegramDownloader"
           $installer = "TelegramDownloader-Setup-$version.exe"
           $zip = "TelegramDownloader-$version-portable-win64.zip"
@@ -101,6 +104,13 @@ jobs:
             $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
             "$($hash.Hash.ToLowerInvariant())  $_"
           } | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+
+      - name: Verify installer and portable on a clean Windows profile
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          TGDL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./packaging/smoke_windows.ps1 -Version $env:TGDL_PACKAGE_VERSION
 
       - name: Upload verified build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -146,8 +156,9 @@ jobs:
           test -s "$installer"
           test -s "$portable"
           test -s runtime-dependencies.json
-          test "$(wc -l < SHA256SUMS.txt)" = 3
-          sha256sum --strict --check SHA256SUMS.txt
+          # Recompute the exact allowlist, in order, rather than letting a
+          # build-provided manifest select files for a write-enabled job.
+          sha256sum -- "$installer" "$portable" runtime-dependencies.json | diff -u - <(sed 's/\r$//' SHA256SUMS.txt)
           ref="refs/tags/$tag"
           refs="$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")"
           if [[ -n "$refs" ]]; then

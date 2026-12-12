@@ -3,7 +3,9 @@
 # Note: PyInstaller runs a .spec with the working directory set to the spec's
 # folder (packaging/), so relative paths below are relative to packaging/.
 import os
+import re
 import sys
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
@@ -73,11 +75,22 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
-# Windows version resource (embeds file metadata to reduce AV false positives).
-# The version file is a Windows-only PE resource; skip it on other platforms so
-# the spec still builds there for validation.
-_version_file = os.path.join(_HERE, "version_info.txt")
-exe_version = _version_file if sys.platform.startswith("win") and os.path.exists(_version_file) else None
+# PyInstaller treats the Windows resource as code: never substitute a raw ref.
+exe_version = None
+if sys.platform == "win32":
+    label = os.environ.get("TGDL_PACKAGE_VERSION", "0.0.0-dev")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", label):
+        raise ValueError("Invalid package version")
+    numeric = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-.+)?", label)
+    parts = tuple(map(int, numeric.groups("0"))) if numeric else (0, 0, 0, 0)
+    if max(parts) > 65535:
+        raise ValueError("Numeric PE version component exceeds 65535")
+    resource = (Path(_HERE) / "version_info.txt").read_text(encoding="utf-8")
+    generated = Path(_ROOT) / "build" / "version_info.txt"
+    generated.parent.mkdir(exist_ok=True)
+    generated.write_text(resource.replace("@PACKAGE_VERSION@", label).replace("@VERSION_TUPLE@", str(parts)),
+                         encoding="utf-8")
+    exe_version = str(generated)
 
 exe = EXE(
     pyz,

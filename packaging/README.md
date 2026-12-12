@@ -1,82 +1,60 @@
-# 打包与发布 (Windows)
+# Windows 打包与验证
 
-本目录用于把 `tgdl` 打包成带图形界面的 Windows 安装包
-`TelegramDownloader-Setup-<版本>.exe`。
+Windows EXE 必须在 Windows 上构建，不能用 Linux/macOS 交叉打包。
+运行源码可沿用仓库根目录的 requirements.txt；**它不能替代 Windows 发行锁**。
 
-> 重要：PyInstaller **不能跨平台编译**。Windows 的 `.exe` 必须在 **Windows** 上构建
-> （本地 Windows 机器或 GitHub Actions 的 `windows-latest`）。Linux/macOS 上构建不出可在
-> Windows 运行的程序。
+## GitHub Actions
 
-## 方式一：GitHub Actions 自动发布到 Releases（推荐）
+`.github/workflows/release.yml` 先用只读权限在 Windows runner 上安装锁定依赖、
+跑离线测试、生成并检查 EXE，再用固定 SHA-256 的 NSIS 3.13 生成安装包和便携 ZIP。
+在临时 LOCALAPPDATA 中用合成配置验证安装、旧配置迁移、便携版导入、重启保留及窗口退出。
+不写入真实账号、会话或监控任务；这不是 Telegram 在线验证。
 
-工作流 `.github/workflows/release.yml` 会在推送 `v*` 标签时，在 Windows runner 上：
-PyInstaller 打包 → NSIS 生成安装包 → 上传到 GitHub Release。
+独立发布任务在 Ubuntu 上重新计算指定三件产物的校验值，并检查发布标签：
+- 推送到 `fix/windows-runtime-security` 发布 `preview-security-<完整 SHA>`，不设为 Latest。
+- 正式版本沿用 `v*` 标签发布规则；仅经维护者批准后创建正式版本标签。
+- 在普通分支手动触发 `workflow_dispatch` 仅构建，不发布。
 
-```bash
-# 合并本 PR 到 main 后：
-git tag v1.3.4
-git push origin v1.3.4
-```
+同一提交的 Release 应有安装包、便携 ZIP、`runtime-dependencies.json`、
+`SHA256SUMS.txt`。下载后用 `Get-FileHash -Algorithm SHA256` 分别对照三个文件。
+校验文件不是数字签名，构建目前未签名。若预览标签创建被拒，先核对权限和提交，
+不要移动、复用别的提交的标签。
 
-几分钟后到仓库 **Releases** 页面即可下载 `TelegramDownloader-Setup-1.3.4.exe`。
-（也可在 Actions 里手动触发 `workflow_dispatch`，产物在该次运行的 Artifacts 中。）
+可选的 `TGDL_DEFAULT_API_ID` 和 `TGDL_DEFAULT_API_HASH` 只在正式标签构建中使用，
+预览包不烘焙凭据。打进应用的默认值可以被提取，不能当作保密存储。
 
-PR #4 的预览工作流为每个提交发布独立的 `preview-pr-4-<完整SHA>` 预发布，不上传 Actions Artifacts、不覆盖已有预览。若 GitHub 拒绝 Actions 创建指向含工作流修改的提交标签，由维护者在该**确切提交**创建并推送同名标签，然后重跑原工作流。预览标签已存在但指向不同提交时工作流会停止；不要移动或复用旧预览标签。
+## 本地构建
 
-### 让发布版内置 api_id/api_hash(终端用户免填,可选)
-
-在仓库 `Settings → Secrets and variables → Actions` 添加两个 secret:
-`TGDL_DEFAULT_API_ID`、`TGDL_DEFAULT_API_HASH`(用你自己在 my.telegram.org 申请的)。
-CI 会在打包前生成 `tgdl/_defaults.py`(不入库)把凭据内置进 exe;这样发布出来的程序
-终端用户只需登录手机号,连 api_id/api_hash 都不用填。不设置这两个 secret 也能用,
-只是用户首次要自己填一次。
-
-## 方式二：在自己的 Windows 上本地构建
-
-需要已安装 Python 3.10+ 和 [NSIS](https://nsis.sourceforge.io/Download)。
-在仓库根目录运行：
+请在干净的工作目录和全新 **64 位 CPython 3.14.11** 虚拟环境中使用 NSIS 3.13；
+不要把含有用户数据的目录用作构建输出。在仓库根目录运行：
 
 ```bat
-packaging\build_windows.cmd 1.3.4
+packaging\build_windows.cmd 0.0.0-dev
 ```
 
-产物 `TelegramDownloader-Setup-1.3.4.exe` 会生成在仓库根目录。
+脚本会先使用 `requirements-windows-bootstrap.lock` 安装构建 pyaes 所需的
+setuptools，再按 `requirements-windows.lock` 校验哈希并安装依赖；只允许
+pyaes 从已锁定源码构建，禁用隔离构建环境的二次依赖下载。本地脚本不发布，
+也不运行托管机专用的安装测试。
 
-## 手动分步（等价）
+- 更新锁时按文件头命令生成，保持两份锁中的 setuptools 版本和哈希一致。
+- 修改 Python 版本时，同时调整工作流、构建脚本、锁、`tgdl/build_runtime.py`
+  和对应测试。成品检查要求 Windows AMD64、CPython 3.14.11、OpenSSL 3.5 LTS
+  至少 3.5.10、Expat 至少 2.11.0、Zstandard 至少 1.6.0。SQLite 仍是该官方
+  发行版的 3.50.4 基线，并非升级到最新 SQLite。
+- `tgdl.spec` 根据版本标签生成 PE 资源；预览包的产品版本包含短提交号。
+  Windows 冻结包不包含 Pillow 未用的 FreeType 字体扩展（及其静态 Brotli），
+  不改变源码环境的 Pillow。冻结 EXE 在临时构建目录执行离线二维码、PNG 和缩略图检查，
+  报告中的 14 个 Python 分发版本须与锁一致；报告不是整个依赖树的完整 SBOM。
 
-```bat
-pip install -r requirements.txt pyinstaller
-pyinstaller --noconfirm packaging\tgdl.spec
-python packaging\build_uninstall_manifest.py dist\TelegramDownloader packaging\uninstall_manifest.nsh
-makensis /DVERSION=1.3.4 packaging\installer.nsi
-```
+## 测试和升级
 
-- `tgdl.spec`：PyInstaller 配置，产出 `dist\TelegramDownloader\TelegramDownloader.exe`（onedir，无控制台窗口，内嵌图标 + `version_info.txt` 版本信息）。
-- `installer.nsi`：NSIS 脚本，把清单列出的文件装进 `Program Files`，创建快捷方式和卸载程序。卸载只删除本版清单中的程序文件和空目录，不递归删除安装目录；便携数据和额外文件会保留。清单必须从不含用户数据的构建输出重新生成。旧版安装包生成的卸载器不受此修复影响。
-- 同时会打一个 **便携版** `TelegramDownloader-<版本>-portable-win64.zip`（解压即用，浏览器一般不拦 zip）。
-
-## 减少杀毒误报
-
-未签名的 PyInstaller exe 常被杀软/浏览器误报。本项目已做的缓解：onedir（非 onefile）、关闭 UPX、内嵌 `version_info.txt`（公司/产品/版本元数据）。想彻底消除需**代码签名**（付费 OV/EV 证书，需你自备）。发新版时记得同步更新 `version_info.txt` 里的版本号。
-
-## 不想装，直接从源码跑 GUI
-
-双击仓库根目录的 `start-gui.cmd`（首次会自动建 venv、装依赖、复制 `.env`），
-或命令行 `python -m tgdl gui`。
-
-### Windows release runtime
-
-Build from a fresh 64-bit CPython 3.14.10 virtual environment. The Windows
-release workflow and `build_windows.cmd` use the hash-locked Windows dependency
-set; it is separate from the requirements for running from source. Regenerate
-the lock using the command in its header, and keep the standalone setuptools
-bootstrap pin and hashes identical to its entry in the main lock. The separate
-bootstrap permits building the pinned pure-Python pyaes source package without
-fetching unpinned isolated build dependencies.
-
-The packaged executable must generate `runtime-dependencies.json` before the
-installer or ZIP is assembled. This verifies the runtime actually loaded by the
-Windows executable, not just the interpreter used to build it. Official and
-preview CI assets include the report and SHA-256 checksums. When changing Python
-versions, verify the official AMD64 binary's OpenSSL, SQLite and Expat versions,
-then update the build pin, version guard and tests together.
+- 使用干净的 Windows 用户或虚拟机试包。便携版首次启动可能从**当前 Windows
+  用户**的已有安装版导入默认账号配置、登录会话和历史，仅换目录不能隔离账号。
+- 先退出程序并备份完整数据目录。安装版默认数据在
+  `%LOCALAPPDATA%\TelegramDownloader`，便携版数据在程序旁的 `data`。
+- 安装到干净目录，便携 ZIP 也解压到新目录，不和旧程序混合。原地覆盖不会清理
+  旧版遗留的 `_internal\PIL\_imagingft*.pyd` 等文件，不能保证和干净构建一致。
+  恢复便携数据时只迁移备份的 `data`，不要复制旧 `_internal`。
+- NSIS 卸载只删除本版清单内的程序文件和空目录，不递归清理安装目录或用户数据。
+  旧版卸载器仍按其原有规则工作。
