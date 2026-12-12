@@ -9,13 +9,11 @@ from tgdl import comment_media, gui, monitor
 
 
 @pytest.fixture
-def desktop(tmp_path, monkeypatch):
+def desktop(tmp_path):
     app, secondary = _make_app(tmp_path)
     tk, root = _tk_root()
     from tkinter import ttk
 
-    path = app._account_registry.monitor_path("default")
-    monkeypatch.setattr(gui, "save_channels", lambda rows, path=path: monitor.save_channels(rows, path))
     app.root, app.tk, app.ttk = root, tk, ttk
     app.manual_var = tk.StringVar(root)
     app._restore_saved_session = lambda *_: None
@@ -80,6 +78,7 @@ def test_duplicate_add_opens_the_correct_paused_row_in_priority_order(desktop):
                 enabled=False, include_comments=True, comments_epoch="comments", comments_since=23,
                 realtime_epoch="live", realtime_since=12, realtime_backfill=False)
     app._monitored.append(live)
+    monitor.save_channels(app._monitored, app._account_registry.monitor_path("default"))
     app._dialog_rows = [(live["target"], "channel", "A", "channel_a")]
     app._monitor_refresh()
     assert app.monitor_tree.get_children() == ("1", "0")

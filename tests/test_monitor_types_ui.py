@@ -43,7 +43,7 @@ def app_with_channels(channels):
     return app
 
 
-def test_monitor_types_selection_and_saved_update_do_not_affect_batch(tmp_path, monkeypatch):
+def test_monitor_types_selection_and_saved_update_do_not_affect_batch(tmp_path):
     channels = [
         {"target": "a", "minutes": 5, "priority": 99, "batch_size": 500,
          "direction": "oldest", "types": "photo", "enabled": True},
@@ -51,8 +51,9 @@ def test_monitor_types_selection_and_saved_update_do_not_affect_batch(tmp_path, 
          "direction": "newest", "types": "video,animation", "enabled": True},
     ]
     app = app_with_channels(channels)
-    path = tmp_path / "channels.json"
-    monkeypatch.setattr(gui, "save_channels", lambda items: monitor.save_channels(items, path))
+    app._account_registry = gui.AccountRegistry(tmp_path)
+    path = app._account_registry.monitor_path("default")
+    monitor.save_channels(app._monitored, path)
 
     app._monitor_selection_changed()
     assert app._monitor_types_string() == "photo"

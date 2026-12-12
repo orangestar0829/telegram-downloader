@@ -108,7 +108,6 @@ def test_change_mode_with_video_in_flight(tmp_path, monkeypatch, at):
         app = make_app(tmp_path, client, [live])
         monitor_path = app._account_registry.monitor_path(ACCOUNT)
         save_channels([live], monitor_path)
-        monkeypatch.setattr(gui, "save_channels", lambda rows: save_channels(rows, monitor_path))
         # Only the Tk widgets are faked. Use the real save, plan refresh, scheduler and ledger.
         app._monitor_selected_index = lambda: 0
         app._monitor_form_mode = lambda: "scheduled"

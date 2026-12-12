@@ -72,8 +72,6 @@ def test_switch_to_realtime_uses_free_slot_while_old_video_drains(
             account_runtime.client = client
             assert account_runtime.start_monitoring()
             account_runtime.peer_by_target[TARGET] = PEER
-        else:
-            monkeypatch.setattr(gui, "save_channels", lambda rows: save_channels(rows, monitor_path))
         app._slots.configure(make_plan([(owner, workers, [scheduled])], extras={owner: extra}))
         app._monitor_selected_index = lambda: 0
         app._monitor_form_mode = lambda: "realtime"
@@ -205,7 +203,6 @@ def test_realtime_cutover_wins_race_with_releasing_scheduled_permit(tmp_path, mo
         app = make_app(tmp_path, client, [low, high])
         config = app._account_registry.monitor_path(ACCOUNT)
         save_channels([low, high], config)
-        monkeypatch.setattr(gui, "save_channels", lambda rows: save_channels(rows, config))
         app._slots.configure(make_plan([(ACCOUNT, 1, [low, high])], extras={ACCOUNT: 0}))
         read_env = gui.read_env_values
         monkeypatch.setattr(gui, "read_env_values", lambda path: dict(

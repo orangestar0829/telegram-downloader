@@ -66,7 +66,8 @@ from tgdl.manual_action import ManualAction
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
-    ScheduledScanGate, choose_monitor_download, configure_monitor_mode, load_channels, save_channels,
+    MonitorEdit, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
+    load_channels, normalize_channels,
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
@@ -325,15 +326,7 @@ class _App(LinkDownloadUI):
         self._stop_download = threading.Event()
         self._closing = False
         self._monitor_cursor = 0
-        try:
-            self._monitored = load_channels()
-            if migration_error := monitor_migration_error(data_dir()):
-                self._log_startup(
-                    f"[监控] 旧监控配置未迁移，原文件未删除，可修复后重启：{migration_error}\n"
-                )
-        except (ValueError, OSError) as exc:
-            self._monitored = []
-            self._log_startup(f"[监控] 配置读取失败：{exc}\n")
+        self._load_default_monitors()
         self._slots = SlotCoordinator()
         self._realtime_ready = RealtimeDispatch()
         try:
@@ -410,6 +403,17 @@ class _App(LinkDownloadUI):
         self.root.deiconify()
 
     # ---------- UI ----------
+    def _load_default_monitors(self) -> None:
+        try:
+            self._monitored = load_channels()
+            if migration_error := monitor_migration_error(data_dir()):
+                self._log_startup(
+                    f"[监控] 旧监控配置未迁移，原文件未删除，可修复后重启：{migration_error}\n"
+                )
+        except (ValueError, OSError) as exc:
+            self._monitored = []
+            self._log_startup(f"[监控] 配置读取失败：{exc}\n")
+
     def _slot_plan(self, account_id=None, *, rows=None, concurrency=None, extra_slots=None):
         registry = self._account_registry
         accounts = []
@@ -1188,6 +1192,7 @@ class _App(LinkDownloadUI):
                 return None
             self._monitor_selection_changed()
             target = item["target"]
+            opened_row = dict(item)
             title, subtitle = item.get("name") or "（待获取）", target
         else:
             title, subtitle = target, "手动输入"
@@ -1279,7 +1284,8 @@ class _App(LinkDownloadUI):
                 current = selected["target"] if selected else None
             else:
                 current = self._selected_target()
-            if account_id != self._selected_view_account() or current != target:
+            if (account_id != self._selected_view_account() or current != target
+                    or (editing and selected != opened_row)):
                 self.messagebox.showwarning("监控", "账号或频道已变更，请重新选择。", parent=win)
                 close(restore=False)
                 return
@@ -1518,17 +1524,29 @@ class _App(LinkDownloadUI):
             if (item.get("mode") == REALTIME and peer_id is not None
                     and int(peer_id) != item.get("peer_id")):
                 break  # A scheduled scan already in flight cannot change enrollment.
-            changed = False
+            updates = {}
             if title and title != item.get("name"):
-                item["name"] = title
-                changed = True
+                updates["name"] = title
             if peer_id is not None and int(peer_id) != item.get("peer_id"):
-                item["peer_id"] = int(peer_id)
-                changed = True
-            if changed:
-                save_channels(self._monitored)
-                self._monitor_refresh()
+                updates["peer_id"] = int(peer_id)
+            if updates:
+                self._save_monitor_details({target: updates})
             break
+
+    def _save_monitor_details(self, changes: dict[str, dict]) -> None:
+        """An asynchronous title/peer callback always belongs to the default account."""
+        try:
+            edit = MonitorEdit.read(self._account_registry.monitor_path(DEFAULT_ACCOUNT))
+            if edit.rows != normalize_channels(self._monitored):
+                raise ValueError("监控配置已变更，跳过本次名称更新。")
+            rows = [{**item, **changes[item["target"]]} if item["target"] in changes else item
+                    for item in self._monitored]
+            edit.save(rows)
+        except (ValueError, OSError) as exc:
+            self._log(f"[监控] 未保存频道信息：{exc}\n")
+            return
+        self._monitored = rows
+        self._monitor_refresh()
 
     def _monitor_form_mode(self) -> str:
         variable = getattr(self, "monitor_mode_var", None)
@@ -1589,10 +1607,12 @@ class _App(LinkDownloadUI):
                     raise ValueError("账号或频道已变更，请重新选择。")
             # Re-read after any modal prompt. Another window may have added the
             # target while this form was open; Add must never turn into Replace.
-            rows = self._read_visible_monitor_rows()
-            if self._monitor_target_index(rows, target) is not None:
+            edit = self._visible_monitor_edit()
+            rows = list(edit.rows)
+            if (self._monitor_target_index(rows, target) is not None
+                    or self._monitor_target_index(self._visible_monitors(), target) is not None):
                 raise ValueError("此频道已在监控列表中，请选择「编辑所选…」。")
-            self._save_visible_monitors([*rows, item])
+            self._save_visible_monitors([*rows, item], edit=edit)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("监控配置无效", str(exc))
             return
@@ -1649,12 +1669,11 @@ class _App(LinkDownloadUI):
             return
         target = selected["target"]
         try:
-            rows = self._read_visible_monitor_rows()
-            row_index = next((i for i, item in enumerate(rows) if item["target"] == target), None)
-            if row_index is None:
-                raise ValueError("此频道已被移除，请重新选择。")
+            edit = self._visible_monitor_edit()
+            rows = list(edit.rows)
+            row_index = self._checked_monitor_index(rows, selected)
             rows[row_index] = self._monitor_candidate(target, rows[row_index])
-            self._save_visible_monitors(rows)
+            self._save_visible_monitors(rows, edit=edit)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("监控配置无效", str(exc))
             return
@@ -1720,15 +1739,14 @@ class _App(LinkDownloadUI):
             return
         target = selected["target"]
         try:
-            rows = self._read_visible_monitor_rows()
-            row_index = next((i for i, item in enumerate(rows) if item["target"] == target), None)
-            if row_index is None:
-                raise ValueError("此频道已被移除，请重新选择。")
+            edit = self._visible_monitor_edit()
+            rows = list(edit.rows)
+            row_index = self._checked_monitor_index(rows, selected)
             if remove:
                 rows.pop(row_index)
             else:
                 rows[row_index] = {**rows[row_index], "enabled": not selected.get("enabled", True)}
-            self._save_visible_monitors(rows)
+            self._save_visible_monitors(rows, edit=edit)
         except (ValueError, OSError) as exc:
             self.messagebox.showwarning("监控配置无效", str(exc))
             return
@@ -3414,26 +3432,38 @@ class _App(LinkDownloadUI):
         runtime = self._extra_runtimes.get(self._selected_view_account())
         return bool(getattr(runtime, "monitoring", False))
 
-    def _read_visible_monitor_rows(self) -> list[dict]:
-        account_id = self._selected_view_account()
-        if account_id == "default":
-            return list(self._monitored)
-        return load_channels(self._account_registry.monitor_path(account_id))
+    def _visible_monitor_edit(self) -> MonitorEdit:
+        return MonitorEdit.read(self._account_registry.monitor_path(self._selected_view_account()))
 
-    def _save_visible_monitors(self, rows: list[dict]) -> None:
+    def _checked_monitor_index(self, rows: list[dict], selected: dict) -> int:
+        # Tree iids are positions. Never silently apply a stale selection to
+        # a replacement row, a re-enrollment, or an externally edited channel.
+        index = self._monitor_selected_index()
+        if (index is None or not 0 <= index < len(rows)
+                or normalize_channels([selected]) != normalize_channels([rows[index]])):
+            raise ValueError("监控配置已变更，请重新选择。")
+        return index
+
+    def _save_visible_monitors(self, rows: list[dict], *, edit: MonitorEdit) -> None:
         account_id = self._selected_view_account()
-        registry = getattr(self, "_account_registry", None)
-        plan = self._slot_plan(account_id, rows=rows) if registry is not None else None
-        if account_id == "default":
-            save_channels(rows)
+        path = self._account_registry.monitor_path(account_id)
+        if edit.path != path:
+            raise ValueError("账号已变更，请重新选择。")
+        visible = normalize_channels(self._visible_monitors())
+        plan = self._slot_plan(account_id, rows=rows)
+        if (account_id != self._selected_view_account()
+                or visible != normalize_channels(self._visible_monitors())):
+            raise ValueError("账号或监控配置已变更，请重新选择。")
+        edit.save(rows)
+        if account_id == DEFAULT_ACCOUNT:
             self._monitored = rows
         else:
-            path = self._account_registry.monitor_path(account_id)
-            save_channels(rows, path)
             self._view_monitored = rows
-            self._view_monitor_stamp = path.stat().st_mtime_ns
-        if plan is not None:
-            self._refresh_slot_plan(plan)
+            try:
+                self._view_monitor_stamp = path.stat().st_mtime_ns
+            except OSError:
+                self._view_monitor_stamp = None  # The save already succeeded.
+        self._refresh_slot_plan(plan)
 
     def _refresh_main_account_choices(self) -> None:
         from tgdl.account_view import account_choices
@@ -4473,15 +4503,13 @@ class _App(LinkDownloadUI):
                 self._dialog_rows = rows
                 self._filter_dialog_tree()
             names = {str(row[0]): str(row[2]) for row in rows if row[2]}
-            changed = False
+            changes = {}
             for item in self._monitored:
                 title = names.get(str(item["target"]))
                 if title and title != item.get("name"):
-                    item["name"] = title
-                    changed = True
-            if changed:
-                save_channels(self._monitored)
-                self._monitor_refresh()
+                    changes[item["target"]] = {"name": title}
+            if changes:
+                self._save_monitor_details(changes)
 
         self.root.after(0, apply)
         print(f"已加载 {len(rows)} 个群组/频道。点选一个,然后『下载所选』。")
