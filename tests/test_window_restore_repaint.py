@@ -64,8 +64,8 @@ def test_native_window_restores_and_repaints_client(simulated_dpi, monkeypatch):
     import tkinter as tk
     from tkinter import ttk
 
-    ui_theme.enable_high_dpi()
     root = tk.Tk()
+    starting_scaling = root.tk.call("tk", "scaling")
     try:
         root.withdraw()
         if simulated_dpi is not None:
@@ -113,4 +113,6 @@ def test_native_window_restores_and_repaints_client(simulated_dpi, monkeypatch):
             assert root.geometry() == geometry
             assert redraws[-1] == (root.winfo_id(), True)
     finally:
+        if simulated_dpi is not None:
+            root.tk.call("tk", "scaling", starting_scaling)
         root.destroy()

@@ -24,4 +24,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
       - name: Exercise OS minimize and restore at native DPI and simulated 150%
-        run: python -m pytest -v -rA tests/test_window_restore_repaint.py tests/test_gui_smoke.py tests/test_ui_theme.py
+        run: python -m pytest -v -rA tests/test_window_restore_repaint.py
+      - name: Run the application smoke suite in a separate native-DPI process
+        run: python -m pytest -v -rA tests/test_gui_smoke.py tests/test_ui_theme.py
