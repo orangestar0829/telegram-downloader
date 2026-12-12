@@ -17,7 +17,10 @@ class FakeButton:
 
 def test_gallery_save_uses_cancel_button_and_awaits_child_cleanup(monkeypatch):
     started = threading.Event()
+    cleanup_started = threading.Event()
+    cleanup_release = asyncio.Event()
     cleaned = threading.Event()
+    callbacks_done = threading.Event()
     cancelled_messages = []
     loop = gui.AsyncLoop()
 
@@ -26,7 +29,8 @@ def test_gallery_save_uses_cancel_button_and_awaits_child_cleanup(monkeypatch):
         try:
             await asyncio.sleep(60)
         finally:
-            await asyncio.sleep(0)
+            cleanup_started.set()
+            await cleanup_release.wait()
             cleaned.set()
 
     async def fake_ensure_client():
@@ -53,19 +57,31 @@ def test_gallery_save_uses_cancel_button_and_awaits_child_cleanup(monkeypatch):
     try:
         app.on_save_selected()
         assert started.wait(3)
+        future = app._download_future
+        assert isinstance(future, concurrent.futures.Future)
+        # Run after the GUI's button restoration callback, not just Future.done().
+        future.add_done_callback(lambda _: callbacks_done.set())
         assert app.save_sel_btn.state == "disabled"
         app.on_save_selected()  # Another selection must not overwrite current tracking.
+        assert app._download_future is future
         assert any("已有下载任务" in message for message in cancelled_messages)
         app._cancel_current_download()
         assert app._stop_download.is_set()
-        assert cleaned.wait(3)
-        assert isinstance(app._download_future, concurrent.futures.Future)
-        assert app._download_future.done()
+        assert cleanup_started.wait(3)
+        assert not future.done()
+        assert app.save_sel_btn.state == "disabled"
+        loop.loop.call_soon_threadsafe(cleanup_release.set)
+        assert callbacks_done.wait(3)
+        future.result(timeout=3)
+        assert cleaned.is_set()
         assert app.save_sel_btn.state == "normal"
         assert any("已取消浏览媒体" in message for message in cancelled_messages)
     finally:
+        loop.loop.call_soon_threadsafe(cleanup_release.set)
         loop.stop()
         loop._thread.join(timeout=3)
+        if not loop._thread.is_alive():
+            loop.loop.close()
 
 
 def test_cancel_button_reports_idle_without_crashing():
