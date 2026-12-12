@@ -85,7 +85,7 @@ def test_progress_actions_require_a_selected_controllable_file():
     app._build_progress_actions(object())
     assert [(call.kwargs["text"], call.kwargs["state"])
             for call in app.ttk.Button.call_args_list] == [
-        ("暂停", "disabled"), ("继续", "disabled"), ("取消", "disabled"),
+        ("暂停文件", "disabled"), ("继续下载", "disabled"), ("取消文件", "disabled"),
     ]
 
     def check(*enabled):

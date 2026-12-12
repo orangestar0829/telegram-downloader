@@ -641,7 +641,6 @@ class _App(LinkDownloadUI):
             side="left", padx=(p(6), 0))
         ttk.Button(toolbar, text="跳转最新", command=self._jump_to_latest_log).pack(
             side="left", padx=(p(6), 0))
-        toolbar.place(relx=1.0, x=0, y=0, anchor="ne")
         self._refresh_log_accounts()
 
         tools_layout = [None]
@@ -649,6 +648,12 @@ class _App(LinkDownloadUI):
         def place_log_tools(_event=None):
             # Share the tab row while it fits; otherwise move the notebook down.
             if not log_panel.winfo_exists():
+                return
+            if self._active_log_widget() is None:
+                # Progress follows the main account, not the log filter.
+                toolbar.place_forget()
+                tools_layout[0] = None
+                self.log_tabs.pack_configure(pady=(p(6), 0))
                 return
             font = ui.fonts["base"]
             tabs_width = sum(font.measure(self.log_tabs.tab(tab, "text")) + p(30)
@@ -663,9 +668,10 @@ class _App(LinkDownloadUI):
             if tools_layout[0] != (top, tools_y):
                 tools_layout[0] = (top, tools_y)
                 self.log_tabs.pack_configure(pady=(top, 0))
-                toolbar.place_configure(y=tools_y)
+                toolbar.place(relx=1.0, y=tools_y, anchor="ne")
 
         log_panel.bind("<Configure>", place_log_tools, add="+")
+        self.log_tabs.bind("<<NotebookTabChanged>>", place_log_tools, add="+")
         self._place_log_tools = place_log_tools
 
         automatic_split = True
@@ -904,7 +910,7 @@ class _App(LinkDownloadUI):
         controls = ttk.Frame(frame)
         controls.pack(side="bottom", fill="x", pady=(p(8), 0))
         self._build_progress_actions(controls)
-        ttk.Label(controls, text="选中一个监控文件后可暂停、继续或取消", style="Muted.TLabel").pack(
+        ttk.Label(controls, text="当前账号 · 选中监控文件后操作", style="Muted.TLabel").pack(
             side="left", padx=(p(12), 0))
         table = ttk.Frame(frame)
         table.pack(side="top", fill="both", expand=True)
@@ -936,8 +942,8 @@ class _App(LinkDownloadUI):
 
     def _build_progress_actions(self, parent):
         self._progress_actions = {}
-        for index, (title, action) in enumerate((("暂停", "paused"), ("继续", "resume"),
-                                                 ("取消", "cancelled"))):
+        for index, (title, action) in enumerate((("暂停文件", "paused"), ("继续下载", "resume"),
+                                                 ("取消文件", "cancelled"))):
             button = self.ttk.Button(
                 parent, text=title, state="disabled",
                 command=lambda op=action: self._control_monitor_file(op),
@@ -994,18 +1000,23 @@ class _App(LinkDownloadUI):
             self.main_split.sashpos(0, self._initial_split_position(height, main_height, log_height))
 
     def _active_log_widget(self):
-        downloads = getattr(self, "_downloads_tab", None)
-        if downloads is not None:
-            return self.download_log if self.log_tabs.select() == str(downloads) else self.log
-        return self.download_log if self.log_tabs.index("current") == 1 else self.log
+        tab = self.log_tabs.select()
+        if tab == str(self._runtime_tab):
+            return self.log
+        if tab == str(self._downloads_tab):
+            return self.download_log
+        return None
 
     def _jump_to_latest_log(self):
-        self._active_log_widget().see("end")
+        log = self._active_log_widget()
+        if log is not None:
+            log.see("end")
 
     def _open_active_log_window(self):
-        if self._active_log_widget() is self.download_log:
+        log = self._active_log_widget()
+        if log is self.download_log:
             self._open_download_window()
-        else:
+        elif log is self.log:
             self._open_log_window()
 
     def _build_monitor_tab(self, parent=None):
@@ -1026,17 +1037,23 @@ class _App(LinkDownloadUI):
 
         actions = ttk.Frame(frame)
         actions.pack(side="top", fill="x", pady=(0, p(8)))
-        self.monitor_button = ttk.Button(actions, text="启动当前账号监控", style="Accent.TButton",
+        ttk.Label(actions, text="当前账号", style="Muted.TLabel").pack(side="left", padx=(0, p(8)))
+        self.monitor_button = ttk.Button(actions, text="启动监控", style="Accent.TButton",
                                          command=self._monitor_start_stop)
         self.monitor_button.pack(side="left")
-        ttk.Button(actions, text="取消当前账号下载", command=self._cancel_current_download).pack(
-            side="left", padx=(p(8), 0))
-        ttk.Button(actions, text="下载重试…", command=self._open_stopped_downloads).pack(
-            side="left", padx=(p(8), 0))
+        more = ttk.Menubutton(actions, text="更多操作")
+        theme = ui_theme.theme_of(actions)
+        if theme and theme.icons:
+            more.configure(style="TButton", image=theme.icons["chevron"], compound="right")
+        menu = tk.Menu(more, tearoff=False)
+        menu.add_command(label="取消本账号下载…", command=self._confirm_cancel_current_download)
+        more.configure(menu=menu)
+        more.pack(side="left", padx=(p(8), 0))
+        ttk.Button(actions, text="重试列表…", command=self._open_stopped_downloads).pack(side="right")
 
         notes = ttk.Label(
             frame, style="Muted.TLabel",
-            text="停止会等文件下完；取消会中断下载并暂停监控。"
+            text="停止监控后不再调度新任务，正在下载的文件会继续完成。"
                  "实时监听处理新消息及断线补漏，每个实时频道各保留 1 个基础下载位。",
         )
         notes.pack(side="bottom", fill="x", pady=(p(8), 0))
@@ -1373,18 +1390,18 @@ class _App(LinkDownloadUI):
         try:
             rows, holds, deferrals = load()
         except sqlite3.Error:
-            self.messagebox.showerror("下载重试", "下载记录暂不可读，请稍后再试。", parent=self.root)
+            self.messagebox.showerror("重试列表", "下载记录暂不可读，请稍后再试。", parent=self.root)
             return
         if not rows:
-            self.messagebox.showinfo("下载重试", "没有已停止自动重试的文件。", parent=self.root)
+            self.messagebox.showinfo("重试列表", "没有已停止自动重试的文件。", parent=self.root)
             return
 
         win = self.tk.Toplevel(self.root)
-        win.title("下载重试")
+        win.title("重试列表")
         win.transient(self.root)
         frame = self.ttk.Frame(win, padding=self._px(12))
         frame.pack(fill="both", expand=True)
-        self.ttk.Label(frame, text="这些文件已停止自动重试。选中一个后可重新排队下载。",
+        self.ttk.Label(frame, text="所有账号共用此列表。重新排队后，文件会等待可用的监控账号下载。",
                        style="Muted.TLabel").pack(side="top", anchor="w", pady=(0, self._px(8)))
         actions = self.ttk.Frame(frame)
         actions.pack(side="bottom", fill="x", pady=(self._px(10), 0))
@@ -1412,7 +1429,7 @@ class _App(LinkDownloadUI):
             item = rows[int(selection[0])]
             key = (item.peer_id, item.message_id)
             if not self._slots.file_tasks.allow_resume(key):
-                self.messagebox.showinfo("下载重试", "正在等待旧下载进程退出，请稍后重试。", parent=win)
+                self.messagebox.showinfo("重试列表", "正在等待旧下载进程退出，请稍后重试。", parent=win)
                 return
             try:
                 history = DownloadHistory(busy_timeout_ms=100)
@@ -1421,7 +1438,7 @@ class _App(LinkDownloadUI):
                 finally:
                     history.close()
             except sqlite3.Error:
-                self.messagebox.showerror("下载重试", "下载记录忙，请稍后再试。", parent=win)
+                self.messagebox.showerror("重试列表", "下载记录忙，请稍后再试。", parent=win)
                 return
             tree.delete(selection[0])
             if reset:
@@ -1429,7 +1446,7 @@ class _App(LinkDownloadUI):
                 self._wake_file_control()
                 self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
 
-        self.ttk.Button(actions, text="继续 / 重试所选", style="Accent.TButton",
+        self.ttk.Button(actions, text="重新排队", style="Accent.TButton",
                         command=retry_selected).pack(side="right")
         self._show_centered_settings(win)
 
@@ -1738,7 +1755,7 @@ class _App(LinkDownloadUI):
             button.configure(text="正在停止监控…", state="disabled", style="TButton")
         else:
             running = self._visible_monitor_running()
-            button.configure(text="停止当前账号监控" if running else "启动当前账号监控", state="normal",
+            button.configure(text="停止监控（下载不中断）" if running else "启动监控", state="normal",
                              style="TButton" if running else "Accent.TButton")
 
     def _request_primary_download_stop(self) -> None:
@@ -4820,7 +4837,46 @@ class _App(LinkDownloadUI):
         # Keep the cross-thread Future joinable until child cleanup finishes.
         worker.get_loop().call_soon_threadsafe(lambda: None if worker.done() else worker.cancel())
 
-    def _cancel_current_download(self) -> None:
+    def _has_monitor_transfers(self, account_id: str) -> bool:
+        if account_id != DEFAULT_ACCOUNT:
+            runtime = self._extra_runtimes.get(account_id)
+            return bool(runtime and runtime.active_count)
+        future = getattr(self, "_monitor_download_future", None)
+        return (future is not None and not future.done()
+                and getattr(self, "_monitor_total_transfers", 0) > 0)
+
+    def _confirm_cancel_current_download(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        account_id = self._selected_view_account()
+        choices = getattr(self, "_main_account_choices", {})
+        name = next((label for label, owner in choices.items() if owner == account_id),
+                    account_identity.label(account_id))
+        monitor = self._has_monitor_transfers(account_id)
+        affected = []
+        if monitor:
+            affected.append("监控下载")
+        if account_id in getattr(self, "_link_jobs", {}):
+            affected.append("链接下载")
+        if (any(job.account == account_id for job in getattr(self, "_manual_jobs", {}).values())
+                or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
+                    and self._manual_transfer_busy())):
+            affected.append("手动任务（含媒体浏览和解析）")
+        if not affected:
+            self.messagebox.showinfo("取消本账号下载", f"账号「{name}」当前没有可取消的任务。", parent=self.root)
+            return
+        warning = "同时会暂停本账号的监控。" if monitor and self._visible_monitor_running() else ""
+        if not self.messagebox.askyesno(
+            "取消本账号下载", f"确定中断账号「{name}」的{'、'.join(affected)}吗？\n{warning}不影响其他账号。",
+            parent=self.root, default="no",
+        ):
+            return
+        # Tk keeps processing events while the prompt is open. Never extend a
+        # manual-only confirmation to another account or a new monitor transfer.
+        if self._selected_view_account() == account_id:
+            self._cancel_current_download(include_monitor=monitor)
+
+    def _cancel_current_download(self, *, include_monitor: bool = True) -> None:
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
@@ -4831,7 +4887,7 @@ class _App(LinkDownloadUI):
                 cancelled = True
         if account_id != DEFAULT_ACCOUNT:
             runtime = self._extra_runtimes.get(account_id)
-            if runtime is not None and runtime.active_count:
+            if include_monitor and self._has_monitor_transfers(account_id):
                 runtime.cancel_transfers()
                 self._log_account(account_id, "[监控] 正在取消当前下载并暂停监控；重新启动后继续未完成项目")
                 self._monitor_refresh()
@@ -4846,9 +4902,7 @@ class _App(LinkDownloadUI):
                     job.transfer for job in getattr(self, "_manual_jobs", {}).values())):
                 self._download_future.cancel()
                 cancelled = True
-        future = getattr(self, "_monitor_download_future", None)
-        worker_running = future is not None and not future.done()
-        if worker_running and getattr(self, "_monitor_total_transfers", 0) > 0:
+        if include_monitor and self._has_monitor_transfers(account_id):
             self._stop_primary_monitor()
             self._interrupt_primary_monitor()
             self._log("[监控] 正在取消当前下载并暂停监控；重新启动后继续未完成项目\n")

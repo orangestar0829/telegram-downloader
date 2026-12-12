@@ -176,7 +176,7 @@ def test_switch_uses_b_config_channel_list_and_monitor_without_modifying_a(tmp_p
     assert app.monitor_tree.rows["0"][7] == "启用"
     assert app.download_btn.options["state"] == "normal"
     assert app.parse_btn.options["state"] == "normal"
-    assert app.monitor_button.options["text"] == "启动当前账号监控"
+    assert app.monitor_button.options["text"] == "启动监控"
     assert app._log_filter_options[app.log_account_filter.get()] == b.id
 
     # Edits in main UI are persisted *only* to account B's monitor file.
@@ -200,7 +200,7 @@ def test_switch_uses_b_config_channel_list_and_monitor_without_modifying_a(tmp_p
     app._monitor_start_stop()
     assert visited == ["B"]
     assert app._monitor_active is True
-    assert app.monitor_button.options["text"] == "停止当前账号监控"
+    assert app.monitor_button.options["text"] == "停止监控（下载不中断）"
 
     # Switching back restores A's data, not B's.
     app._switch_main_account("default")
