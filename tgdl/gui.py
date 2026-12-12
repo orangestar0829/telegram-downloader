@@ -876,7 +876,10 @@ class _App(LinkDownloadUI):
             viewport = canvas.winfo_height()
             if int(canvas.cget("height")) != height:
                 canvas.configure(height=height)
-            target = max(viewport, height)
+            # Zero lets Tk track the frame's natural height while it overflows.
+            # Pinning the old request prevents a Configure event when a wider
+            # page rewraps its labels and needs fewer lines.
+            target = viewport if height < viewport else 0
             if int(canvas.itemcget(window, "height")) != target:
                 canvas.itemconfigure(window, height=target)
             canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
@@ -894,9 +897,8 @@ class _App(LinkDownloadUI):
                 canvas.after_idle(sync_content)
 
         def fit_width(event):
-            # Pages fill the viewport so their tables and logs can grow with it.
-            canvas.itemconfigure(window, width=event.width,
-                                 height=max(event.height, content.winfo_reqheight()))
+            # Remeasure at the new width before stretching a fitting page.
+            canvas.itemconfigure(window, width=event.width, height=0)
             update_content(event)
 
         def ensure_focused_control_visible(event):
