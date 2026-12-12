@@ -82,7 +82,7 @@ from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl import ui_theme
 from tgdl.window_state import (
-    load_sidebar_state, load_window_geometry, minimum_size, save_window_geometry,
+    load_sidebar_state, load_window_geometry, minimum_size, save_sidebar_state, save_window_geometry,
 )
 
 from tgdl import downloader as _downloader
@@ -702,14 +702,6 @@ class _App(LinkDownloadUI):
         self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
         queue_split_layout()
 
-        def first_body_layout(_event=None):
-            if self.body_split.winfo_width() <= 1:
-                return
-            self.body_split.unbind("<Configure>", first_body_bind)
-            self.body_split.sashpos(0, self._sidebar_width)
-            if not visible:
-                self._set_sidebar_visible(False)
-
         def fit_sidebar(_event=None):
             # Never let the list squeeze the feature tabs; give back the
             # preferred width once the window is wide enough again.
@@ -725,10 +717,12 @@ class _App(LinkDownloadUI):
             if self._sidebar_visible:
                 self._sidebar_width = max(p(160), self.body_split.sashpos(0))
 
-        first_body_bind = self.body_split.bind("<Configure>", first_body_layout, add="+")
         self.body_split.bind("<Configure>", fit_sidebar, add="+")
         self.body_split.bind("<ButtonRelease-1>", remember_sidebar_width, add="+")
         self._fit_sidebar = fit_sidebar
+        # Do not rely on a first Configure: the window may start minimized.
+        if not visible:
+            self._set_sidebar_visible(False)
 
     def _log_tab_height(self) -> int:
         ui = getattr(self, "_ui", None)
@@ -839,7 +833,7 @@ class _App(LinkDownloadUI):
         ui = getattr(self, "_ui", None)
         if split is None or ui is None:
             return None
-        return self._sidebar_visible, max(120, round(self._sidebar_width / ui.scale))
+        return self._sidebar_visible, min(2000, max(120, round(self._sidebar_width / ui.scale)))
 
     def _channel_list_hidden(self) -> bool:
         """Explain instead of acting on a channel the user cannot see."""
@@ -4940,6 +4934,25 @@ class _App(LinkDownloadUI):
         self.loop.stop()
         self.root.destroy()
 
+    def _save_window_layout(self) -> None:
+        if getattr(self, "root", None) is None:
+            return
+        sidebar = self._sidebar_layout()
+        if self.root.state() == "normal":
+            ui = getattr(self, "_ui", None)
+            if save_window_geometry(
+                self.root.geometry(),
+                self.root.winfo_screenwidth(),
+                self.root.winfo_screenheight(),
+                scale=ui.scale if ui is not None else 1.0,
+                sidebar=sidebar,
+            ):
+                return
+        # A zoomed, iconic or invalid rectangle says nothing about the last
+        # normal window. The sidebar preference is independent of that rect.
+        if sidebar is not None:
+            save_sidebar_state(sidebar)
+
     def _on_close(self) -> None:
         if self._closing:
             return
@@ -4962,17 +4975,7 @@ class _App(LinkDownloadUI):
             )
             if decision is None:
                 return
-        # Keep a normal window's most recent dimensions and placement. Never
-        # replace saved geometry with a minimized/maximized or invalid rect.
-        if getattr(self, "root", None) is not None and self.root.state() == "normal":
-            ui = getattr(self, "_ui", None)
-            save_window_geometry(
-                self.root.geometry(),
-                self.root.winfo_screenwidth(),
-                self.root.winfo_screenheight(),
-                scale=ui.scale if ui is not None else 1.0,
-                sidebar=self._sidebar_layout(),
-            )
+        self._save_window_layout()
         self._closing = True
         for job in manual_jobs:
             if not decision or not job.transfer:

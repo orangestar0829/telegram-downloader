@@ -50,11 +50,14 @@ def minimum_size(screen_width: int, screen_height: int, scale: float = 1.0) -> t
             min(round(MIN_HEIGHT * scale), screen_height))
 
 
-def _read_state() -> dict:
+def _read_state() -> dict | None:
+    """An unreadable file may contain good geometry; do not replace it on update."""
     try:
         payload = json.loads(window_state_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return {}
+    except OSError:
+        return None
     return payload if isinstance(payload, dict) else {}
 
 
@@ -90,7 +93,7 @@ def _safe_scaled(value: object, screen_width: int, screen_height: int, scale: fl
 
 
 def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1.0) -> str:
-    payload = _read_state()
+    payload = _read_state() or {}
     restored = _safe_scaled(_rescale(payload.get("geometry"), scale / _saved_scale(payload)),
                             screen_width, screen_height, scale)
     if restored is not None:
@@ -103,7 +106,7 @@ def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1
 
 def load_sidebar_state() -> tuple[bool, int | None]:
     """Return (visible, width at 100 % scaling) of the channel sidebar."""
-    sidebar = _read_state().get("sidebar")
+    sidebar = (_read_state() or {}).get("sidebar")
     if not isinstance(sidebar, dict):
         return True, None
     visible = sidebar.get("visible", True)
@@ -118,9 +121,24 @@ def save_window_geometry(geometry: str, screen_width: int, screen_height: int, *
     checked = safe_geometry(geometry, screen_width, screen_height)
     if checked is None:
         return False
-    payload: dict = {"geometry": checked}
+    payload = _read_state()
+    if payload is None:
+        return False
+    payload["geometry"] = checked
     if scale != 1.0:
         payload["scale"] = round(scale, 4)
+    else:
+        payload.pop("scale", None)
+    return _write_state(payload, sidebar)
+
+
+def save_sidebar_state(sidebar: tuple[bool, int]) -> bool:
+    """Update just the sidebar, leaving normal geometry and its DPI paired."""
+    payload = _read_state()
+    return payload is not None and _write_state(payload, sidebar)
+
+
+def _write_state(payload: dict, sidebar: tuple[bool, int] | None) -> bool:
     if sidebar is not None:
         visible, width = sidebar
         payload["sidebar"] = {"visible": bool(visible), "width": int(width)}
