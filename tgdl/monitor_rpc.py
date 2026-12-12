@@ -1,4 +1,4 @@
-"""Attribute raw media RPCs to the monitor file attempt that actually sent them."""
+"""Attribute raw media RPCs to the file attempt that actually sent them."""
 from __future__ import annotations
 
 import re
@@ -11,6 +11,32 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from tgdl.auto_throttle import MonitorAutoThrottle
+
+
+@dataclass
+class _FileDiagnostic:
+    client: object
+    key: tuple[int, int] | None
+
+
+_diagnostic: ContextVar[_FileDiagnostic | None] = ContextVar("tgdl_file_diagnostic", default=None)
+
+
+@contextmanager
+def media_file_diagnostics(client: object, key: tuple[int, int] | None) -> Iterator[None]:
+    # Manual transfers can have a file key without opting into monitor retry policy.
+    scope = _FileDiagnostic(client, key)
+    token = _diagnostic.set(scope)
+    try:
+        yield
+    finally:
+        scope.key = None  # Retire inherited scopes in any surviving child tasks.
+        _diagnostic.reset(token)
+
+
+def current_file_key(client: object) -> tuple[int, int] | None:
+    scope = _diagnostic.get()
+    return scope.key if scope is not None and scope.client is client else None
 
 
 @dataclass

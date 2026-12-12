@@ -70,7 +70,8 @@ from tgdl.chunked import (
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import (
-    MediaFetchTimeout, MediaTransferFailure, exhausted_request, monitor_media_requests,
+    MediaFetchTimeout, MediaTransferFailure, exhausted_request, media_file_diagnostics,
+    monitor_media_requests,
 )
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError, TGDLInputError
@@ -1249,6 +1250,20 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
         return await publish(partial)
 
 
+def _diagnostic_file_key(peer_id: int | None, message: Message) -> tuple[int, int] | None:
+    # Use the physical ledger ID (including discussion groups), not a display
+    # channel or a forwarded origin. Never label a private user as a channel.
+    mid = message.id
+    if type(peer_id) is not int or not peer_id or type(mid) is not int or mid <= 0:
+        return None
+    peer = getattr(message, "peer_id", None)
+    if isinstance(peer, PeerChannel) and peer_id > 0 and peer.channel_id == peer_id:
+        return peer_id, mid
+    if isinstance(peer, PeerChat) and peer_id < 0 and peer.chat_id == -peer_id:
+        return peer_id, mid
+    return None
+
+
 async def _download_one(
     client: TelegramClient,
     message: Message,
@@ -1455,6 +1470,7 @@ async def _download_one(
             tdln_resumed = None
             with (
                 realtime_ticket.transport() if realtime_ticket is not None else nullcontext(),
+                media_file_diagnostics(client, _diagnostic_file_key(peer_id, message)),
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):

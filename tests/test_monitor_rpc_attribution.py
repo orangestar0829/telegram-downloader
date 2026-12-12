@@ -6,11 +6,12 @@ import pytest
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError, RpcCallFailError
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
+from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
 from tgdl import chunked, downloader, monitor_flow
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
-from tgdl.monitor_rpc import monitor_media_requests
+from tgdl.monitor_rpc import in_monitor_media_transfer, media_file_diagnostics, monitor_media_requests
 from tests.test_download_integrity import message
 
 
@@ -47,7 +48,7 @@ def offline():
     return client, sender
 
 
-def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch):
+def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch, capsys):
     async def run():
         client, main = offline()
         borrowed = Sender()
@@ -60,7 +61,7 @@ def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch
         assert sender is borrowed
         policy = Recorder()
         req = object.__new__(GetFileRequest)
-        with monitor_media_requests(client, policy):
+        with monitor_media_requests(client, policy), media_file_diagnostics(client, (4, 469214)):
             batch = sender.send([req, req, object(), req, req, req], ordered=True)
             assert batch is sender.result and sender.ordered
             flood = FloodPremiumWaitError(req, capture=8)
@@ -90,8 +91,12 @@ def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch
             across_reconnect.set_result(SimpleNamespace(bytes=b"slow resend"))
             retired = main.send(req)
             await asyncio.sleep(0)
-        retired.set_exception(FloodWaitError(req, capture=30))
-        await asyncio.sleep(0)
+        with media_file_diagnostics(client, (5, 123)):
+            retired.set_exception(FloodWaitError(req, capture=30))
+            await asyncio.sleep(0)
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 4 and all(line.endswith("｜频道ID=4 消息ID=469214") for line in lines)
+        assert "[网络诊断] GetFileRequest RPC异常 RpcCallFailError，累计1次；" in lines[1]
         assert policy.waits == [("FLOOD_PREMIUM_WAIT", 8)]
         assert policy.sizes == [2]
         assert client.flood_snapshot() == {"FLOOD_WAIT": (2, 40), "FLOOD_PREMIUM_WAIT": (1, 8)}
@@ -101,7 +106,7 @@ def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch
 
 
 @pytest.mark.parametrize("chunk_monitor", [False, True])
-def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, monkeypatch, chunk_monitor):
+def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, monkeypatch, chunk_monitor, capsys):
     async def run():
         client, sender = offline()
         other, other_sender = offline()
@@ -143,6 +148,7 @@ def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, m
                 await monitor_block()
             else:
                 await entered.wait()
+                assert not in_monitor_media_transfer(client)
                 await rpc(sender, FloodPremiumWaitError(req, capture=13))
                 await rpc(sender, b"manual")
                 manual_done.set()
@@ -163,8 +169,9 @@ def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, m
         async def transfer(mid, flow):
             msg = message(4)
             msg.id = mid
+            msg.peer_id = PeerChannel(10 + mid)
             return await downloader._download_one(
-                client, msg, tmp_path, str(mid), monitor_flow=flow, skip_existing=False,
+                client, msg, tmp_path, str(mid), monitor_flow=flow, skip_existing=False, peer_id=10 + mid,
                 stats=downloader.DownloadStats(),
             )
 
@@ -175,6 +182,10 @@ def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, m
         assert policy.sizes == [2] * expected
         assert client.flood_snapshot()["FLOOD_PREMIUM_WAIT"] == (1, 13)
         assert other.flood_snapshot()["FLOOD_WAIT"] == (expected, 7 * expected)
+        output = capsys.readouterr().out
+        assert output.count("｜频道ID=11 消息ID=1") == expected
+        assert output.count("｜频道ID=12 消息ID=2") == 1
+        assert all("频道ID=" not in line for line in output.splitlines() if "FLOOD_WAIT 7s" in line)
 
     asyncio.run(run())
 
@@ -282,5 +293,80 @@ def test_only_final_transfer_error_spends_media_retry(monkeypatch, tmp_path):
                 retries=1, monitor_flow=flow,
             ) is None
             assert stats.failed == 1 and stats.media_timeout is expected
+
+    asyncio.run(scenario())
+
+
+def test_diagnostic_file_key_only_labels_verified_physical_peers():
+    msg = SimpleNamespace(id=469214, peer_id=PeerChat(4))
+    assert downloader._diagnostic_file_key(-4, msg) == (-4, 469214)
+    for peer in (PeerChat(4), PeerChannel(5), PeerUser(4), None):
+        msg.peer_id = peer
+        assert downloader._diagnostic_file_key(4, msg) is None
+    msg.peer_id = PeerChannel(4)
+    assert downloader._diagnostic_file_key(None, msg) is None
+    msg.id = "not an ID"
+    assert downloader._diagnostic_file_key(4, msg) is None
+
+
+@pytest.mark.parametrize("wait_class", [FloodWaitError, FloodPremiumWaitError])
+@pytest.mark.parametrize("cdn", [False, True])
+@pytest.mark.parametrize("retries", [0, 1])
+def test_inline_and_repeated_wait_never_spend_file_retry(wait_class, cdn, retries, monkeypatch, tmp_path, capsys):
+    from telethon.client import users
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import InputDocumentFileLocation
+
+    sleeps = []
+
+    async def no_sleep(delay):
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_sleep))
+
+    async def scenario():
+        client = DiagnosticTelegramClient(MemorySession(), 123, "x", request_retries=retries)
+        req = (GetCdnFileRequest(b"token", 0, 4096) if cdn else
+               GetFileRequest(InputDocumentFileLocation(1, 2, b"ref", ""), 0, 4096))
+
+        class FakeSender:
+            sends = 0
+
+            def send(self, rpc, ordered=False):
+                self.sends += 1
+                future = asyncio.get_running_loop().create_future()
+                future.set_exception(wait_class(rpc, capture=4))
+                return future
+
+        sender = FakeSender()
+
+        async def fetch(*args, **kwargs):
+            return await client._call(sender, req)
+
+        client.download_media = fetch
+        stats = downloader.DownloadStats()
+        flow = MonitorFlow(MonitorPause(), SharedSpeedLimiter(), lambda: 1)
+        msg = message(4)
+        msg.id = 469214
+        msg.peer_id = PeerChannel(4)
+        with pytest.raises(wait_class) as wait:
+            await downloader._download_with_retry(
+                client, msg, tmp_path, "test", stats, skip_existing=False,
+                retries=2, peer_id=4, monitor_flow=flow,
+            )
+        assert wait.value.seconds == 4
+        assert stats.media_server_wait and stats.failed == 0 and stats.media_retry_reason is None
+        assert sleeps == [4] and sender.sends == retries + 1
+        await asyncio.sleep(0)
+        kind = "FLOOD_WAIT" if wait_class is FloodWaitError else "FLOOD_PREMIUM_WAIT"
+        count = 0 if cdn else sender.sends
+        assert client.flood_snapshot()[kind] == (count, 4 * count)
+        lines = [line for line in capsys.readouterr().out.splitlines() if "[网络诊断]" in line]
+        assert lines == [
+            f"[网络诊断] 服务端原始响应 {kind} 4s (GetFileRequest) | "
+            f"累计{i}次，要求等待累计{4 * i}s｜频道ID=4 消息ID=469214"
+            for i in range(1, count + 1)
+        ]
 
     asyncio.run(scenario())
