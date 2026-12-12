@@ -2,29 +2,43 @@ name: Build Windows installer
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+    branches: [fix/windows-runtime-security]
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          python-version: "3.12"
+          persist-credentials: false
 
-      - name: Install dependencies
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+
+      - name: Install pinned Windows build dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+
+      - name: Run offline tests
+        run: python -m pytest -q
 
       - name: Bake default API credentials (optional)
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           TGDL_DEFAULT_API_ID: ${{ secrets.TGDL_DEFAULT_API_ID }}
@@ -37,54 +51,121 @@ jobs:
             Write-Host "No TGDL_DEFAULT_API_ID/HASH secrets set; users will enter api_id/api_hash once."
           }
 
-      - name: Build exe (PyInstaller)
+      - name: Freeze and inspect the Windows executable
         run: |
-          pyinstaller --noconfirm packaging/tgdl.spec
+          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = "security-$($env:GITHUB_SHA.Substring(0, 12))"
+          }
+          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') { throw "Invalid package version" }
+          $env:TGDL_PACKAGE_VERSION = $version
+          "TGDL_PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
+          python -m PyInstaller --noconfirm --clean packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/verify_frozen_runtime.py dist/TelegramDownloader
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/build_uninstall_manifest.py dist/TelegramDownloader packaging/uninstall_manifest.nsh
 
-      - name: Install NSIS
-        run: choco install nsis -y --no-progress
-
-      - name: Determine version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build installer (NSIS)
+      - name: Fetch and verify NSIS
         shell: pwsh
         run: |
-          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-          if (-not (Test-Path $makensis)) { $makensis = "makensis" }
-          & $makensis /DVERSION=${{ steps.ver.outputs.version }} packaging/installer.nsi
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "nsis-3.13.zip"
+          $compilerDir = Join-Path $env:RUNNER_TEMP "tgdl-nsis"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+          curl.exe --fail --location --retry 3 --max-time 60 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned NSIS compiler" }
+          $expected = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "NSIS compiler checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $compilerDir -Force
+          $makensis = Join-Path $compilerDir "nsis-3.13/Bin/makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw "NSIS compiler not found" }
+          "NSIS_MAKENSIS=$makensis" >> $env:GITHUB_ENV
 
-      - name: Package portable ZIP
+      - name: Package and hash both Windows builds
         shell: pwsh
         run: |
-          $zip = "TelegramDownloader-${{ steps.ver.outputs.version }}-portable-win64.zip"
-          New-Item -ItemType File -Path dist/TelegramDownloader/portable.flag -Force | Out-Null
-          New-Item -ItemType Directory -Path dist/TelegramDownloader/data -Force | Out-Null
-          Set-Content -Path dist/TelegramDownloader/data/README.txt -Value "Keep this folder when upgrading: .env, tgdl_session.session, tgdl_download_history.sqlite3"
-          Compress-Archive -Path dist/TelegramDownloader -DestinationPath $zip -Force
+          $ErrorActionPreference = "Stop"
+          $version = $env:TGDL_PACKAGE_VERSION
+          $root = "dist/TelegramDownloader"
+          $installer = "TelegramDownloader-Setup-$version.exe"
+          $zip = "TelegramDownloader-$version-portable-win64.zip"
+          & $env:NSIS_MAKENSIS "/DVERSION=$version" packaging/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value "Keep the entire data directory when upgrading. It contains your account settings, sessions, and download history."
+          Compress-Archive -Path $root -DestinationPath $zip -Force
+          Copy-Item -LiteralPath "$root/runtime-dependencies.json" -Destination runtime-dependencies.json
+          @($installer, $zip, "runtime-dependencies.json") | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            "$($hash.Hash.ToLowerInvariant())  $_"
+          } | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Verify installer and portable on a clean Windows profile
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          TGDL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./packaging/smoke_windows.ps1 -Version $env:TGDL_PACKAGE_VERSION
+
+      - name: Upload verified build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: TelegramDownloader
           path: |
             TelegramDownloader-Setup-*.exe
             TelegramDownloader-*-portable-win64.zip
+            runtime-dependencies.json
+            SHA256SUMS.txt
+          if-no-files-found: error
 
-      - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/fix/windows-runtime-security')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          files: |
-            TelegramDownloader-Setup-*.exe
-            TelegramDownloader-*-portable-win64.zip
-          generate_release_notes: true
+          name: TelegramDownloader
+          path: release
+      - name: Publish same-commit Windows assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            options=(--verify-tag --generate-notes)
+          else
+            tag="preview-security-$GITHUB_SHA"
+            version="security-${GITHUB_SHA:0:12}"
+            options=(--target "$GITHUB_SHA" --prerelease --latest=false --title "Windows runtime security preview ${GITHUB_SHA:0:12}" --notes "Unmerged Windows preview from $GITHUB_SHA. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          fi
+          installer="TelegramDownloader-Setup-$version.exe"
+          portable="TelegramDownloader-$version-portable-win64.zip"
+          test -s "$installer"
+          test -s "$portable"
+          test -s runtime-dependencies.json
+          # Recompute the exact allowlist, in order, rather than letting a
+          # build-provided manifest select files for a write-enabled job.
+          sha256sum -- "$installer" "$portable" runtime-dependencies.json | diff -u - <(sed 's/\r$//' SHA256SUMS.txt)
+          ref="refs/tags/$tag"
+          refs="$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")"
+          if [[ -n "$refs" ]]; then
+            pointed="$(awk -v ref="$ref^{}" '$2 == ref {print $1}' <<< "$refs")"
+            if [[ -z "$pointed" ]]; then
+              pointed="$(awk -v ref="$ref" '$2 == ref {print $1}' <<< "$refs")"
+            fi
+            [[ "$pointed" == "$GITHUB_SHA" ]] || { echo "Release tag points to another commit"; exit 1; }
+          fi
+          gh release create "$tag" "$installer" "$portable" runtime-dependencies.json SHA256SUMS.txt "${options[@]}"

@@ -3,9 +3,11 @@
 # Note: PyInstaller runs a .spec with the working directory set to the spec's
 # folder (packaging/), so relative paths below are relative to packaging/.
 import os
+import re
 import sys
+from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 # Resolve everything from the spec's own directory (absolute), NOT the current
 # working directory: PyInstaller does not reliably chdir to the spec folder on
@@ -39,6 +41,13 @@ for pkg in ("telethon", "aiohttp", "dotenv", "tqdm", "rsa", "pyaes", "PIL", "qrc
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
 hiddenimports += collect_submodules("tgdl")
+if sys.platform == "win32":
+    hiddenimports = [module for module in hiddenimports if module != "PIL._imagingft"]
+# The frozen runtime probe requires distribution metadata even when an
+# indirect dependency is included by a module hook without its dist-info.
+from tgdl.build_runtime import BUNDLED_WITH_METADATA
+for distribution in BUNDLED_WITH_METADATA:
+    datas += copy_metadata(distribution)
 
 # Bundle the window icon so the GUI can load it at runtime.
 datas += [(os.path.join(_ROOT, "tgdl", "assets", "app.png"), os.path.join("tgdl", "assets"))]
@@ -54,7 +63,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # The app uses Image/ImageTk for QR codes and thumbnails, never font
+    # files. Omit the unused Windows FreeType extension (statically linked
+    # Brotli) and test-only packages installed on the build runner.
+    excludes=["PIL._imagingft", "pytest", "_pytest"] if sys.platform == "win32" else [],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -63,11 +75,22 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
-# Windows version resource (embeds file metadata to reduce AV false positives).
-# The version file is a Windows-only PE resource; skip it on other platforms so
-# the spec still builds there for validation.
-_version_file = os.path.join(_HERE, "version_info.txt")
-exe_version = _version_file if sys.platform.startswith("win") and os.path.exists(_version_file) else None
+# PyInstaller treats the Windows resource as code: never substitute a raw ref.
+exe_version = None
+if sys.platform == "win32":
+    label = os.environ.get("TGDL_PACKAGE_VERSION", "0.0.0-dev")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", label):
+        raise ValueError("Invalid package version")
+    numeric = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-.+)?", label)
+    parts = tuple(map(int, numeric.groups("0"))) if numeric else (0, 0, 0, 0)
+    if max(parts) > 65535:
+        raise ValueError("Numeric PE version component exceeds 65535")
+    resource = (Path(_HERE) / "version_info.txt").read_text(encoding="utf-8")
+    generated = Path(_ROOT) / "build" / "version_info.txt"
+    generated.parent.mkdir(exist_ok=True)
+    generated.write_text(resource.replace("@PACKAGE_VERSION@", label).replace("@VERSION_TUPLE@", str(parts)),
+                         encoding="utf-8")
+    exe_version = str(generated)
 
 exe = EXE(
     pyz,

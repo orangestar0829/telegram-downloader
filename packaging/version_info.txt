@@ -1,11 +1,11 @@
 # PyInstaller version resource for TelegramDownloader.exe.
 # Embedding proper file metadata (company/product/version) reduces antivirus
-# false positives on unsigned PyInstaller executables. Keep versions in sync
-# with pyproject/__init__ when releasing.
+# false positives on unsigned PyInstaller executables. The spec inserts
+# the validated package label and numeric PE tuple at build time.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 3, 4, 0),
-    prodvers=(1, 3, 4, 0),
+    filevers=@VERSION_TUPLE@,
+    prodvers=@VERSION_TUPLE@,
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -20,12 +20,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'tgdl'),
           StringStruct('FileDescription', 'Telegram Downloader'),
-          StringStruct('FileVersion', '1.3.4.0'),
+          StringStruct('FileVersion', '@PACKAGE_VERSION@'),
           StringStruct('InternalName', 'TelegramDownloader'),
           StringStruct('LegalCopyright', 'MIT License'),
           StringStruct('OriginalFilename', 'TelegramDownloader.exe'),
           StringStruct('ProductName', 'Telegram Downloader'),
-          StringStruct('ProductVersion', '1.3.4.0'),
+          StringStruct('ProductVersion', '@PACKAGE_VERSION@'),
         ],
       )
     ]),

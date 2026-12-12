@@ -5,14 +5,18 @@ setlocal
 cd /d "%~dp0.."
 
 set "VERSION=%~1"
-if "%VERSION%"=="" set "VERSION=1.3.4"
+if "%VERSION%"=="" set "VERSION=0.0.0-dev"
+set "TGDL_PACKAGE_VERSION=%VERSION%"
 
 echo === Installing build dependencies ===
-python -m pip install --upgrade pip || goto :err
-python -m pip install -r requirements.txt pyinstaller || goto :err
+python -c "import sys; assert sys.version_info[:3] == (3, 14, 11) and sys.platform == 'win32' and sys.maxsize > 2**32, 'Use 64-bit CPython 3.14.11 in a fresh virtual environment'" || goto :err
+python -m pip install --require-hashes --only-binary=:all: -r packaging\requirements-windows-bootstrap.lock || goto :err
+python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging\requirements-windows.lock || goto :err
+python -m pip check || goto :err
 
 echo === Building exe with PyInstaller ===
-pyinstaller --noconfirm packaging\tgdl.spec || goto :err
+python -m PyInstaller --noconfirm --clean packaging\tgdl.spec || goto :err
+python packaging\verify_frozen_runtime.py dist\TelegramDownloader || goto :err
 python packaging\build_uninstall_manifest.py dist\TelegramDownloader packaging\uninstall_manifest.nsh || goto :err
 
 echo === Building installer with NSIS ===

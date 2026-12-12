@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from tgdl.paths import prepare_data_dir
+from tgdl.paths import data_file_present, prepare_data_dir
 
 DEFAULT_ACCOUNT = "default"
 _SAFE_ID = re.compile(r"^[a-z0-9_-]{1,48}$")
@@ -47,7 +47,7 @@ class AccountRegistry:
             raw_remark = ""
         remark = raw_remark.strip() if isinstance(raw_remark, str) else ""
         result = [Account(DEFAULT_ACCOUNT, remark)]
-        if not self.registry_file.exists():
+        if not data_file_present(self.registry_file):
             return result
         rows = json.loads(self.registry_file.read_text(encoding="utf-8"))
         if not isinstance(rows, list):
