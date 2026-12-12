@@ -1,6 +1,7 @@
 """Production edit paths with a real account registry, no Telegram or display."""
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,6 +86,44 @@ def test_first_add_still_creates_a_new_accounts_file(account, secondary):
     app.manual_var.set("@firstchannel")
     assert app._monitor_add() and not warnings
     assert [row["target"] for row in monitor.load_channels(path)] == ["@firstchannel"]
+
+
+@pytest.mark.parametrize("error", [PermissionError, ValueError])
+def test_secondary_status_tick_retries_failed_read_once_without_losing_view(account, monkeypatch, error):
+    app, _, other, warnings = account
+    app._switch_main_account(other.id)
+    path = app._account_registry.monitor_path(other.id)
+    old, stamp = app._view_monitored, app._view_monitor_stamp
+    app.monitor_tree.selected = ("0",)
+    monitor.save_channels([{"target": "@updated"}], path)
+    os.utime(path, ns=(stamp, stamp + 2_000_000_000))
+    pending = []
+    app.root = SimpleNamespace(after=lambda delay, callback: pending.append((delay, callback)))
+    read = Path.read_text
+    attempts = 0
+
+    def fail_once(p, *args, **kwargs):
+        nonlocal attempts
+        if p == path:
+            attempts += 1
+            if attempts == 1:
+                raise error("not ready")
+        return read(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_once)
+    app._refresh_main_account_status()
+    assert attempts == 1 and pending == [(1000, app._refresh_main_account_status)]
+    assert app._view_monitored is old and app._view_monitor_stamp == stamp
+    assert app.monitor_tree.selection() == ("0",) and not warnings
+
+    pending.pop()[1]()
+    assert attempts == 2 and pending == [(1000, app._refresh_main_account_status)]
+    assert app._view_monitored[0]["target"] == "@updated"
+    assert app._view_monitor_stamp == path.stat().st_mtime_ns
+    assert not app.monitor_tree.selection() and not warnings
+    app._closing = True
+    pending.pop()[1]()
+    assert not pending
 
 
 @pytest.mark.parametrize("action", ["_monitor_toggle", "_monitor_remove", "_monitor_update"])
