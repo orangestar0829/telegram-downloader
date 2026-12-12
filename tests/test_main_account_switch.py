@@ -480,7 +480,7 @@ def test_main_settings_dialog_preserves_peer_edits_to_same_profile(tmp_path):
         drafts.append(var)
         return var
 
-    def button(_parent, *, text, command):
+    def button(_parent, *, text, command, **_options):
         buttons[text] = command
         return SimpleNamespace(grid=lambda **_kwargs: None)
 
@@ -491,7 +491,8 @@ def test_main_settings_dialog_preserves_peer_edits_to_same_profile(tmp_path):
         title=lambda _text: None, transient=lambda _parent: None, withdraw=lambda: None, destroy=lambda: None,
     ), StringVar=variable)
     widget = lambda *_args, **_kwargs: SimpleNamespace(grid=lambda **_kwargs: None)
-    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button)
+    frame = lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kwargs: None)
+    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button, Frame=frame)
     app.messagebox = SimpleNamespace(showwarning=unexpected, showinfo=lambda *_: None)
     app._log = lambda *_args: None
     app._show_centered_settings = lambda _window: None
@@ -637,7 +638,7 @@ def test_settings_saves_inline_remark_and_updates_dropdown_without_relogin(tmp_p
         labels.append(text)
         return widget
 
-    def button(_parent, *, text, command):
+    def button(_parent, *, text, command, **_options):
         buttons[text] = command
         return widget
 
@@ -645,7 +646,9 @@ def test_settings_saves_inline_remark_and_updates_dropdown_without_relogin(tmp_p
         title=lambda _text: None, transient=lambda _parent: None, withdraw=lambda: None,
         destroy=lambda: destroyed.append(True),
     ), StringVar=make_var)
-    app.ttk = SimpleNamespace(Label=label_widget, Entry=lambda *_args, **_kwargs: widget, Button=button)
+    app.ttk = SimpleNamespace(Label=label_widget, Entry=lambda *_args, **_kwargs: widget,
+                              Button=button,
+                              Frame=lambda *_a, **_kw: SimpleNamespace(pack=lambda **_k: None))
 
     app._show_centered_settings = lambda _window: None
     app._open_settings()

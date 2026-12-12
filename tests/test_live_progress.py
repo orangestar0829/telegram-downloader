@@ -108,7 +108,7 @@ def test_gui_progress_updates_multiple_files_and_removes_terminal(monkeypatch):
     app._update_download_progress("c", "group / c", 512, 0, "准备下载")
     app._drain_progress()
     assert len(app.progress_tree.rows) == 3
-    assert app.progress_tree.rows["c"][1].endswith(" 512 B")
+    assert app.progress_tree.rows["c"][1].endswith("512 B")
     times[0] = 101.0
     app._update_download_progress("a", "group / a", 32 * 1024, 64 * 1024, "下载中")
     app._update_download_progress("b", "group / b", 512, 1024 ** 2, "准备下载")

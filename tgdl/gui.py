@@ -80,7 +80,10 @@ from tgdl.tdln_batch import TdlnBatches
 from tgdl.tdln_turns import TdlnChannelTurns
 from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
-from tgdl.window_state import MIN_HEIGHT, MIN_WIDTH, load_window_geometry, save_window_geometry
+from tgdl import ui_theme
+from tgdl.window_state import (
+    load_sidebar_state, load_window_geometry, minimum_size, save_window_geometry,
+)
 
 from tgdl import downloader as _downloader
 from tgdl import http_fetch as _http_fetch
@@ -203,6 +206,7 @@ def run_gui() -> None:
         raise SystemExit(1)
 
     _silence_progress_bars()
+    ui_theme.enable_high_dpi()
     try:
         with gui_instance_guard(data_dir()):
             _App().run()
@@ -261,13 +265,18 @@ class _App(LinkDownloadUI):
         self._download_popup_text = None
 
         self.root = tk.Tk()
+        # Stay hidden while the theme measures controls and the UI is built.
+        self.root.withdraw()
+        self._ui = ui_theme.ensure_theme(self.root)
+        self.simpledialog = ui_theme.ThemedDialogs(self.root)
+        self.scrolledtext = ui_theme
         self.log_account_filter = tk.StringVar(value="全部账号")
         self._log_filter_options: dict[str, str | None] = {"全部账号": None}
         self.root.title("Telegram 下载器")
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
-        self.root.geometry(load_window_geometry(screen_width, screen_height))
-        self.root.minsize(min(MIN_WIDTH, screen_width), min(MIN_HEIGHT, screen_height))
+        self.root.geometry(load_window_geometry(screen_width, screen_height, self._ui.scale))
+        self.root.minsize(*minimum_size(screen_width, screen_height, self._ui.scale))
         self._app_icon = None
         try:
             icon = _icon_path()
@@ -400,6 +409,7 @@ class _App(LinkDownloadUI):
         self.root.after_idle(self._check_saved_sessions_at_startup)
         self._startup_cache_started = False
         self.root.bind("<Map>", self._on_startup_cache_map, add="+")
+        self.root.deiconify()
 
     # ---------- UI ----------
     def _slot_plan(self, account_id=None, *, rows=None, concurrency=None, extra_slots=None):
@@ -466,174 +476,200 @@ class _App(LinkDownloadUI):
             self._slots = SlotCoordinator()
         self._slots.configure(self._slot_plan() if plan is None else plan)
 
+    def _px(self, value: float) -> int:
+        """Scale a size designed at 100 % display scaling (no-op before theming)."""
+        theme = getattr(self, "_ui", None)
+        return theme.px(value) if theme is not None else int(value)
+
+    def _wrap_to_width(self, label, parent, *, margin: int = 0) -> None:
+        """Let a long hint wrap with its container instead of a fixed pixel width."""
+        def fit(event):
+            width = max(self._px(120), event.width - margin)
+            if str(label.cget("wraplength")) != str(width):
+                label.configure(wraplength=width)
+        parent.bind("<Configure>", fit, add="+")
+
     def _build_ui(self) -> None:
         tk, ttk = self.tk, self.ttk
-        pad = {"padx": 6, "pady": 4}
+        ui = self._ui = ui_theme.ensure_theme(self.root)
+        p = ui.px
 
         # First-run credentials (only when the app has none yet).
         if not self.creds_available:
-            setup = ttk.LabelFrame(self.root, text="首次设置(仅一次):Telegram API")
-            setup.pack(fill="x", **pad)
+            setup = ttk.LabelFrame(self.root, text="首次设置（只需一次）：Telegram API",
+                                   padding=(p(12), p(8)))
+            self._setup_pack = {"fill": "x", "padx": p(12), "pady": (p(10), 0)}
+            setup.pack(**self._setup_pack)
             msg = (
-                "打开 https://my.telegram.org → API development tools,创建应用,"
-                "把 api_id 和 api_hash 填到这里(只需一次,之后会记住)。"
+                "打开 https://my.telegram.org → API development tools，创建应用，"
+                "把 api_id 和 api_hash 填到这里（只需一次，之后会记住）。"
             )
-            ttk.Label(setup, text=msg, wraplength=760, foreground="#555").grid(
-                row=0, column=0, columnspan=4, sticky="w", **pad
-            )
-            ttk.Label(setup, text="api_id").grid(row=1, column=0, sticky="w", **pad)
-            ttk.Entry(setup, textvariable=self.api_id_var, width=18).grid(row=1, column=1, sticky="w", **pad)
-            ttk.Label(setup, text="api_hash").grid(row=1, column=2, sticky="w", **pad)
-            ttk.Entry(setup, textvariable=self.api_hash_var, width=40).grid(row=1, column=3, sticky="w", **pad)
-            ttk.Button(setup, text="保存", command=self.on_save_creds).grid(row=1, column=4, **pad)
+            hint = ttk.Label(setup, text=msg, style="Muted.TLabel")
+            hint.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, p(8)))
+            self._wrap_to_width(hint, setup, margin=p(24))
+            ttk.Label(setup, text="api_id").grid(row=1, column=0, sticky="w")
+            ttk.Entry(setup, textvariable=self.api_id_var, width=14).grid(
+                row=1, column=1, sticky="w", padx=(p(8), p(16)))
+            ttk.Label(setup, text="api_hash").grid(row=1, column=2, sticky="w")
+            ttk.Entry(setup, textvariable=self.api_hash_var, width=36).grid(
+                row=1, column=3, sticky="we", padx=(p(8), p(16)))
+            ui_theme.primary_button(setup, "保存", command=self.on_save_creds).grid(row=1, column=4)
+            setup.columnconfigure(3, weight=1)
             self._setup_frame = setup
 
-        # Shared account header: selection and status on the left, actions on the right.
-        login = ttk.Frame(self.root)
+        # Top bar: sidebar toggle, account and its status; account actions on the right.
+        login = ttk.Frame(self.root, padding=(p(12), p(8)))
         self._login_frame = login
-        login.pack(fill="x", **pad)
-        login.columnconfigure(3, weight=1)
-        ttk.Label(login, text="当前账号").grid(row=0, column=0, sticky="w", **pad)
+        login.pack(fill="x")
+        self._sidebar_button = ttk.Button(
+            login, style="Icon.TButton", cursor="hand2", command=self._toggle_sidebar,
+            **({"image": ui.icons["sidebar_on"]} if ui.icons else {"text": "☰"}),
+        )
+        self._sidebar_button.pack(side="left", padx=(0, p(8)))
         self.main_account_choice = tk.StringVar()
         self._main_account_choices = {}
         self._main_account_selector = ttk.Combobox(
-            login, textvariable=self.main_account_choice, state="readonly", width=27
+            login, textvariable=self.main_account_choice, state="readonly", width=24
         )
-        self._main_account_selector.grid(row=0, column=1, sticky="w", **pad)
+        self._main_account_selector.pack(side="left")
         self._main_account_selector.bind(
             "<<ComboboxSelected>>", lambda _event: self._switch_main_account()
         )
         self._refresh_main_account_choices()
-        self.login_btn = ttk.Button(login, text="Telegram 登录", command=self.on_login)
-        self.login_btn.grid(row=0, column=5, **pad)
-        ttk.Button(login, text="账号设置", command=self._open_settings).grid(row=0, column=4, **pad)
+        self.login_btn = ttk.Button(login, text="Telegram 登录", command=self.on_login,
+                                    style="Accent.TButton")
+        self.login_btn.pack(side="right")
+        ttk.Button(login, text="账号设置", command=self._open_settings).pack(side="right", padx=p(8))
         self._account_status_label = ttk.Label(login, textvariable=self.status_var, foreground="#546174")
-        self._account_status_label.grid(row=0, column=2, sticky="w", **pad)
+        self._account_status_label.pack(side="left", padx=p(12))
+        ttk.Separator(self.root).pack(fill="x")
 
-        # Let the user give the log panel more room without enlarging
-        # the entire window. Pack the outer login row above the splitter.
-        self.main_split = ttk.Panedwindow(self.root, orient="vertical")
-        self.main_split.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        # Status bar: download folder on the left, transfer summary on the right.
+        if getattr(self, "progress_summary", None) is None:
+            self.progress_summary = tk.StringVar(value="当前没有正在下载的文件")
+        status = ttk.Frame(self.root, padding=(p(12), p(5)))
+        status.pack(side="bottom", fill="x")
+        ttk.Separator(self.root).pack(side="bottom", fill="x")
+        lead = ttk.Label(status, text="下载到", style="Muted.TLabel")
+        lead.grid(row=0, column=0, sticky="w")
+        self._download_dir_display = tk.StringVar()
+        path_label = ttk.Label(status, textvariable=self._download_dir_display)
+        path_label.grid(row=0, column=1, sticky="w", padx=(p(6), p(4)))
+        change = ui_theme.link_label(status, "更改", self._change_dir)
+        change.grid(row=0, column=2, sticky="w", padx=p(4))
+        opener = ui_theme.link_label(status, "打开文件夹", self._open_folder)
+        opener.grid(row=0, column=3, sticky="w", padx=p(4))
+        summary = ttk.Label(status, textvariable=self.progress_summary, style="Muted.TLabel")
+        summary.grid(row=0, column=5, sticky="e")
+        status.columnconfigure(4, weight=1)
+
+        def fit_download_dir(*_):
+            if not status.winfo_exists():
+                return
+            used = sum(widget.winfo_reqwidth() for widget in (lead, change, opener, summary))
+            available = status.winfo_width() - used - p(24) - p(10) - p(16) - p(24)
+            full = self.download_dir_var.get()
+            self._download_dir_display.set(
+                ui_theme.elide_middle(full, ui.fonts["base"], max(p(80), available))
+                if status.winfo_width() > 1 else full
+            )
+
+        self.download_dir_var.trace_add("write", fit_download_dir)
+        self.progress_summary.trace_add("write", fit_download_dir)
+        status.bind("<Configure>", fit_download_dir, add="+")
+        fit_download_dir()
+
+        # Body: collapsible channel sidebar | features above, progress/logs below.
+        self.body_split = ttk.Panedwindow(self.root, orient="horizontal")
+        self.body_split.pack(fill="both", expand=True, padx=p(10), pady=p(10))
+        sidebar = self._sidebar = ttk.Frame(self.body_split, padding=(0, 0, p(4), 0))
+        self.main_split = ttk.Panedwindow(self.body_split, orient="vertical")
+        visible, width = load_sidebar_state()
+        self._sidebar_visible = True
+        self._sidebar_width = p(width or 280)
+        self.body_split.add(sidebar, weight=0)
+        self.body_split.add(self.main_split, weight=1)
+        self._build_channel_sidebar(sidebar)
+        self.root.bind("<Control-b>", self._toggle_sidebar, add="+")
+        self.root.bind("<Control-B>", self._toggle_sidebar, add="+")
+
         main_panel = ttk.Frame(self.main_split)
         log_panel = ttk.Frame(self.main_split)
         self.main_split.add(main_panel, weight=1)
         self.main_split.add(log_panel, weight=1)
 
-        # Reserve the folder row before the flexible panes use the available height.
-        folder = ttk.Frame(main_panel)
-        folder.pack(side="bottom", fill="x", **pad)
-        ttk.Label(folder, text="下载到:").pack(side="left")
-        ttk.Label(folder, textvariable=self.download_dir_var, foreground="#333").pack(side="left", padx=6)
-        ttk.Button(folder, text="更改", command=self._change_dir).pack(side="left")
-        ttk.Button(folder, text="打开下载文件夹", command=self._open_folder).pack(side="left", padx=6)
-
-        # Your chats.
-        chats = ttk.LabelFrame(main_panel, text="我的群组 / 频道(登录后自动加载)")
-        self._dialog_rows: list[tuple[str, str, str, str]] = []
-        self.dialog_search_var = tk.StringVar()
-        search_row = ttk.Frame(chats)
-        search_row.pack(side="top", fill="x", padx=6, pady=(4, 0))
-        ttk.Label(search_row, text="筛选群组/频道").pack(side="left", padx=(0, 6))
-        ttk.Entry(search_row, textvariable=self.dialog_search_var, width=38).pack(
-            side="left", fill="x", expand=True
-        )
-        ttk.Button(search_row, text="清空", command=lambda: self.dialog_search_var.set("")).pack(
-            side="left", padx=6
-        )
-        self.dialog_search_count = tk.StringVar(value="")
-        ttk.Label(search_row, textvariable=self.dialog_search_count).pack(side="left")
-        self.dialog_search_var.trace_add("write", lambda *_: self._filter_dialog_tree())
-        cols = ("id", "kind", "name")
-        self.tree = ttk.Treeview(chats, columns=cols, show="headings", height=10, selectmode="browse")
-        self.tree.heading("id", text="ID")
-        self.tree.heading("kind", text="类型")
-        self.tree.heading("name", text="名称")
-        self.tree.column("id", width=140, anchor="w")
-        self.tree.column("kind", width=100, anchor="w")
-        self.tree.column("name", width=460, anchor="w")
-        self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
-        sb = ttk.Scrollbar(chats, orient="vertical", command=self.tree.yview)
-        sb.pack(side="left", fill="y", pady=6)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.bind("<<TreeviewSelect>>", self._gallery_target_changed)
-        self.manual_var.trace_add("write", self._gallery_target_changed)
-
-        side = ttk.Frame(chats)
-        side.pack(side="left", fill="y", padx=6, pady=6)
-        self.refresh_btn = ttk.Button(side, text="刷新列表", command=self.on_list)
-        self.refresh_btn.pack(fill="x", pady=2)
-        ttk.Label(side, text="或手动输入\nID/@用户名/邀请链接", foreground="#555").pack(anchor="w", pady=(8, 0))
-        ttk.Entry(side, textvariable=self.manual_var, width=22).pack(fill="x", pady=2)
-
-        # Download / advanced tabs.
-        tabs_row = ttk.Frame(main_panel)
-        # Allocate space to the download controls before the chat list. The
-        # list can shrink and scroll, but must not grow to fill spare height.
-        tabs_row.pack(side="bottom", fill="x", **pad)
-        chats.pack(side="top", fill="x", **pad)
-        nb = ttk.Notebook(tabs_row)
-        self.feature_tabs = nb
-        nb.pack(side="left", fill="x", expand=True)
+        nb = self.feature_tabs = ttk.Notebook(main_panel)
+        nb.pack(fill="both", expand=True)
         pages = [
             self._add_feature_page(nb, title, builder)
             for title, builder in (
-                ("浏览媒体(选图/视频)", self._build_gallery_tab),
+                ("浏览媒体", self._build_gallery_tab),
                 ("批量下载", self._build_download_tab),
                 ("多频道监控", self._build_monitor_tab),
                 ("按链接下载", self._build_link_tab),
                 ("下载设置", self._build_download_settings_tab),
-                ("解析链接(高级)", self._build_parse_tab),
+                ("高级解析", self._build_parse_tab),
             )
         ]
         nb.select(pages[2][0])
 
-        def fit_feature_pages():
-            # Keep a single height across tabs. When the pane is short, scroll
-            # the tab content rather than letting it consume the channel list.
-            if not nb.winfo_exists() or main_panel.winfo_height() <= 1:
-                return
-            natural_height = max(content.winfo_reqheight() for _page, content in pages)
-            configured = int(nb.cget("height"))
-            page_request = max(page.winfo_reqheight() for page, _content in pages)
-            tab_chrome = max(0, nb.winfo_reqheight() - (configured or page_request))
-            tree_height = self.tree.winfo_reqheight()
-            # One third of the ten-row request leaves room for the heading
-            # and at least one complete row across themes/DPI.
-            chat_space = chats.winfo_reqheight() - tree_height + (tree_height + 2) // 3
-            available = main_panel.winfo_height() - folder.winfo_reqheight() - chat_space
-            height = max(1, min(natural_height, available - tab_chrome - 3 * 2 * pad["pady"]))
-            if height != configured:
-                nb.configure(height=height)
-
-        main_panel.bind("<Configure>", lambda _event: fit_feature_pages(), add="+")
-        self.root.after_idle(fit_feature_pages)
-
-        logframe = ttk.LabelFrame(log_panel, text="日志和实时进度（拖动上方分隔线调整高度）")
-        logframe.pack(fill="both", expand=True, **pad)
-        progress_frame = self._build_progress_panel(logframe)
-        progress_frame.pack(fill="x", padx=4, pady=(4, 2))
-        toolbar = ttk.Frame(logframe)
-        toolbar.pack(fill="x", padx=4, pady=(4, 0))
-        self.log_tabs = ttk.Notebook(logframe)
-        self.log_tabs.pack(fill="both", expand=True, padx=4, pady=(2, 4))
-        runtime_tab = ttk.Frame(self.log_tabs)
-        downloads_tab = ttk.Frame(self.log_tabs)
+        # Progress and both logs share one notebook; its tools sit on the tab row.
+        self.log_tabs = ttk.Notebook(log_panel)
+        self.log_tabs.pack(fill="both", expand=True, pady=(p(6), 0))
+        progress_frame = self._build_progress_panel(self.log_tabs)
+        self._progress_tab = progress_frame
+        self.log_tabs.add(progress_frame, text="下载进度")
+        runtime_tab = ttk.Frame(self.log_tabs, padding=p(8))
+        downloads_tab = ttk.Frame(self.log_tabs, padding=p(8))
+        self._runtime_tab, self._downloads_tab = runtime_tab, downloads_tab
         self.log_tabs.add(runtime_tab, text="运行日志")
         self.log_tabs.add(downloads_tab, text="下载记录")
-        self.log = self.scrolledtext.ScrolledText(runtime_tab, height=15, wrap="word", state="disabled", font=("Consolas", 10))
+        self.log = self.scrolledtext.ScrolledText(runtime_tab, height=10, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
-        self.download_log = self.scrolledtext.ScrolledText(downloads_tab, height=15, wrap="word", state="disabled", font=("Consolas", 10))
+        self.download_log = self.scrolledtext.ScrolledText(downloads_tab, height=10, wrap="word",
+                                                           state="disabled")
         self.download_log.pack(fill="both", expand=True)
-        ttk.Button(toolbar, text="跳转最新", command=self._jump_to_latest_log).pack(side="right", padx=3)
-        ttk.Button(toolbar, text="放大查看", command=self._open_active_log_window).pack(side="right", padx=3)
+        self.log_tabs.select(runtime_tab)
+
+        toolbar = ttk.Frame(log_panel)
         self._log_filter_selector = ttk.Combobox(
-            toolbar, textvariable=self.log_account_filter, state="readonly", width=23
+            toolbar, textvariable=self.log_account_filter, state="readonly", width=14
         )
-        self._log_filter_selector.pack(side="left", padx=3)
+        self._log_filter_selector.pack(side="left")
         self._log_filter_selector.bind(
             "<<ComboboxSelected>>", lambda _event: self._refresh_log_views()
         )
+        ttk.Button(toolbar, text="放大查看", command=self._open_active_log_window).pack(
+            side="left", padx=(p(6), 0))
+        ttk.Button(toolbar, text="跳转最新", command=self._jump_to_latest_log).pack(
+            side="left", padx=(p(6), 0))
+        toolbar.place(relx=1.0, x=0, y=0, anchor="ne")
         self._refresh_log_accounts()
+
+        tools_layout = [None]
+
+        def place_log_tools(_event=None):
+            # Share the tab row while it fits; otherwise move the notebook down.
+            if not log_panel.winfo_exists():
+                return
+            font = ui.fonts["base"]
+            tabs_width = sum(font.measure(self.log_tabs.tab(tab, "text")) + p(30)
+                             for tab in self.log_tabs.tabs())
+            fits = log_panel.winfo_width() - toolbar.winfo_reqwidth() - p(12) >= tabs_width
+            tools, tab = toolbar.winfo_reqheight(), self._log_tab_height()
+            if fits:
+                top = max(p(6), (tools - tab + 1) // 2)
+                tools_y = max(0, top + (tab - tools) // 2)
+            else:
+                top, tools_y = tools + p(6), 0
+            if tools_layout[0] != (top, tools_y):
+                tools_layout[0] = (top, tools_y)
+                self.log_tabs.pack_configure(pady=(top, 0))
+                toolbar.place_configure(y=tools_y)
+
+        log_panel.bind("<Configure>", place_log_tools, add="+")
+        self._place_log_tools = place_log_tools
+
         automatic_split = True
         layout_pending = False
 
@@ -643,11 +679,9 @@ class _App(LinkDownloadUI):
             if not self.main_split.winfo_exists():
                 return
             if automatic_split:
-                native_page_height = max(content.winfo_reqheight() for _page, content in pages)
-                configured_page_height = int(nb.cget("height"))
-                main_height = main_panel.winfo_reqheight()
-                if configured_page_height:
-                    main_height += max(0, native_page_height - configured_page_height)
+                main_height = max(content.winfo_reqheight() for _page, content in pages)
+                main_height += max(0, nb.winfo_reqheight()
+                                   - max(page.winfo_reqheight() for page, _content in pages))
                 self._fit_log_split(main_height, log_panel.winfo_reqheight())
             self._reserve_log_space(progress_frame, toolbar)
 
@@ -668,15 +702,153 @@ class _App(LinkDownloadUI):
         self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
         queue_split_layout()
 
+        def first_body_layout(_event=None):
+            if self.body_split.winfo_width() <= 1:
+                return
+            self.body_split.unbind("<Configure>", first_body_bind)
+            self.body_split.sashpos(0, self._sidebar_width)
+            if not visible:
+                self._set_sidebar_visible(False)
+
+        def fit_sidebar(_event=None):
+            # Never let the list squeeze the feature tabs; give back the
+            # preferred width once the window is wide enough again.
+            if not self._sidebar_visible or self.body_split.winfo_width() <= 1:
+                return
+            font = ui.fonts["base"]
+            needed = sum(font.measure(nb.tab(tab, "text")) + p(30) for tab in nb.tabs()) + p(16)
+            target = max(p(160), min(self._sidebar_width, self.body_split.winfo_width() - needed))
+            if abs(self.body_split.sashpos(0) - target) > 1:
+                self.body_split.sashpos(0, target)
+
+        def remember_sidebar_width(_event=None):
+            if self._sidebar_visible:
+                self._sidebar_width = max(p(160), self.body_split.sashpos(0))
+
+        first_body_bind = self.body_split.bind("<Configure>", first_body_layout, add="+")
+        self.body_split.bind("<Configure>", fit_sidebar, add="+")
+        self.body_split.bind("<ButtonRelease-1>", remember_sidebar_width, add="+")
+        self._fit_sidebar = fit_sidebar
+
+    def _log_tab_height(self) -> int:
+        ui = getattr(self, "_ui", None)
+        if ui is None:
+            return 0
+        return ui.fonts["base"].metrics("linespace") + 2 * self._px(5) + 2
+
+    def _build_channel_sidebar(self, sidebar) -> None:
+        tk, ttk = self.tk, self.ttk
+        p = self._px
+        self._dialog_rows: list[tuple[str, str, str, str]] = []
+        self.dialog_search_var = tk.StringVar()
+        search_row = ttk.Frame(sidebar)
+        search_row.pack(side="top", fill="x", pady=(0, p(8)))
+        search = ttk.Entry(search_row, textvariable=self.dialog_search_var)
+        search.pack(side="left", fill="x", expand=True)
+        ui_theme.Placeholder(search, "搜索群组 / 频道", self.dialog_search_var, clear_button=True)
+        self.dialog_search_count = tk.StringVar(value="")
+        ttk.Label(search_row, textvariable=self.dialog_search_count, style="Muted.TLabel").pack(
+            side="left", padx=(p(8), 0))
+        self.dialog_search_var.trace_add("write", lambda *_: self._filter_dialog_tree())
+
+        manual_row = ttk.Frame(sidebar)
+        manual_row.pack(side="bottom", fill="x", pady=(p(8), 0))
+        manual = ttk.Entry(manual_row, textvariable=self.manual_var)
+        manual.pack(side="left", fill="x", expand=True)
+        ui_theme.Placeholder(manual, "或输入 ID / @用户名 / 链接", self.manual_var, clear_button=True)
+        self.refresh_btn = ttk.Button(manual_row, text="刷新", command=self.on_list)
+        self.refresh_btn.pack(side="left", padx=(p(8), 0))
+
+        def make_tree(parent):
+            tree = ttk.Treeview(parent, columns=("id", "kind", "name"), displaycolumns=("name", "kind"),
+                                show="headings", height=10, selectmode="browse")
+            tree.heading("id", text="ID", anchor="w")
+            tree.heading("kind", text="类型", anchor="w")
+            tree.heading("name", text="名称", anchor="w")
+            tree.column("id", width=p(120), anchor="w")
+            tree.column("name", width=p(200), minwidth=p(80), anchor="w", stretch=True)
+            tree.column("kind", width=p(64), minwidth=p(48), anchor="w", stretch=False)
+            return tree
+
+        tree_box, self.tree = ui_theme.scrolled(sidebar, make_tree)
+        tree_box.pack(side="top", fill="both", expand=True)
+        self._tree_empty_hint = ttk.Label(self.tree, style="Placeholder.TLabel", justify="center")
+        self.tree.bind("<<TreeviewSelect>>", self._gallery_target_changed)
+        self.manual_var.trace_add("write", self._gallery_target_changed)
+        self._update_tree_empty_hint(0, 0)
+
+    def _update_tree_empty_hint(self, total: int, shown: int) -> None:
+        hint = getattr(self, "_tree_empty_hint", None)
+        if hint is None:
+            return
+        if shown:
+            hint.place_forget()
+            return
+        hint.configure(text="没有匹配的群组 / 频道" if total else "登录后会自动列出\n你的群组和频道")
+        hint.place(relx=0.5, rely=0.45, anchor="center")
+
+    def _toggle_sidebar(self, _event=None):
+        if getattr(self, "_sidebar", None) is not None:
+            self._set_sidebar_visible(not self._sidebar_visible)
+        return "break"
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        if visible == self._sidebar_visible:
+            return
+        split = self.body_split
+        if visible:
+            split.insert(0, self._sidebar, weight=0)
+            self.root.update_idletasks()
+            split.sashpos(0, self._sidebar_width)
+        else:
+            split.forget(self._sidebar)
+        self._sidebar_visible = visible
+        fit = getattr(self, "_fit_sidebar", None)
+        if visible and fit is not None:
+            fit()
+        icons = getattr(self._ui, "icons", None)
+        if icons:
+            self._sidebar_button.configure(image=icons["sidebar_on" if visible else "sidebar_off"])
+        # A hidden list means the selected channel is invisible; do not act on it.
+        add_button = getattr(self, "_monitor_add_button", None)
+        if add_button is not None:
+            add_button.state(("!disabled",) if visible else ("disabled",))
+        hint = getattr(self, "_monitor_add_hint", None)
+        if hint is not None:
+            if visible:
+                hint.pack_forget()
+            else:
+                hint.pack(side="left", padx=(self._px(12), 0))
+
+    def _sidebar_layout(self) -> tuple[bool, int] | None:
+        split = getattr(self, "body_split", None)
+        ui = getattr(self, "_ui", None)
+        if split is None or ui is None:
+            return None
+        return self._sidebar_visible, max(120, round(self._sidebar_width / ui.scale))
+
+    def _channel_list_hidden(self) -> bool:
+        """Explain instead of acting on a channel the user cannot see."""
+        if getattr(self, "_sidebar_visible", True):
+            return False
+        self.messagebox.showinfo(
+            "频道列表已收起",
+            "频道列表收起时看不到选中的是哪个频道。\n请先展开左侧列表（Ctrl+B）再操作。",
+        )
+        return True
+
     def _add_feature_page(self, notebook, title, builder):
-        page = self.ttk.Frame(notebook)
-        canvas = self.tk.Canvas(page, highlightthickness=0, borderwidth=0, height=1)
+        ttk = self.ttk
+        page = ttk.Frame(notebook)
+        canvas = self.tk.Canvas(page, highlightthickness=0, borderwidth=0, height=1,
+                                background=ui_theme.BG)
         content = builder(canvas)
+        content.configure(padding=(self._px(12), self._px(10)))
         window = canvas.create_window((0, 0), window=content, anchor="nw")
-        scrollbar = self.ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
-        scrollbar.pack(side="right", fill="y")
+        scrollbar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
         canvas.pack(side="left", fill="both", expand=True)
-        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.configure(yscrollcommand=ui_theme.auto_hide(
+            scrollbar, lambda: scrollbar.pack(side="right", fill="y", before=canvas)))
         notebook.add(page, text=title)
 
         def update_content(_event):
@@ -686,7 +858,9 @@ class _App(LinkDownloadUI):
             canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
 
         def fit_width(event):
-            canvas.itemconfigure(window, width=event.width)
+            # Pages fill the viewport so their tables and logs can grow with it.
+            canvas.itemconfigure(window, width=event.width,
+                                 height=max(event.height, content.winfo_reqheight()))
             update_content(event)
 
         def ensure_focused_control_visible(event):
@@ -707,8 +881,8 @@ class _App(LinkDownloadUI):
                     (y + widget_height - canvas.winfo_height()) / max(1, content.winfo_reqheight())
                 )
 
-        canvas.bind("<Configure>", fit_width)
-        content.bind("<Configure>", update_content)
+        canvas.bind("<Configure>", fit_width, add="+")
+        content.bind("<Configure>", update_content, add="+")
         # Use the containing toplevel's FocusIn bindtag so keyboard traversal
         # reveals settings even when the tab's vertical scrollbar is needed.
         # The single main window owns these pages for their entire lifetime.
@@ -717,44 +891,52 @@ class _App(LinkDownloadUI):
 
     def _build_progress_panel(self, parent):
         ttk = self.ttk
-        frame = ttk.LabelFrame(parent, text="当前下载进度（实时）")
-        self.progress_summary = self.tk.StringVar(value="当前没有正在下载的文件")
-        ttk.Label(frame, textvariable=self.progress_summary).pack(anchor="w", padx=5, pady=(2, 0))
+        p = self._px
+        frame = ttk.Frame(parent, padding=p(8))
+        if getattr(self, "progress_summary", None) is None:
+            self.progress_summary = self.tk.StringVar(value="当前没有正在下载的文件")
+        controls = ttk.Frame(frame)
+        controls.pack(side="bottom", fill="x", pady=(p(8), 0))
+        self._build_progress_actions(controls)
+        ttk.Label(controls, text="选中一个监控文件后可暂停、继续或取消", style="Muted.TLabel").pack(
+            side="left", padx=(p(12), 0))
         table = ttk.Frame(frame)
-        table.pack(fill="x", padx=5, pady=(1, 2))
+        table.pack(side="top", fill="both", expand=True)
         self.progress_tree = self._build_progress_table(table)
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.progress_tree.yview)
-        self.progress_tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.progress_tree.pack(side="left", fill="x", expand=True)
+        self.progress_tree.configure(yscrollcommand=ui_theme.auto_hide(
+            scroll, lambda: scroll.pack(side="right", fill="y", before=self.progress_tree)))
+        self.progress_tree.pack(side="left", fill="both", expand=True)
         self.progress_tree.bind("<<TreeviewSelect>>", self._refresh_progress_actions)
-        controls = ttk.Frame(frame)
-        controls.pack(fill="x", padx=5, pady=(0, 4))
-        self._build_progress_actions(controls)
         return frame
 
     def _build_progress_table(self, parent):
         cols = ("file", "progress", "speed", "status")
-        tree = self.ttk.Treeview(parent, columns=cols, show="headings", height=3, selectmode="browse")
+        # The tree column shows a drawn progress bar and the file label; the
+        # hidden "file" value keeps the row data complete for callers.
+        tree = self.ttk.Treeview(parent, columns=cols, displaycolumns=cols[1:], show="tree headings",
+                                 height=3, selectmode="browse")
         for column, title, width in (
+            ("#0", "群组 / 文件", 330),
             ("file", "群组 / 文件", 270),
-            ("progress", "下载进度", 240),
+            ("progress", "下载进度", 190),
             ("speed", "速度", 100),
             ("status", "状态", 100),
         ):
-            tree.heading(column, text=title)
+            tree.heading(column, text=title, anchor="w")
             # Tk redistributes a dragged divider's width into stretchable columns on its right.
-            tree.column(column, width=width, stretch=True)
+            tree.column(column, width=self._px(width), stretch=True)
         return tree
 
     def _build_progress_actions(self, parent):
         self._progress_actions = {}
-        for title, action in (("暂停", "paused"), ("继续", "resume"), ("取消", "cancelled")):
+        for index, (title, action) in enumerate((("暂停", "paused"), ("继续", "resume"),
+                                                 ("取消", "cancelled"))):
             button = self.ttk.Button(
                 parent, text=title, state="disabled",
                 command=lambda op=action: self._control_monitor_file(op),
             )
-            button.pack(side="left", padx=(4, 0))
+            button.pack(side="left", padx=(self._px(6) if index else 0, 0))
             self._progress_actions[action] = button
 
     def _refresh_progress_actions(self, _event=None):
@@ -783,7 +965,9 @@ class _App(LinkDownloadUI):
     def _reserve_log_space(self, progress_frame, toolbar) -> None:
         if not self.main_split.winfo_exists():
             return
-        reserve = progress_frame.winfo_reqheight() + toolbar.winfo_reqheight() + 96
+        # Progress and logs are tabs of one notebook: keep the tab row plus the
+        # progress tab (three rows and its actions) visible.
+        reserve = progress_frame.winfo_reqheight() + toolbar.winfo_reqheight() + self._px(12)
         maximum = max(1, self.main_split.winfo_height() - reserve)
         if self.main_split.sashpos(0) > maximum:
             self.main_split.sashpos(0, maximum)
@@ -804,116 +988,229 @@ class _App(LinkDownloadUI):
             self.main_split.sashpos(0, self._initial_split_position(height, main_height, log_height))
 
     def _active_log_widget(self):
+        downloads = getattr(self, "_downloads_tab", None)
+        if downloads is not None:
+            return self.download_log if self.log_tabs.select() == str(downloads) else self.log
         return self.download_log if self.log_tabs.index("current") == 1 else self.log
 
     def _jump_to_latest_log(self):
         self._active_log_widget().see("end")
 
     def _open_active_log_window(self):
-        if self.log_tabs.index("current") == 1:
+        if self._active_log_widget() is self.download_log:
             self._open_download_window()
         else:
             self._open_log_window()
 
     def _build_monitor_tab(self, parent=None):
         tk, ttk = self.tk, self.ttk
+        p = self._px
         frame = ttk.Frame(self.root if parent is None else parent)
-        controls = ttk.Frame(frame)
-        controls.pack(fill="x", padx=6, pady=4)
-        ttk.Label(controls, text="扫描间隔(分钟)").pack(side="left")
+        # The add/edit form lives in a dialog; its values stay on the app so
+        # selection changes and account switches keep working as before.
         self.monitor_minutes_var = tk.StringVar(value="15")
-        minutes_entry = ttk.Entry(controls, textvariable=self.monitor_minutes_var, width=6)
-        minutes_entry.pack(side="left", padx=5)
-        ttk.Label(controls, text="优先级").pack(side="left", padx=4)
         self.monitor_priority_var = tk.StringVar(value="0")
-        priority_entry = ttk.Entry(controls, textvariable=self.monitor_priority_var, width=5)
-        priority_entry.pack(side="left")
-        ttk.Label(controls, text="每轮数量").pack(side="left", padx=4)
         self.monitor_batch_var = tk.StringVar(value="100")
-        batch_entry = ttk.Entry(controls, textvariable=self.monitor_batch_var, width=7)
-        batch_entry.pack(side="left")
-        ttk.Label(controls, text="方向").pack(side="left", padx=4)
         self.monitor_direction_var = tk.StringVar(value="从新到旧")
-        direction_choice = ttk.Combobox(
-            controls, textvariable=self.monitor_direction_var, state="readonly", width=10,
-            values=("从新到旧", "从旧到新"),
-        )
-        direction_choice.pack(side="left", padx=4)
-        monitor_types = ttk.Frame(frame)
-        monitor_types.pack(fill="x", padx=6, pady=(0, 3))
-        ttk.Label(monitor_types, text="监控方式").pack(side="left")
         self.monitor_mode_var = tk.StringVar(value=MONITOR_MODE_LABELS[SCHEDULED])
-
         self.monitor_comments = tk.BooleanVar(value=False)
-
-        def update_scan_controls(*_):
-            realtime_only = self._monitor_form_mode() == REALTIME and not self.monitor_comments.get()
-            for entry in (minutes_entry, priority_entry, batch_entry):
-                entry.configure(state="disabled" if realtime_only else "normal")
-            direction_choice.configure(state="disabled" if realtime_only else "readonly")
-
-        self.monitor_mode_var.trace_add("write", update_scan_controls)
-        self.monitor_comments.trace_add("write", update_scan_controls)
-        ttk.Combobox(
-            monitor_types, textvariable=self.monitor_mode_var, state="readonly",
-            width=10, values=tuple(MONITOR_MODE_LABELS.values()),
-        ).pack(side="left", padx=(4, 12))
-        ttk.Label(monitor_types, text="下载类型:").pack(side="left")
         self.monitor_type_photo = tk.BooleanVar(value=True)
         self.monitor_type_video = tk.BooleanVar(value=True)
         self.monitor_type_anim = tk.BooleanVar(value=False)
-        ttk.Checkbutton(monitor_types, text="图片", variable=self.monitor_type_photo).pack(side="left", padx=4)
-        ttk.Checkbutton(monitor_types, text="视频", variable=self.monitor_type_video).pack(side="left", padx=4)
-        ttk.Checkbutton(monitor_types, text="GIF", variable=self.monitor_type_anim).pack(side="left", padx=4)
-        ttk.Checkbutton(monitor_types, text="额外下载评论媒体（定时，需普通名额）",
-                        variable=self.monitor_comments).pack(side="left", padx=4)
-        edit_actions = ttk.Frame(frame)
-        edit_actions.pack(fill="x", padx=6, pady=2)
-        ttk.Button(edit_actions, text="添加当前频道", command=self._monitor_add).pack(side="left")
-        ttk.Button(edit_actions, text="更新所选", command=self._monitor_update).pack(side="left", padx=4)
-        ttk.Button(edit_actions, text="删除所选", command=self._monitor_remove).pack(side="left", padx=5)
-        ttk.Button(edit_actions, text="启用/暂停所选", command=self._monitor_toggle).pack(side="left")
-        columns = ("name", "target", "types", "minutes", "priority", "batch_size", "direction", "enabled", "next", "mode")
-        table = ttk.Frame(frame)
-        table.pack(fill="x", padx=6)
-        self.monitor_tree = ttk.Treeview(table, columns=columns, show="headings", height=5)
-        monitor_scroll = ttk.Scrollbar(table, orient="vertical", command=self.monitor_tree.yview)
-        monitor_scroll.grid(row=0, column=1, sticky="ns")
-        monitor_horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.monitor_tree.xview)
-        monitor_horizontal.grid(row=1, column=0, sticky="ew")
-        table.columnconfigure(0, weight=1)
-        self.monitor_tree.configure(yscrollcommand=monitor_scroll.set, xscrollcommand=monitor_horizontal.set)
-        for column, label, width in (
-            ("name", "群组 / 频道名称", 180),
-            ("target", "频道 ID / 用户名", 155),
-            ("types", "下载类型", 125),
-            ("minutes", "间隔(分钟)", 85),
-            ("priority", "优先级", 70),
-            ("batch_size", "每轮数量", 80),
-            ("direction", "扫描方向", 85),
-            ("enabled", "状态", 65),
-            ("next", "下次扫描", 90),
-            ("mode", "监控方式", 80),
-        ):
-            self.monitor_tree.heading(column, text=label)
-            self.monitor_tree.column(column, width=width, minwidth=width)
-        self.monitor_tree.grid(row=0, column=0, sticky="ew")
-        self.monitor_tree.bind("<<TreeviewSelect>>", self._monitor_selection_changed)
+
         actions = ttk.Frame(frame)
-        actions.pack(fill="x", padx=6, pady=4)
-        self.monitor_button = ttk.Button(actions, text="启动当前账号监控", command=self._monitor_start_stop)
+        actions.pack(side="top", fill="x", pady=(0, p(8)))
+        self.monitor_button = ttk.Button(actions, text="启动当前账号监控", style="Accent.TButton",
+                                         command=self._monitor_start_stop)
         self.monitor_button.pack(side="left")
-        ttk.Button(actions, text="取消当前账号下载", command=self._cancel_current_download).pack(side="left", padx=6)
-        ttk.Button(actions, text="下载重试", command=self._open_stopped_downloads).pack(side="left")
-        ttk.Label(actions, text="停止会等文件下完；取消会中断下载并暂停监控", foreground="#555").pack(
-            side="left", padx=10
+        ttk.Button(actions, text="取消当前账号下载", command=self._cancel_current_download).pack(
+            side="left", padx=(p(8), 0))
+        ttk.Button(actions, text="下载重试…", command=self._open_stopped_downloads).pack(
+            side="left", padx=(p(8), 0))
+
+        notes = ttk.Label(
+            frame, style="Muted.TLabel",
+            text="停止会等文件下完；取消会中断下载并暂停监控。"
+                 "实时监听处理新消息及断线补漏，每个实时频道各保留 1 个基础下载位。",
         )
-        ttk.Label(
-            frame, text="实时监听处理新消息及断线补漏；每个账号的每个实时频道各保留 1 个基础下载位。",
-            foreground="#555",
-        ).pack(anchor="w", padx=6)
+        notes.pack(side="bottom", fill="x", pady=(p(8), 0))
+        self._wrap_to_width(notes, frame, margin=p(24))
+        edit = ttk.Frame(frame)
+        edit.pack(side="bottom", fill="x", pady=(p(8), 0))
+        self._monitor_add_button = ttk.Button(edit, text="添加当前频道…",
+                                              command=lambda: self._open_monitor_dialog(editing=False))
+        self._monitor_add_button.pack(side="left")
+        for text, command in (("编辑所选…", lambda: self._open_monitor_dialog(editing=True)),
+                              ("启用 / 暂停", self._monitor_toggle), ("删除", self._monitor_remove)):
+            ttk.Button(edit, text=text, command=command).pack(side="left", padx=(p(8), 0))
+        self._monitor_add_hint = ttk.Label(edit, text="展开左侧频道列表后才能添加",
+                                           style="Muted.TLabel")
+
+        columns = ("name", "target", "types", "minutes", "priority", "batch_size", "direction",
+                   "enabled", "next", "mode")
+        table = ttk.Frame(frame)
+        table.pack(side="top", fill="both", expand=True)
+        self.monitor_tree = ttk.Treeview(
+            table, columns=columns, show="headings", height=5,
+            displaycolumns=("name", "mode", "types", "minutes", "direction", "enabled", "next"),
+        )
+        monitor_scroll = ttk.Scrollbar(table, orient="vertical", command=self.monitor_tree.yview)
+        monitor_horizontal = ttk.Scrollbar(table, orient="horizontal",
+                                           command=self.monitor_tree.xview)
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.monitor_tree.configure(
+            yscrollcommand=ui_theme.auto_hide(
+                monitor_scroll, lambda: monitor_scroll.grid(row=0, column=1, sticky="ns"),
+                monitor_scroll.grid_remove),
+            xscrollcommand=ui_theme.auto_hide(
+                monitor_horizontal, lambda: monitor_horizontal.grid(row=1, column=0, sticky="ew"),
+                monitor_horizontal.grid_remove),
+        )
+        for column, label, width, stretch in (
+            ("name", "群组 / 频道", 190, True),
+            ("target", "频道 ID / 用户名", 150, False),
+            ("types", "下载类型", 120, False),
+            ("minutes", "间隔(分)", 64, False),
+            ("priority", "优先级", 60, False),
+            ("batch_size", "每轮数量", 72, False),
+            ("direction", "方向", 60, False),
+            ("enabled", "状态", 76, False),
+            ("next", "下次扫描", 80, False),
+            ("mode", "方式", 72, False),
+        ):
+            self.monitor_tree.heading(column, text=label, anchor="w")
+            self.monitor_tree.column(column, width=p(width),
+                                     minwidth=p(140 if stretch else min(width, 60)),
+                                     anchor="w", stretch=stretch)
+        self.monitor_tree.grid(row=0, column=0, sticky="nsew")
+        self.monitor_tree.bind("<<TreeviewSelect>>", self._monitor_selection_changed)
+        self.monitor_tree.bind("<Double-1>", lambda event: (
+            self._open_monitor_dialog(editing=True)
+            if self.monitor_tree.identify_region(event.x, event.y) == "cell" else None))
         self._monitor_refresh()
         return frame
+
+    def _open_monitor_dialog(self, *, editing: bool):
+        """Add the selected channel, or edit the selected monitor row, in a dialog."""
+        tk, ttk = self.tk, self.ttk
+        p = self._px
+        if editing:
+            index = self._monitor_selected_index()
+            visible = self._visible_monitors()
+            if index is None or index >= len(visible):
+                self.messagebox.showwarning("监控", "请先在监控列表中选一个频道")
+                return None
+            item = visible[index]
+            self._monitor_selection_changed()
+            title, subtitle = item.get("name") or "（待获取）", str(item["target"])
+        else:
+            if self._channel_list_hidden():
+                return None
+            target = self._selected_target()
+            if not target:
+                self.messagebox.showwarning("监控", "请先选择或输入频道")
+                return None
+            title, subtitle = target, "手动输入"
+            selected = self.tree.selection()
+            if selected:
+                values = self.tree.item(selected[0], "values")
+                if values and str(values[0]) == target and len(values) > 2:
+                    title, subtitle = str(values[2]), f"{values[1]} · {target}"
+        variables = (self.monitor_minutes_var, self.monitor_priority_var, self.monitor_batch_var,
+                     self.monitor_direction_var, self.monitor_mode_var, self.monitor_comments,
+                     self.monitor_type_photo, self.monitor_type_video, self.monitor_type_anim)
+        saved_values = [variable.get() for variable in variables]
+
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("编辑监控频道" if editing else "添加监控频道")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ui_theme.dialog_frame(win)
+        ttk.Label(body, text=title, style="Section.TLabel").grid(row=0, column=0, columnspan=4,
+                                                                 sticky="w")
+        ttk.Label(body, text=subtitle, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(0, p(12)))
+
+        def field(row, column, label, widget):
+            ttk.Label(body, text=label).grid(row=row, column=column, sticky="w", pady=p(5))
+            widget.grid(row=row, column=column + 1, sticky="w", padx=(p(10), p(24)), pady=p(5))
+
+        mode = ttk.Combobox(body, textvariable=self.monitor_mode_var, state="readonly", width=10,
+                            values=tuple(MONITOR_MODE_LABELS.values()))
+        field(2, 0, "监控方式", mode)
+        direction = ttk.Combobox(body, textvariable=self.monitor_direction_var, state="readonly",
+                                 width=10, values=("从新到旧", "从旧到新"))
+        field(2, 2, "扫描方向", direction)
+        minutes = ttk.Entry(body, textvariable=self.monitor_minutes_var, width=12)
+        field(3, 0, "扫描间隔（分钟）", minutes)
+        batch = ttk.Entry(body, textvariable=self.monitor_batch_var, width=12)
+        field(3, 2, "每轮数量", batch)
+        priority = ttk.Entry(body, textvariable=self.monitor_priority_var, width=12)
+        field(4, 0, "优先级", priority)
+        group = ttk.LabelFrame(body, text="下载内容", padding=(p(12), p(6)))
+        group.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(p(8), 0))
+        kinds = ttk.Frame(group)
+        kinds.pack(anchor="w")
+        for text, variable in (("图片", self.monitor_type_photo), ("视频", self.monitor_type_video),
+                               ("GIF", self.monitor_type_anim)):
+            ttk.Checkbutton(kinds, text=text, variable=variable).pack(side="left", padx=(0, p(14)))
+        ttk.Checkbutton(group, text="额外下载评论媒体（定时，需要普通名额）",
+                        variable=self.monitor_comments).pack(anchor="w", pady=(p(4), 0))
+        realtime_hint = ttk.Label(body, style="Muted.TLabel", wraplength=p(420),
+                                  text="实时监听在新消息到达时下载；只有同时下载评论媒体时，"
+                                       "才会用到扫描间隔、每轮数量和优先级。")
+        ttk.Separator(body).grid(row=7, column=0, columnspan=4, sticky="ew", pady=p(14))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=8, column=0, columnspan=4, sticky="e")
+
+        def update_scan_controls(*_):
+            if not win.winfo_exists():
+                return
+            realtime = self._monitor_form_mode() == REALTIME
+            realtime_only = realtime and not self.monitor_comments.get()
+            for entry in (minutes, priority, batch):
+                entry.configure(state="disabled" if realtime_only else "normal")
+            direction.configure(state="disabled" if realtime_only else "readonly")
+            if realtime:
+                realtime_hint.grid(row=6, column=0, columnspan=4, sticky="w", pady=(p(8), 0))
+            else:
+                realtime_hint.grid_remove()
+
+        traces = [(variable, variable.trace_add("write", update_scan_controls))
+                  for variable in (self.monitor_mode_var, self.monitor_comments)]
+
+        def close(restore: bool):
+            for variable, trace in traces:
+                try:
+                    variable.trace_remove("write", trace)
+                except tk.TclError:
+                    pass
+            if restore:
+                for variable, value in zip(variables, saved_values):
+                    variable.set(value)
+            win.destroy()
+
+        def save(_event=None):
+            if self._closing:
+                return
+            saved = self._monitor_update() if editing else self._monitor_add()
+            if saved:
+                close(restore=False)
+
+        ttk.Button(buttons, text="取消", command=lambda: close(restore=True)).pack(side="right")
+        ui_theme.primary_button(buttons, "保存", command=save).pack(side="right", padx=(0, p(8)))
+        win.bind("<Return>", save)
+        win.bind("<Escape>", lambda _event: close(restore=True))
+        win.protocol("WM_DELETE_WINDOW", lambda: close(restore=True))
+        update_scan_controls()
+        ui_theme.center_over(win, self.root)
+        win.deiconify()
+        ui_theme.grab_when_visible(win)
+        mode.focus_set()
+        self._monitor_dialog = win
+        return win
 
     def _monitor_file_key(self, progress_key):
         owner = progress_owner(progress_key, getattr(self, "_extra_runtimes", {}))
@@ -1024,18 +1321,22 @@ class _App(LinkDownloadUI):
         win = self.tk.Toplevel(self.root)
         win.title("下载重试")
         win.transient(self.root)
-        frame = self.ttk.Frame(win, padding=8)
+        frame = self.ttk.Frame(win, padding=self._px(12))
         frame.pack(fill="both", expand=True)
+        self.ttk.Label(frame, text="这些文件已停止自动重试。选中一个后可重新排队下载。",
+                       style="Muted.TLabel").pack(side="top", anchor="w", pady=(0, self._px(8)))
+        actions = self.ttk.Frame(frame)
+        actions.pack(side="bottom", fill="x", pady=(self._px(10), 0))
         tree = self.ttk.Treeview(frame, columns=("channel", "id", "file", "state"),
                                  show="headings", height=8, selectmode="browse")
         for name, title, width in (("channel", "群组 / 频道", 220), ("id", "消息 ID", 90),
                                    ("file", "文件名", 160), ("state", "状态", 165)):
-            tree.heading(name, text=title)
-            tree.column(name, width=width)
+            tree.heading(name, text=title, anchor="w")
+            tree.column(name, width=self._px(width))
         scrollbar = self.ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
+        tree.configure(yscrollcommand=ui_theme.auto_hide(
+            scrollbar, lambda: scrollbar.pack(side="right", fill="y", before=tree)))
         tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
         for index, item in enumerate(rows):
             key = item.peer_id, item.message_id
             reason = holds.get(key)
@@ -1067,7 +1368,8 @@ class _App(LinkDownloadUI):
                 self._wake_file_control()
                 self._log(f"[下载重试] {item.title}/{item.message_id} 已重新排队，等待可用的监控账号。\n")
 
-        self.ttk.Button(win, text="继续 / 重试所选", command=retry_selected).pack(pady=(0, 8))
+        self.ttk.Button(actions, text="继续 / 重试所选", style="Accent.TButton",
+                        command=retry_selected).pack(side="right")
         self._show_centered_settings(win)
 
     def _monitor_refresh(self):
@@ -1195,6 +1497,7 @@ class _App(LinkDownloadUI):
         self.monitor_tree.selection_remove(self.monitor_tree.selection())
         self._visible_monitor_next()[target] = time.time()
         self._monitor_refresh()
+        return True
 
     def _monitor_selected_index(self):
         selected = self.monitor_tree.selection()
@@ -1242,6 +1545,7 @@ class _App(LinkDownloadUI):
             self._monitor_totals.pop(target, None)
         self._visible_monitor_next()[target] = time.time()
         self._monitor_refresh()
+        return True
 
     @staticmethod
     def _monitor_types_label(raw: str) -> str:
@@ -1342,10 +1646,11 @@ class _App(LinkDownloadUI):
             else bool(getattr(runtime, "monitoring_draining", False))
         )
         if draining:
-            button.configure(text="正在停止监控…", state="disabled")
+            button.configure(text="正在停止监控…", state="disabled", style="TButton")
         else:
-            text = "停止当前账号监控" if self._visible_monitor_running() else "启动当前账号监控"
-            button.configure(text=text, state="normal")
+            running = self._visible_monitor_running()
+            button.configure(text="停止当前账号监控" if running else "启动当前账号监控", state="normal",
+                             style="TButton" if running else "Accent.TButton")
 
     def _request_primary_download_stop(self) -> None:
         self._monitor_download_stop.set()
@@ -2460,34 +2765,49 @@ class _App(LinkDownloadUI):
 
     def _build_gallery_tab(self, parent=None):
         tk, ttk = self.tk, self.ttk
-        pad = {"padx": 4, "pady": 4}
+        p = self._px
         frame = ttk.Frame(self.root if parent is None else parent)
 
         ctrl = ttk.Frame(frame)
-        ctrl.pack(fill="x", **pad)
+        ctrl.pack(side="top", fill="x")
         ttk.Label(ctrl, text="加载数量").pack(side="left")
-        ttk.Entry(ctrl, textvariable=self.g_limit, width=6).pack(side="left", padx=4)
+        ttk.Entry(ctrl, textvariable=self.g_limit, width=6).pack(side="left", padx=p(8))
         self.load_gallery_btn = ttk.Button(ctrl, text="加载媒体", command=self.on_load_gallery)
-        self.load_gallery_btn.pack(side="left", padx=4)
-        ttk.Button(ctrl, text="全选", command=lambda: self._gallery_set_all(True)).pack(side="left")
-        ttk.Button(ctrl, text="全不选", command=lambda: self._gallery_set_all(False)).pack(side="left", padx=4)
-        self.save_sel_btn = ttk.Button(ctrl, text="保存所选", command=self.on_save_selected)
+        self.load_gallery_btn.pack(side="left")
+        ttk.Button(ctrl, text="全选", command=lambda: self._gallery_set_all(True)).pack(
+            side="left", padx=(p(16), 0))
+        ttk.Button(ctrl, text="全不选", command=lambda: self._gallery_set_all(False)).pack(
+            side="left", padx=(p(8), 0))
+        self.save_sel_btn = ttk.Button(ctrl, text="保存所选", style="Accent.TButton",
+                                       command=self.on_save_selected)
         self.save_sel_btn.pack(side="right")
-        ttk.Label(ctrl, text="(用上面『下载类型』筛选图片/视频)", foreground="#777").pack(side="right", padx=8)
+
+        types = ttk.Frame(frame)
+        types.pack(side="top", fill="x", pady=(p(8), 0))
+        ttk.Label(types, text="媒体类型").pack(side="left", padx=(0, p(10)))
+        for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
+            ttk.Checkbutton(types, text=label, variable=variable).pack(side="left", padx=(0, p(12)))
+        ttk.Label(types, text="与「批量下载」「按链接下载」共用", style="Muted.TLabel").pack(side="left")
 
         wrap = ttk.Frame(frame)
-        wrap.pack(fill="both", expand=True, **pad)
-        self.gallery_canvas = tk.Canvas(wrap, height=160, background="#f5f5f5", highlightthickness=0)
+        wrap.pack(side="top", fill="both", expand=True, pady=(p(8), 0))
+        self.gallery_canvas = tk.Canvas(
+            wrap, height=p(160), background=ui_theme.PANEL, highlightthickness=1,
+            highlightbackground=ui_theme.BORDER, highlightcolor=ui_theme.BORDER,
+        )
         vbar = ttk.Scrollbar(wrap, orient="vertical", command=self.gallery_canvas.yview)
-        self.gallery_canvas.configure(yscrollcommand=vbar.set)
+        self.gallery_canvas.configure(yscrollcommand=ui_theme.auto_hide(
+            vbar, lambda: vbar.pack(side="right", fill="y", padx=(p(2), 0),
+                                    before=self.gallery_canvas)))
         self.gallery_canvas.pack(side="left", fill="both", expand=True)
-        vbar.pack(side="left", fill="y")
-        self.gallery_inner = ttk.Frame(self.gallery_canvas)
+        self.gallery_inner = ttk.Frame(self.gallery_canvas, style="Card.TFrame", padding=p(6))
         self.gallery_canvas.create_window((0, 0), window=self.gallery_inner, anchor="nw")
         self.gallery_inner.bind(
             "<Configure>",
             lambda e: self.gallery_canvas.configure(scrollregion=self.gallery_canvas.bbox("all")),
         )
+        self.gallery_canvas.bind("<Configure>", lambda _event: self._layout_gallery(), add="+")
+        self._populate_gallery([])
         return frame
 
     def _make_thumb_image(self, thumb: bytes | None):
@@ -2513,25 +2833,50 @@ class _App(LinkDownloadUI):
             child.destroy()
         self.gallery_cells = []
         self._thumb_refs = []
+        self._gallery_widgets = []
+        self._gallery_columns = None
         tk, ttk = self.tk, self.ttk
-        columns = 4
-        for index, item in enumerate(items):
-            row, col = divmod(index, columns)
-            cell = ttk.Frame(self.gallery_inner, relief="groove", borderwidth=1)
-            cell.grid(row=row, column=col, padx=4, pady=4, sticky="n")
+        p = self._px
+        for item in items:
+            cell = ttk.Frame(self.gallery_inner, style="Cell.TFrame", padding=p(6))
             image = self._make_thumb_image(item.thumb)
             if image is not None:
                 self._thumb_refs.append(image)
-                thumb_label = ttk.Label(cell, image=image)
+                thumb_label = ttk.Label(cell, image=image, style="Card.TLabel")
             else:
-                thumb_label = ttk.Label(cell, text=f"[{item.kind}]", width=16, anchor="center")
-            thumb_label.pack(padx=2, pady=2)
+                thumb_label = ttk.Label(cell, text=f"[{item.kind}]", width=16, anchor="center",
+                                        style="Card.TLabel")
+            thumb_label.pack()
             var = tk.BooleanVar(value=False)
             caption = f"{item.kind}  #{item.id}"
-            ttk.Checkbutton(cell, text=caption, variable=var).pack()
+            ttk.Checkbutton(cell, text=caption, variable=var, style="Card.TCheckbutton").pack(
+                pady=(p(4), 0))
             self.gallery_cells.append((var, item))
+            self._gallery_widgets.append(cell)
         if not items:
-            ttk.Label(self.gallery_inner, text="没有找到媒体。", foreground="#777").grid(row=0, column=0, padx=8, pady=8)
+            ttk.Label(self.gallery_inner, style="Card.TLabel", foreground=ui_theme.MUTED,
+                      text="还没有媒体。选好左侧频道后点「加载媒体」预览图片和视频。").grid(
+                row=0, column=0, padx=p(8), pady=p(8))
+        self._layout_gallery()
+
+    def _layout_gallery(self) -> None:
+        """Fill the available width with thumbnail cells, reflowing on resize."""
+        widgets = getattr(self, "_gallery_widgets", None)
+        if not widgets:
+            return
+        p = self._px
+        canvas_width = self.gallery_canvas.winfo_width()
+        if canvas_width <= 1:
+            columns = 4
+        else:
+            cell_width = max(widget.winfo_reqwidth() for widget in widgets) + 2 * p(4)
+            columns = max(1, (canvas_width - 2 * p(6)) // max(1, cell_width))
+        if columns == getattr(self, "_gallery_columns", None):
+            return
+        self._gallery_columns = columns
+        for index, widget in enumerate(widgets):
+            row, column = divmod(index, columns)
+            widget.grid(row=row, column=column, padx=p(4), pady=p(4), sticky="n")
 
     def _pin_manual_action(self):
         account = self._selected_view_account()
@@ -2651,7 +2996,7 @@ class _App(LinkDownloadUI):
             self._clear_manual_gallery()
 
     def on_load_gallery(self) -> None:
-        if self._task_running(self.load_gallery_btn):
+        if self._task_running(self.load_gallery_btn) or self._channel_list_hidden():
             return
         job = self._pin_manual_action()
         if job is None:
@@ -2718,21 +3063,22 @@ class _App(LinkDownloadUI):
 
     def _build_download_tab(self, parent=None):
         ttk = self.ttk
-        pad = {"padx": 6, "pady": 4}
+        p = self._px
         frame = ttk.Frame(self.root if parent is None else parent)
+        ttk.Label(frame, text="把左侧选中的频道按条件下载一次。自动任务请使用「多频道监控」。",
+                  style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, p(10)))
+        ttk.Label(frame, text="媒体类型").grid(row=1, column=0, sticky="w", pady=p(4))
         types = ttk.Frame(frame)
-        types.grid(row=0, column=0, columnspan=4, sticky="w", **pad)
-        ttk.Label(types, text="下载类型:").pack(side="left")
-        ttk.Checkbutton(types, text="图片", variable=self.type_photo).pack(side="left")
-        ttk.Checkbutton(types, text="视频", variable=self.type_video).pack(side="left")
-        ttk.Checkbutton(types, text="GIF", variable=self.type_anim).pack(side="left")
-        ttk.Label(frame, text="数量上限(可空)").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(frame, textvariable=self.dl_limit, width=10).grid(row=1, column=1, sticky="w", **pad)
-        self.download_btn = ttk.Button(frame, text="下载所选", command=self.on_download)
-        self.download_btn.grid(row=1, column=3, sticky="e", **pad)
-        ttk.Label(
-            frame, text="手动下载一次。自动任务请使用「多频道监控」。", foreground="#555",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", **pad)
+        types.grid(row=1, column=1, columnspan=2, sticky="w", padx=(p(10), 0), pady=p(4))
+        for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
+            ttk.Checkbutton(types, text=label, variable=variable).pack(side="left", padx=(0, p(12)))
+        ttk.Label(frame, text="数量上限").grid(row=2, column=0, sticky="w", pady=p(4))
+        ttk.Entry(frame, textvariable=self.dl_limit, width=10).grid(
+            row=2, column=1, sticky="w", padx=(p(10), p(8)), pady=p(4))
+        ttk.Label(frame, text="留空 = 不限", style="Faint.TLabel").grid(row=2, column=2, sticky="w")
+        self.download_btn = ttk.Button(frame, text="下载所选", style="Accent.TButton",
+                                       command=self.on_download)
+        self.download_btn.grid(row=3, column=0, columnspan=3, sticky="w", pady=(p(12), 0))
         frame.columnconfigure(2, weight=1)
         return frame
 
@@ -2805,69 +3151,77 @@ class _App(LinkDownloadUI):
 
     def _build_download_settings_tab(self, parent=None):
         ttk = self.ttk
-        pad = {"padx": 6, "pady": 4}
+        p = self._px
         frame = ttk.Frame(self.root if parent is None else parent)
-        ttk.Label(frame, text="并发、限速和内核设置只应用于当前账号。", foreground="#555").grid(
-            row=0, column=0, columnspan=4, sticky="w", **pad
+        ttk.Label(frame, text="并发、限速和内核设置只应用于当前账号。", style="Muted.TLabel").grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, p(8))
         )
         self._tdln_incompatible_widgets = []
-        for row, col, title, var in (
-            (1, 0, "文件并发数 (1–8)", self.media_concurrency_var),
-            (1, 2, "失败重试 (0–5)", self.media_retries_var),
-            (2, 0, "单文件分块并发 (1–8)", self.chunk_concurrency_var),
-            (2, 2, "监控总限速 (KiB/s，0=不限)", self.media_speed_kib_var),
-            (3, 0, "实时额外槽位 (0–8)", self.realtime_extra_slots_var),
+        for row, col, title, hint, var in (
+            (1, 0, "文件并发数", "1–8", self.media_concurrency_var),
+            (1, 3, "失败重试", "0–5", self.media_retries_var),
+            (2, 0, "单文件分块并发", "1–8", self.chunk_concurrency_var),
+            (2, 3, "监控总限速 (KiB/s)", "0 = 不限", self.media_speed_kib_var),
+            (3, 0, "实时额外槽位", "0–8", self.realtime_extra_slots_var),
         ):
-            ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", **pad)
-            entry = ttk.Entry(frame, textvariable=var, width=10)
-            entry.grid(row=row, column=col + 1, sticky="w", **pad)
+            ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", pady=p(4))
+            entry = ttk.Entry(frame, textvariable=var, width=8)
+            entry.grid(row=row, column=col + 1, sticky="w", padx=(p(10), p(6)), pady=p(4))
+            ttk.Label(frame, text=hint, style="Faint.TLabel").grid(
+                row=row, column=col + 2, sticky="w", padx=(0, p(28)))
             if var is self.media_speed_kib_var:
                 self._tdln_incompatible_widgets.append(entry)
+        throttle_row = ttk.Frame(frame)
+        throttle_row.grid(row=4, column=0, columnspan=6, sticky="w", pady=(p(8), p(2)))
         auto = ttk.Checkbutton(
-            frame, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
+            throttle_row, text="Telegram 限流时自动降速降流", variable=self.monitor_auto_throttle_var,
         )
-        auto.grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        auto.pack(side="left")
         self._tdln_incompatible_widgets.append(auto)
-        ttk.Label(frame, text="仅用于定时 / 实时监控下载", foreground="#555").grid(
-            row=4, column=2, columnspan=2, sticky="w", **pad
-        )
-        ttk.Button(
-            frame, text="应用并保存", command=self._apply_media_settings,
-        ).grid(row=5, column=3, sticky="e", **pad)
-        ttk.Label(
-            frame, text="保存后监控下载逐步使用新设置；已开始的手动任务不受影响。",
-            foreground="#555",
-        ).grid(row=5, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Button(frame, text="tdln 内核设置…", command=self._open_tdln_settings).grid(
-            row=6, column=0, columnspan=2, sticky="w", **pad,
-        )
-        self._tdln_status = ttk.Label(frame, foreground="#555", wraplength=440)
-        self._tdln_status.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="跳过链接预览媒体", variable=self.skip_link_previews_var,
-                        command=self._save_link_preview_filter).grid(row=7, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Label(frame, text="所有账号、所有下载入口；勾选后立即保存。", foreground="#555").grid(
-            row=7, column=2, columnspan=2, sticky="w", **pad)
-        frame.columnconfigure(0, weight=1, uniform="settings_labels")
-        frame.columnconfigure(2, weight=1, uniform="settings_labels")
+        ttk.Label(throttle_row, text="仅用于定时 / 实时监控下载", style="Faint.TLabel").pack(
+            side="left", padx=(p(10), 0))
+        preview_row = ttk.Frame(frame)
+        preview_row.grid(row=5, column=0, columnspan=6, sticky="w", pady=p(2))
+        ttk.Checkbutton(preview_row, text="跳过链接预览媒体", variable=self.skip_link_previews_var,
+                        command=self._save_link_preview_filter).pack(side="left")
+        ttk.Label(preview_row, text="所有账号、所有下载入口；勾选后立即保存", style="Faint.TLabel").pack(
+            side="left", padx=(p(10), 0))
+        actions = ttk.Frame(frame)
+        actions.grid(row=6, column=0, columnspan=6, sticky="w", pady=(p(12), 0))
+        ttk.Button(actions, text="应用并保存", style="Accent.TButton",
+                   command=self._apply_media_settings).pack(side="left")
+        ttk.Label(actions, text="保存后监控下载逐步使用新设置；已开始的手动任务不受影响。",
+                  style="Muted.TLabel").pack(side="left", padx=(p(12), 0))
+        tdln = ttk.Frame(frame)
+        tdln.grid(row=7, column=0, columnspan=6, sticky="ew", pady=(p(8), 0))
+        ttk.Button(tdln, text="tdln 内核设置…", command=self._open_tdln_settings).pack(side="left")
+        self._tdln_status = ttk.Label(tdln, style="Muted.TLabel", wraplength=p(440))
+        self._tdln_status.pack(side="left", padx=(p(12), 0), fill="x", expand=True)
+        self._wrap_to_width(self._tdln_status, frame, margin=p(200))
+        frame.columnconfigure(5, weight=1)
         return frame
 
     def _build_parse_tab(self, parent=None):
         ttk = self.ttk
-        pad = {"padx": 6, "pady": 4}
+        p = self._px
         frame = ttk.Frame(self.root if parent is None else parent)
-        ttk.Label(frame, text="扫描消息里的链接:保留链接、下预览、直链、磁力/种子", foreground="#555").grid(
-            row=0, column=0, columnspan=4, sticky="w", **pad
-        )
-        ttk.Label(frame, text="数量上限(可空)").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(frame, textvariable=self.p_limit, width=10).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="解析时不另存带链接消息的媒体", variable=self.p_no_previews).grid(
-            row=2, column=0, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="只存清单", variable=self.p_catalog_only).grid(row=2, column=1, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="不下磁力/种子", variable=self.p_no_bt).grid(row=2, column=2, sticky="w", **pad)
-        ttk.Checkbutton(frame, text="试运行", variable=self.p_dry).grid(row=2, column=3, sticky="w", **pad)
-        self.parse_btn = ttk.Button(frame, text="解析所选", command=self.on_parse)
-        self.parse_btn.grid(row=3, column=3, sticky="e", **pad)
-        frame.columnconfigure(2, weight=1)
+        ttk.Label(frame, text="扫描消息里的链接：保留链接、下载预览、直链、磁力 / 种子。",
+                  style="Muted.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, p(10)))
+        ttk.Label(frame, text="数量上限").grid(row=1, column=0, sticky="w", pady=p(4))
+        ttk.Entry(frame, textvariable=self.p_limit, width=10).grid(
+            row=1, column=1, sticky="w", padx=(p(10), p(8)), pady=p(4))
+        ttk.Label(frame, text="留空 = 不限", style="Faint.TLabel").grid(row=1, column=2, sticky="w")
+        options = ttk.Frame(frame)
+        options.grid(row=2, column=0, columnspan=4, sticky="w", pady=(p(6), 0))
+        for index, (text, variable) in enumerate((
+            ("解析时不另存带链接消息的媒体", self.p_no_previews), ("只存清单", self.p_catalog_only),
+            ("不下磁力 / 种子", self.p_no_bt), ("试运行", self.p_dry),
+        )):
+            ttk.Checkbutton(options, text=text, variable=variable).grid(
+                row=index // 2, column=index % 2, sticky="w", padx=(0, p(24)), pady=p(2))
+        self.parse_btn = ttk.Button(frame, text="解析所选", style="Accent.TButton", command=self.on_parse)
+        self.parse_btn.grid(row=3, column=0, columnspan=4, sticky="w", pady=(p(12), 0))
+        frame.columnconfigure(3, weight=1)
         return frame
 
     # ---------- helpers ----------
@@ -3008,7 +3362,8 @@ class _App(LinkDownloadUI):
         setup = getattr(self, "_setup_frame", None)
         if setup is not None:
             if account_id == DEFAULT_ACCOUNT:
-                setup.pack(before=self._login_frame, fill="x", padx=6, pady=4)
+                setup.pack(before=self._login_frame, **getattr(
+                    self, "_setup_pack", {"fill": "x", "padx": 6, "pady": 4}))
             else:
                 setup.pack_forget()
         for name, var in (
@@ -3299,8 +3654,6 @@ class _App(LinkDownloadUI):
             total = entry["total"]
             done = entry["done"]
             ratio = min(1.0, done / total) if total else 0
-            cells = int(ratio * 10)
-            bar = "━" * cells + "─" * (10 - cells)
             portion = format_transfer_size(done)
             if total:
                 portion += f" / {format_transfer_size(total)}  {ratio:.0%}"
@@ -3309,11 +3662,24 @@ class _App(LinkDownloadUI):
                 or (display_status == TDLN_DOWNLOADING and entry.get("reported_speed"))
             )
             speed = format_transfer_rate(entry["speed"]) if fresh_speed else "—"
-            values = (entry["label"], f"{bar} {portion}", speed, display_status)
+            values = (entry["label"], portion, speed, display_status)
+            row = {"values": values}
+            theme = getattr(self, "_ui", None)
+            if theme is not None:
+                # The tree column shows a drawn bar beside the file label.
+                row["text"] = entry["label"]
+                image = ui_theme.progress_image(
+                    theme, ratio,
+                    "done" if display_status == "完成" else
+                    "active" if display_status not in _TERMINAL_PROGRESS and display_status != "已暂停"
+                    else "idle",
+                )
+                if image is not None:
+                    row["image"] = image
             if self.progress_tree.exists(key):
-                self.progress_tree.item(key, values=values)
+                self.progress_tree.item(key, **row)
             else:
-                self.progress_tree.insert("", "end", iid=key, values=values)
+                self.progress_tree.insert("", "end", iid=key, **row)
             if display_status == "已暂停":
                 paused.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
@@ -3385,10 +3751,13 @@ class _App(LinkDownloadUI):
             return
         win = self.tk.Toplevel(self.root)
         win.title("Telegram 下载器 - 实时日志")
-        win.geometry("850x480")
-        view = self.scrolledtext.ScrolledText(win, wrap="word", state="normal")
-        view.pack(fill="both", expand=True, padx=8, pady=8)
-        self.ttk.Button(win, text="跳转最新", command=lambda: view.see("end")).pack(anchor="e", padx=8, pady=4)
+        win.geometry(f"{self._px(850)}x{self._px(480)}")
+        body = self.ttk.Frame(win, padding=self._px(10))
+        body.pack(fill="both", expand=True)
+        self.ttk.Button(body, text="跳转最新", command=lambda: view.see("end")).pack(
+            side="bottom", anchor="e", pady=(self._px(8), 0))
+        view = self.scrolledtext.ScrolledText(body, wrap="word", state="normal")
+        view.pack(fill="both", expand=True)
         view.insert("1.0", self.log.get("1.0", "end-1c"))
         view.see("end")
         view.configure(state="disabled")
@@ -3408,10 +3777,13 @@ class _App(LinkDownloadUI):
             return
         win = self.tk.Toplevel(self.root)
         win.title("Telegram 下载器 - 下载记录")
-        win.geometry("850x480")
-        view = self.scrolledtext.ScrolledText(win, wrap="word", state="normal")
-        view.pack(fill="both", expand=True, padx=8, pady=8)
-        self.ttk.Button(win, text="跳转最新", command=lambda: view.see("end")).pack(anchor="e", padx=8, pady=4)
+        win.geometry(f"{self._px(850)}x{self._px(480)}")
+        body = self.ttk.Frame(win, padding=self._px(10))
+        body.pack(fill="both", expand=True)
+        self.ttk.Button(body, text="跳转最新", command=lambda: view.see("end")).pack(
+            side="bottom", anchor="e", pady=(self._px(8), 0))
+        view = self.scrolledtext.ScrolledText(body, wrap="word", state="normal")
+        view.pack(fill="both", expand=True)
         view.insert("1.0", self.download_log.get("1.0", "end-1c"))
         view.see("end")
         view.configure(state="disabled")
@@ -3462,6 +3834,9 @@ class _App(LinkDownloadUI):
         self.status_var.set(status)
         if (label := getattr(self, "_account_status_label", None)) is not None:
             label.configure(foreground=color)
+        if (button := getattr(self, "login_btn", None)) is not None and hasattr(button, "configure"):
+            logged_in = status.startswith(("已登录", "已连接"))
+            button.configure(style="TButton" if logged_in else "Accent.TButton")
 
     def _set_status(self, text: str) -> None:
         def apply():
@@ -3499,11 +3874,11 @@ class _App(LinkDownloadUI):
         win.title("Telegram")
         win.transient(self.root)
         win.resizable(False, False)
-        body = self.ttk.Frame(win, padding=14)
+        body = self.ttk.Frame(win, padding=(self._px(18), self._px(14)))
         body.pack(fill="both", expand=True)
-        self.ttk.Label(body, text=prompt, wraplength=420).pack(anchor="w", pady=(0, 8))
+        self.ttk.Label(body, text=prompt, wraplength=self._px(420)).pack(anchor="w", pady=(0, self._px(8)))
         entry = self.ttk.Entry(body, show="*" if secret else "", width=36)
-        entry.pack(fill="x", pady=(0, 8))
+        entry.pack(fill="x", pady=(0, self._px(14)))
         buttons = self.ttk.Frame(body)
         buttons.pack(anchor="e")
 
@@ -3516,8 +3891,9 @@ class _App(LinkDownloadUI):
             entry.delete(0, "end")
             submit(None)
 
-        self.ttk.Button(buttons, text="取消", command=cancel).pack(side="left", padx=4)
-        self.ttk.Button(buttons, text="确定", command=accept).pack(side="left")
+        self.ttk.Button(buttons, text="确定", command=accept, style="Accent.TButton").pack(
+            side="left", padx=(0, self._px(8)))
+        self.ttk.Button(buttons, text="取消", command=cancel).pack(side="left")
         win.bind("<Return>", accept)
         win.bind("<Escape>", cancel)
         win.protocol("WM_DELETE_WINDOW", cancel)
@@ -4005,6 +4381,7 @@ class _App(LinkDownloadUI):
             if iid == chosen:
                 self.tree.selection_set(iid)
         self.dialog_search_count.set(f"{len(visible)} / {len(rows)}")
+        self._update_tree_empty_hint(len(rows), len(visible))
 
     def _types_string(self) -> str:
         return ",".join(
@@ -4020,6 +4397,8 @@ class _App(LinkDownloadUI):
     def on_download(self) -> None:
         if self._manual_transfer_busy():
             self._manual_busy_notice()
+            return
+        if self._channel_list_hidden():
             return
         job = self._pin_manual_action()
         if job is None:
@@ -4089,6 +4468,8 @@ class _App(LinkDownloadUI):
     def on_parse(self) -> None:
         if self._task_running(self.parse_btn):
             self._restore_task_button(self.parse_btn)
+            return
+        if self._channel_list_hidden():
             return
         job = self._pin_manual_action()
         if job is None:
@@ -4171,7 +4552,9 @@ class _App(LinkDownloadUI):
         win.withdraw()
         win.title(f"账号设置：{account_identity.label(settings_account_id)}")
         win.transient(self.root)
-        pad = {"padx": 8, "pady": 6}
+        body = ttk.Frame(win, padding=(self._px(18), self._px(14)))
+        body.pack(fill="both", expand=True)
+        pad = {"padx": self._px(8), "pady": self._px(4)}
         path = self._account_registry.env_path(settings_account_id)
         original = read_env_values(path)
         tdln_locked = tdln_controls_locked(original)
@@ -4189,22 +4572,22 @@ class _App(LinkDownloadUI):
         draft = {key: tk.StringVar(master=win, value=original[key])
                  for key, _label, _main_var, _secret in fields}
         remark = tk.StringVar(master=win, value=account.name)
-        ttk.Label(win, text="本地备注（可留空）").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Entry(win, textvariable=remark, width=43).grid(row=0, column=1, sticky="we", **pad)
+        ttk.Label(body, text="本地备注（可留空）").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=remark, width=43).grid(row=0, column=1, sticky="we", **pad)
         for row, (key, label, _main_var, secret) in enumerate(fields, start=1):
-            ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
-            entry = ttk.Entry(win, textvariable=draft[key], width=43, show="*" if secret else "")
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", **pad)
+            entry = ttk.Entry(body, textvariable=draft[key], width=43, show="*" if secret else "")
             if key == "temp_download_dir" and tdln_locked:
                 entry.configure(state="disabled")
             entry.grid(row=row, column=1, sticky="we", **pad)
         ttk.Label(
-            win,
+            body,
             text=("当前账号已启用 tdln；关闭 tdln 后可修改 SSD 缓存。"
                   if tdln_locked else
                   "SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘"),
-            foreground="#555",
+            style="Muted.TLabel",
         ).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Button(win, text="检查并清理残留缓存", command=lambda: self._manual_cache_cleanup(
+        ttk.Button(body, text="检查并清理残留缓存", command=lambda: self._manual_cache_cleanup(
             draft["temp_download_dir"].get(), draft["download_dir"].get(),
             owner_id=settings_account_id,
         )).grid(
@@ -4259,7 +4642,7 @@ class _App(LinkDownloadUI):
                 self.messagebox.showinfo("设置已保存", "此账号的登录 / SOCKS5 更改在重启下载器后生效。")
             self._log_account(settings_account_id, "设置已保存。\n")
 
-        ttk.Button(win, text="保存", command=save_and_close).grid(
+        ttk.Button(body, text="保存", command=save_and_close, style="Accent.TButton").grid(
             row=len(fields) + 2, column=1, sticky="e", **pad
         )
         self._show_centered_settings(win)
@@ -4483,10 +4866,13 @@ class _App(LinkDownloadUI):
         # Keep a normal window's most recent dimensions and placement. Never
         # replace saved geometry with a minimized/maximized or invalid rect.
         if getattr(self, "root", None) is not None and self.root.state() == "normal":
+            ui = getattr(self, "_ui", None)
             save_window_geometry(
                 self.root.geometry(),
                 self.root.winfo_screenwidth(),
                 self.root.winfo_screenheight(),
+                scale=ui.scale if ui is not None else 1.0,
+                sidebar=self._sidebar_layout(),
             )
         self._closing = True
         for job in manual_jobs:

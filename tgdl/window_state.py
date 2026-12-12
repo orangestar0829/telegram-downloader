@@ -1,4 +1,9 @@
-"""Persist only the main GUI window's normal size and position."""
+"""Persist the main GUI window's normal size, position and sidebar layout.
+
+Sizes are designed at 100 % display scaling. Saved geometry records the
+scale it was measured at, so a file written before the GUI became DPI aware
+(or on a monitor with another scale) is converted instead of shrinking.
+"""
 
 from __future__ import annotations
 
@@ -40,31 +45,90 @@ def safe_geometry(value: object, screen_width: int, screen_height: int) -> str |
     return f"{width}x{height}+{x}+{y}"
 
 
-def load_window_geometry(screen_width: int, screen_height: int) -> str:
+def minimum_size(screen_width: int, screen_height: int, scale: float = 1.0) -> tuple[int, int]:
+    return (min(round(MIN_WIDTH * scale), screen_width),
+            min(round(MIN_HEIGHT * scale), screen_height))
+
+
+def _read_state() -> dict:
     try:
         payload = json.loads(window_state_path().read_text(encoding="utf-8"))
-        restored = safe_geometry(payload.get("geometry"), screen_width, screen_height)
-        if restored is not None:
-            return restored
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _saved_scale(payload: dict) -> float:
+    value = payload.get("scale", 1.0)
+    if isinstance(value, (int, float)) and 0.5 <= value <= 5:
+        return float(value)
+    return 1.0
+
+
+def _rescale(value: object, ratio: float) -> object:
+    if ratio == 1 or not isinstance(value, str):
+        return value
+    matched = _GEOMETRY.fullmatch(value)
+    if matched is None:
+        return value
+    width, height, x, y = map(int, matched.groups())
+    return (f"{round(width * ratio)}x{round(height * ratio)}"
+            f"{round(x * ratio):+d}{round(y * ratio):+d}")
+
+
+def _safe_scaled(value: object, screen_width: int, screen_height: int, scale: float) -> str | None:
+    if not isinstance(value, str):
+        return None
+    matched = _GEOMETRY.fullmatch(value)
+    if matched is None:
+        return None
+    width, height, x, y = map(int, matched.groups())
+    min_width, min_height = minimum_size(screen_width, screen_height, scale)
+    if width < min_width or height < min_height:
+        return None
+    return safe_geometry(value, screen_width, screen_height)
+
+
+def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1.0) -> str:
+    payload = _read_state()
+    restored = _safe_scaled(_rescale(payload.get("geometry"), scale / _saved_scale(payload)),
+                            screen_width, screen_height, scale)
+    if restored is not None:
+        return restored
     # A laptop or a smaller replacement display can be below the desktop
     # default. Do not ask the window manager for an already oversized window.
-    return f"{min(DEFAULT_WIDTH, screen_width)}x{min(DEFAULT_HEIGHT, screen_height)}"
+    return (f"{min(round(DEFAULT_WIDTH * scale), screen_width)}"
+            f"x{min(round(DEFAULT_HEIGHT * scale), screen_height)}")
 
 
-def save_window_geometry(geometry: str, screen_width: int, screen_height: int) -> bool:
+def load_sidebar_state() -> tuple[bool, int | None]:
+    """Return (visible, width at 100 % scaling) of the channel sidebar."""
+    sidebar = _read_state().get("sidebar")
+    if not isinstance(sidebar, dict):
+        return True, None
+    visible = sidebar.get("visible", True)
+    width = sidebar.get("width")
+    if not isinstance(width, int) or not 120 <= width <= 2000:
+        width = None
+    return visible if isinstance(visible, bool) else True, width
+
+
+def save_window_geometry(geometry: str, screen_width: int, screen_height: int, *,
+                         scale: float = 1.0, sidebar: tuple[bool, int] | None = None) -> bool:
     checked = safe_geometry(geometry, screen_width, screen_height)
     if checked is None:
         return False
+    payload: dict = {"geometry": checked}
+    if scale != 1.0:
+        payload["scale"] = round(scale, 4)
+    if sidebar is not None:
+        visible, width = sidebar
+        payload["sidebar"] = {"visible": bool(visible), "width": int(width)}
     path = window_state_path()
     temp = path.with_suffix(".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp.write_text(
-            json.dumps({"geometry": checked}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        temp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
         temp.replace(path)
         return True
     except OSError:

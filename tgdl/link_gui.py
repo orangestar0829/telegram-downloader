@@ -40,36 +40,40 @@ class _LinkJob:
 class LinkDownloadUI:
     def _build_link_tab(self, parent):
         ttk, tk = self.ttk, self.tk
+        px = getattr(self, "_px", int)
         frame = ttk.Frame(parent)
         self._link_url = tk.StringVar()
         self._link_origin = tk.StringVar()
         self._link_scope = tk.StringVar(value="single")
         for i, (label, var) in enumerate((("消息链接", self._link_url), ("频道原帖（可选）", self._link_origin))):
-            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=3)
+            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=px(4))
             entry = ttk.Entry(frame, textvariable=var)
-            entry.grid(row=i, column=1, sticky="ew", padx=6)
+            entry.grid(row=i, column=1, sticky="ew", padx=(px(10), 0), pady=px(4))
             if i == 1:
                 self._link_origin_entry = entry
         frame.columnconfigure(1, weight=1)
         scopes = ttk.Frame(frame)
-        scopes.grid(row=2, columnspan=2, sticky="w", padx=6)
-        ttk.Label(scopes, text="下载范围：").pack(side="left")
+        scopes.grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(8), px(2)))
+        ttk.Label(scopes, text="下载范围").pack(side="left", padx=(0, px(10)))
         for key, label in LINK_SCOPES.items():
             ttk.Radiobutton(scopes, text=label, variable=self._link_scope, value=key,
-                            command=self._link_scope_changed).pack(side="left", padx=3)
-        self._link_hint = ttk.Label(frame, wraplength=540)
-        self._link_hint.grid(row=3, columnspan=2, sticky="w", padx=6)
+                            command=self._link_scope_changed).pack(side="left", padx=(0, px(12)))
+        kinds = ttk.Frame(frame)
+        kinds.grid(row=3, column=0, columnspan=2, sticky="w", pady=px(2))
+        ttk.Label(kinds, text="媒体类型").pack(side="left", padx=(0, px(10)))
+        for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
+            ttk.Checkbutton(kinds, text=label, variable=variable).pack(side="left", padx=(0, px(12)))
+        self._link_hint = ttk.Label(frame, wraplength=px(560), style="Muted.TLabel")
+        self._link_hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(px(8), px(10)))
         self._link_scope_changed()
         bar = ttk.Frame(frame)
-        bar.grid(row=4, columnspan=2, sticky="w", padx=6, pady=3)
-        self._link_start = ttk.Button(bar, text="开始下载", command=self._start_link_download)
+        bar.grid(row=5, column=0, columnspan=2, sticky="w")
+        self._link_start = ttk.Button(bar, text="开始下载", style="Accent.TButton",
+                                      command=self._start_link_download)
         self._link_start.pack(side="left")
         self._link_stop = ttk.Button(bar, text="取消本次", state="disabled",
                                      command=lambda: self._cancel_link(self._selected_view_account()))
-        self._link_stop.pack(side="left", padx=4)
-        ttk.Label(bar, text="媒体类型：").pack(side="left")
-        for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
-            ttk.Checkbutton(bar, text=label, variable=variable).pack(side="left")
+        self._link_stop.pack(side="left", padx=(px(8), 0))
         return frame
 
     def _link_scope_changed(self):

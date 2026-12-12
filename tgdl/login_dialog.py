@@ -264,18 +264,20 @@ class TelegramLoginDialog:
         self.win.protocol("WM_DELETE_WINDOW", self.cancel)
         self.win.bind("<Escape>", lambda _: self.cancel())
         self.win.bind("<Return>", lambda _: self._submit() if self._submit else None)
-        body = ttk.Frame(self.win, padding=16, width=460)
+        px = getattr(app, "_px", int)
+        self._px = px
+        body = ttk.Frame(self.win, padding=(px(18), px(14)), width=px(460))
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"登录账号：{account_name}", font=("Arial", 12, "bold")).pack(anchor="w")
+        ttk.Label(body, text=f"登录账号：{account_name}", style="Section.TLabel").pack(anchor="w")
         tabs = ttk.Frame(body)
-        tabs.pack(anchor="w", pady=(10, 6))
+        tabs.pack(anchor="w", pady=(px(10), px(6)))
         self._method = tk.StringVar(master=self.win, value="qr")
         for key, title in (("qr", "扫码登录"), ("phone", "手机号登录")):
             ttk.Radiobutton(tabs, text=title, value=key, variable=self._method,
                             command=self._switch_method).pack(side="left", padx=(0, 12))
         self._stage = ttk.Frame(body)
-        self._stage.pack(fill="both", expand=True, pady=(4, 8))
-        ttk.Separator(body).pack(fill="x", pady=(0, 8))
+        self._stage.pack(fill="both", expand=True, pady=(px(4), px(8)))
+        ttk.Separator(body).pack(fill="x", pady=(0, px(10)))
         ttk.Button(body, text="取消", command=self.cancel).pack(anchor="e")
         self._render(LoginUpdate("qr", "正在准备扫码登录…"))
         self.win.bind("<Map>", self._on_map)
@@ -302,15 +304,16 @@ class TelegramLoginDialog:
         for child in self._stage.winfo_children():
             child.destroy()
         self._image = None
+        px = getattr(self, "_px", int)
         if update.kind == "qr":
             ttk.Label(self._stage, text="手机 Telegram → 设置 → 设备 → 连接桌面设备",
-                      wraplength=420).pack(anchor="w")
+                      wraplength=px(420), style="Muted.TLabel").pack(anchor="w")
             if update.qr_url:
                 from PIL import ImageTk
 
-                self._image = ImageTk.PhotoImage(qr_image(update.qr_url, pixels=280), master=self.win)
-                ttk.Label(self._stage, image=self._image).pack(pady=8)
-        ttk.Label(self._stage, text=update.message, wraplength=420).pack(anchor="w", pady=(4, 8))
+                self._image = ImageTk.PhotoImage(qr_image(update.qr_url, pixels=px(280)), master=self.win)
+                ttk.Label(self._stage, image=self._image).pack(pady=px(8))
+        ttk.Label(self._stage, text=update.message, wraplength=px(420)).pack(anchor="w", pady=(px(4), px(8)))
         if update.kind == "error":
             ttk.Button(self._stage, text="重试", command=self._switch_method).pack(anchor="e")
             return
@@ -343,8 +346,8 @@ class TelegramLoginDialog:
                 button.configure(state="disabled")
                 self._submit = None
 
-        button = ttk.Button(self._stage, text=button_text, command=submit)
-        button.pack(anchor="e", pady=(8, 0))
+        button = ttk.Button(self._stage, text=button_text, command=submit, style="Accent.TButton")
+        button.pack(anchor="e", pady=(px(8), 0))
         self._submit = submit
 
     def cancel(self) -> None:

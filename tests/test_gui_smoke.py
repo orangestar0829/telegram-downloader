@@ -44,7 +44,8 @@ def test_batch_and_download_settings_are_separate_tabs():
         def make(*args, **kwargs):
             created.append(kwargs)
             return SimpleNamespace(grid=lambda **kw: None, pack=lambda **kw: None,
-                                   columnconfigure=lambda *a, **kw: None)
+                                   columnconfigure=lambda *a, **kw: None,
+                                   bind=lambda *a, **kw: None)
         return SimpleNamespace(Frame=make, Label=make, Checkbutton=make, Entry=make, Button=make), created
 
     app = object.__new__(gui._App)
@@ -85,7 +86,8 @@ def test_split_prefers_full_log_height_when_space_is_available():
     assert split(540, main_height=405, log_height=365) == 320
 
 
-def _build_gui_with_channels(root, tk, ttk, scrolledtext):
+def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
+    monkeypatch.setattr(gui, "load_sidebar_state", lambda: (True, None))
     app = object.__new__(gui._App)
     app.root, app.tk, app.ttk, app.scrolledtext = root, tk, ttk, scrolledtext
     app.creds_available = True
@@ -108,44 +110,47 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext):
     return app
 
 
-def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
+def _tk_root():
     import pytest
     tk = pytest.importorskip("tkinter")
-    from tkinter import scrolledtext, ttk
     try:
-        root = tk.Tk()
+        return tk, tk.Tk()
     except tk.TclError:
         pytest.skip("Tk display unavailable")
 
+
+def _settle(root, seconds=0.8):
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.05)
+
+
+def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(monkeypatch):
+    tk, root = _tk_root()
+    from tkinter import scrolledtext, ttk
+
     try:
         root.geometry("1100x900")
-        app = _build_gui_with_channels(root, tk, ttk, scrolledtext)
-        assert int(app.tree.cget("height")) == 10
-        assert 0 < app.tree.yview()[1] <= 10 / 30
-        # The CI display may shrink the whole window; give the upper pane
-        # sufficient room explicitly to check the list's ten-row cap.
-        panes = [app.main_split.nametowidget(name) for name in app.main_split.panes()]
-        initial_sash = app.main_split.sashpos(0)
-        app.main_split.sashpos(0, panes[0].winfo_reqheight() + 15)
-        root.update()
-        visible = round(app.tree.yview()[1] * 30)
-        assert 1 <= visible <= 10
-        # Some Windows runners clamp the requested window to the display.
-        # If the widget received its ten-row request, verify all ten fit.
-        if app.tree.winfo_height() >= app.tree.winfo_reqheight():
-            assert visible == 10
+        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+        _settle(root)
+        # The list fills the sidebar instead of being capped at a few rows.
+        first, last = app.tree.yview()
+        assert round((last - first) * 30) > 10
+        assert app.tree["displaycolumns"] == ("name", "kind")
         app.tree.yview_moveto(1)
         assert app.tree.yview()[1] == 1
-        app.main_split.sashpos(0, initial_sash)
-        root.update()
 
         def layout():
             return (app.tree.winfo_height(), app.feature_tabs.winfo_y(),
-                    app.feature_tabs.winfo_height(), app.main_split.sashpos(0))
+                    app.feature_tabs.winfo_height(), app.main_split.sashpos(0),
+                    app.body_split.sashpos(0))
 
+        panes = [app.main_split.nametowidget(name) for name in app.main_split.panes()]
         for height in (900, 620):
             root.geometry(f"1100x{height}")
-            root.update()
+            _settle(root, 0.3)
             before = layout()
             for page in app.feature_tabs.tabs():
                 app.feature_tabs.select(page)
@@ -157,34 +162,23 @@ def test_group_list_scrolls_and_keeps_its_height_when_switching_tabs():
         root.destroy()
 
 
-
-def test_compact_window_preserves_channel_rows_and_scrolls_tab_contents():
-    import pytest
-    tk = pytest.importorskip("tkinter")
+def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(monkeypatch):
+    tk, root = _tk_root()
     from tkinter import scrolledtext, ttk
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("Tk display unavailable")
 
     try:
         root.minsize(790, 620)
         root.geometry("790x620+20+20")
-        app = _build_gui_with_channels(root, tk, ttk, scrolledtext)
-        assert int(app.tree.cget("height")) == 10
-        assert 0 < app.tree.yview()[1] <= 10 / 30
-        app.tree.yview_moveto(1)
-        assert app.tree.yview()[1] == 1
+        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+        _settle(root)
         tab = app.feature_tabs.nametowidget(app.feature_tabs.select())
         canvas = next(widget for widget in tab.winfo_children() if isinstance(widget, tk.Canvas))
-        assert canvas.yview()[1] < 1
+        # Wide monitor rows scroll sideways instead of squeezing the name column.
         assert app.monitor_tree.xview()[1] < 1
         app.monitor_tree.xview_moveto(1)
         assert app.monitor_tree.xview()[1] == 1
         canvas.yview_moveto(1)
         root.update()
-        assert canvas.yview()[1] == 1
-        canvas.yview_moveto(0)
         button = app.monitor_button
         button.event_generate("<FocusIn>")
         root.update()
@@ -194,24 +188,47 @@ def test_compact_window_preserves_channel_rows_and_scrolls_tab_contents():
 
         compact_height = canvas.winfo_height()
         root.geometry("1100x900+20+20")
-        root.update()
+        _settle(root, 0.3)
         assert canvas.winfo_height() > compact_height
-        content_height = int(canvas.cget("height"))
-        if canvas.winfo_height() >= content_height:
-            assert canvas.yview() == (0, 1)
-        else:
-            # Larger fonts can still need scrolling at 900 px. Growing the
-            # window must reveal more content, not retain the compact viewport.
-            first, last = canvas.yview()
-            assert last - first > compact_height / content_height
-        root.geometry("790x620+20+20")
-        root.update()
-        assert 0 < app.tree.yview()[1] - app.tree.yview()[0] <= 10 / 30
+        assert canvas.yview() == (0.0, 1.0)
     finally:
         root.destroy()
 
 
-def test_window_resize_reserves_room_for_active_downloads_and_logs():
+def test_collapsed_sidebar_blocks_actions_on_the_hidden_selection(monkeypatch):
+    tk, root = _tk_root()
+    from tkinter import scrolledtext, ttk
+
+    try:
+        root.geometry("1100x900")
+        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+        _settle(root)
+        notices = []
+        app.messagebox = SimpleNamespace(showinfo=lambda *a, **kw: notices.append(a),
+                                         showwarning=lambda *a, **kw: notices.append(a))
+        width = app.body_split.sashpos(0)
+        app.tree.selection_set(app.tree.get_children()[0])
+        app._toggle_sidebar()
+        root.update()
+        assert len(app.body_split.panes()) == 1
+        assert app._monitor_add_button.instate(["disabled"])
+        assert app._monitor_add_hint.winfo_manager() == "pack"
+        assert app._open_monitor_dialog(editing=False) is None
+        assert notices and notices[-1][0] == "频道列表已收起"
+        assert app._sidebar_layout()[0] is False
+
+        app._toggle_sidebar()
+        _settle(root, 0.3)
+        assert len(app.body_split.panes()) == 2
+        assert not app._monitor_add_button.instate(["disabled"])
+        assert app._monitor_add_hint.winfo_manager() == ""
+        assert abs(app.body_split.sashpos(0) - width) <= 2
+        assert not app._channel_list_hidden()
+    finally:
+        root.destroy()
+
+
+def test_window_resize_reserves_room_for_the_progress_tab():
     app = object.__new__(gui._App)
     changes = []
     sash = [500]
@@ -223,86 +240,93 @@ def test_window_resize_reserves_room_for_active_downloads_and_logs():
     progress = SimpleNamespace(winfo_reqheight=lambda: 101)
     toolbar = SimpleNamespace(winfo_reqheight=lambda: 32)
     app._reserve_log_space(progress, toolbar)
-    assert changes == [361]
+    assert changes == [445]
     sash[0] = 320
     app._reserve_log_space(progress, toolbar)
-    assert changes == [361]  # An already-visible log keeps the user's sash.
+    assert changes == [445]  # An already-visible log keeps the user's sash.
 
 
-def test_monitor_table_requests_five_rows_and_uses_vertical_scrollbar():
-    resources = {"bars": {}, "comboboxes": []}
-
-    class Var:
-        def __init__(self, *, value):
-            self.value = value
-            self.traces = []
-
-        def get(self):
-            return self.value
-
-        def set(self, value):
-            self.value = value
-            for callback in self.traces:
-                callback()
-
-        def trace_add(self, _, callback):
-            self.traces.append(callback)
-
-    def widget(*args, **kwargs):
-        return SimpleNamespace(pack=lambda **kw: None, columnconfigure=lambda *_a, **_kw: None)
-
-    def combobox(*args, **kwargs):
-        resources["comboboxes"].append(kwargs)
-        return SimpleNamespace(pack=lambda **kw: None, configure=lambda **kw: kwargs.update(kw))
-
-    def entry(*args, **kwargs):
-        return SimpleNamespace(pack=lambda **kw: None, configure=lambda **kw: None)
-
-    def tree(*args, **kwargs):
-        resources["tree_options"] = kwargs
-        return SimpleNamespace(
-            grid=lambda **kw: resources.update(tree_grid=kw),
-            configure=lambda **kw: resources.update(scroll_config=kw),
-            bind=lambda *_: None,
-            heading=lambda *_a, **_kw: None,
-            column=lambda *_a, **_kw: None,
-            yview=lambda *_: None,
-            xview=lambda *_: None,
-        )
-
-    def scrollbar(*args, **kwargs):
-        resources["bars"][kwargs["orient"]] = kwargs
-        return SimpleNamespace(grid=lambda **_kw: None, set=lambda *_: None)
-
+def _monitor_app(root, tk, ttk):
     app = object.__new__(gui._App)
-    app.root = object()
-    app.tk = SimpleNamespace(StringVar=Var, BooleanVar=Var)
-    app.ttk = SimpleNamespace(
-        Frame=widget, Label=widget, Entry=entry, Combobox=combobox, Checkbutton=widget,
-        Button=widget, Treeview=tree, Scrollbar=scrollbar,
-    )
+    app.root, app.tk, app.ttk = root, tk, ttk
+    app._closing = False
     app._monitor_refresh = lambda: None
-    app._build_monitor_tab()
-    assert resources["tree_options"]["height"] == 5
-    assert resources["bars"]["vertical"]["command"] is app.monitor_tree.yview
-    assert resources["bars"]["horizontal"]["command"] is app.monitor_tree.xview
-    assert resources["scroll_config"]["yscrollcommand"]
-    assert resources["scroll_config"]["xscrollcommand"]
-    assert resources["tree_grid"]["sticky"] == "ew"
+    app.messagebox = SimpleNamespace(showwarning=lambda *a, **kw: None,
+                                     showinfo=lambda *a, **kw: None)
+    app._build_monitor_tab(root).pack(fill="both", expand=True)
+    app.tree = SimpleNamespace(selection=lambda: ())
+    app._selected_target = lambda: "@channel"
+    return app
 
 
-    direction, _ = resources["comboboxes"]
-    assert direction["state"] == "readonly"
-    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
-    assert direction["state"] == "disabled"
-    app.monitor_comments.set(True)
-    assert direction["state"] == "readonly"
-    app.monitor_direction_var.set("从旧到新")
-    app.monitor_comments.set(False)
-    assert direction["state"] == "disabled"
-    assert app.monitor_direction_var.get() == "从旧到新"
-    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.SCHEDULED])
-    assert direction["state"] == "readonly"
+def _descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from _descendants(child)
+
+
+def test_monitor_table_keeps_all_values_but_shows_the_useful_columns():
+    tk, root = _tk_root()
+    from tkinter import ttk
+
+    try:
+        app = _monitor_app(root, tk, ttk)
+        tree = app.monitor_tree
+        assert int(tree.cget("height")) == 5
+        assert len(tree["columns"]) == 10
+        assert tree["displaycolumns"] == ("name", "mode", "types", "minutes", "direction",
+                                          "enabled", "next")
+        assert tree.cget("yscrollcommand") and tree.cget("xscrollcommand")
+        assert app.monitor_button.cget("style") == "Accent.TButton"
+    finally:
+        root.destroy()
+
+
+def test_monitor_dialog_edits_the_shared_form_and_restores_it_on_cancel():
+    tk, root = _tk_root()
+    from tkinter import ttk
+
+    try:
+        app = _monitor_app(root, tk, ttk)
+        saved = []
+        app._monitor_add = lambda: saved.append(app.monitor_minutes_var.get()) or True
+
+        win = app._open_monitor_dialog(editing=False)
+        root.update()
+        direction = next(w for w in _descendants(win) if isinstance(w, ttk.Combobox)
+                         and str(w.cget("textvariable")) == str(app.monitor_direction_var))
+        minutes = next(w for w in _descendants(win) if isinstance(w, ttk.Entry)
+                       and not isinstance(w, ttk.Combobox)
+                       and str(w.cget("textvariable")) == str(app.monitor_minutes_var))
+        assert str(direction.cget("state")) == "readonly"
+        app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
+        assert str(direction.cget("state")) == "disabled"
+        assert str(minutes.cget("state")) == "disabled"
+        app.monitor_comments.set(True)
+        assert str(direction.cget("state")) == "readonly"
+        app.monitor_minutes_var.set("30")
+
+        def press(window, text):
+            next(w for w in _descendants(window) if isinstance(w, ttk.Button)
+                 and w.cget("text") == text).invoke()
+            root.update()
+
+        press(win, "取消")
+        assert not win.winfo_exists()
+        assert app.monitor_minutes_var.get() == "15"
+        assert app.monitor_mode_var.get() == gui.MONITOR_MODE_LABELS[gui.SCHEDULED]
+        assert app.monitor_comments.get() is False
+
+        win = app._open_monitor_dialog(editing=False)
+        app.monitor_minutes_var.set("45")
+        press(win, "保存")
+        assert saved == ["45"]
+        assert not win.winfo_exists()
+        assert app.monitor_minutes_var.get() == "45"
+        # Traces from closed dialogs must not touch destroyed widgets.
+        app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
+    finally:
+        root.destroy()
 
 
 def test_realtime_row_shows_comment_scan_direction_only_when_comments_enabled():
