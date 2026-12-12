@@ -11,7 +11,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 from dotenv.parser import parse_stream
 from tgdl.errors import TGDLInputError
-from tgdl.paths import prepare_data_dir
+from tgdl.paths import data_file_present, prepare_data_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = prepare_data_dir()
@@ -180,7 +180,7 @@ def _bundled_defaults() -> tuple[str, str] | None:
 
 def _file_env(path: Path) -> dict[str, str]:
     """Read a private account .env without altering global process state."""
-    if not path.exists():
+    if not data_file_present(path):
         return {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         parsed = dotenv_values(stream=stream, interpolate=False)
@@ -293,7 +293,7 @@ def update_env(values: dict[str, str], path: Path | None = None, *, partial: boo
 
 
 def _write_env(destination: Path, desired: dict[str, str], encoded: dict[str, str]) -> Path:
-    if destination.exists():
+    if data_file_present(destination):
         with destination.open(encoding="utf-8", newline="") as stream:
             existing = stream.read()
     else:

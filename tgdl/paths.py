@@ -1,12 +1,14 @@
 """Persistent runtime paths for portable and installed distributions."""
 from __future__ import annotations
 
-import os
 import json
+import os
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -26,8 +28,25 @@ def user_data_dir() -> Path:
     return Path(base) / APP_NAME
 
 
+def data_file_present(path: Path) -> bool:
+    """Only a missing file permits defaults, new settings or legacy import.
+
+    Path.exists()/is_file() suppress *all* OS errors on Python 3.14. A
+    broken link is also existing user data, not a place to publish a copy.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(mode):
+        mode = path.stat().st_mode
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Expected a regular data file: {path}")
+    return True
+
+
 def is_portable() -> bool:
-    return (executable_dir() / "portable.flag").is_file()
+    return data_file_present(executable_dir() / "portable.flag")
 
 
 def data_dir() -> Path:
@@ -38,7 +57,9 @@ def data_dir() -> Path:
     return executable_dir()
 
 
-def _atomic_import(source: Path, target: Path, *, sqlite: bool = False) -> None:
+def _atomic_import(
+    source: Path, target: Path, *, sqlite: bool = False, validate: Callable[[Path], None] | None = None,
+) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         prefix=f".{target.name}.", suffix=".migrating", dir=target.parent, delete=False
@@ -55,7 +76,14 @@ def _atomic_import(source: Path, target: Path, *, sqlite: bool = False) -> None:
                         raise sqlite3.DatabaseError("Migrated SQLite database failed quick_check")
         else:
             shutil.copy2(source, pending)
-        if not target.exists():
+        if validate is not None:
+            validate(pending)
+        if data_file_present(target):
+            return
+        if os.name == "nt":
+            # Windows rename refuses to overwrite a file created during import.
+            pending.rename(target)
+        else:
             pending.replace(target)
     finally:
         pending.unlink(missing_ok=True)
@@ -65,7 +93,7 @@ def migrate_default_session(directory: Path) -> Path:
     """Copy the legacy session into accounts/default, preserving its WAL."""
     legacy = directory / "tgdl_session.session"
     target = directory / "accounts" / "default" / "tgdl_session.session"
-    if not target.exists() and legacy.is_file():
+    if not data_file_present(target) and data_file_present(legacy):
         _atomic_import(legacy, target, sqlite=True)
     return target
 
@@ -78,19 +106,15 @@ def migrate_default_env(directory: Path) -> Path:
     """
     legacy = directory / ".env"
     target = directory / "accounts" / "default" / ".env"
-    if target.exists() or not legacy.is_file():
+    if data_file_present(target) or not data_file_present(legacy):
         return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(".env.migrating")
-    try:
-        shutil.copy2(legacy, temporary)
+
+    def validate(temporary: Path) -> None:
         # Reject undecodable or unreadable input rather than publishing a
         # malformed configuration; empty .env files remain valid.
         temporary.read_text(encoding="utf-8")
-        temporary.replace(target)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+
+    _atomic_import(legacy, target, validate=validate)
     return target
 
 
@@ -103,19 +127,15 @@ def migrate_default_monitors(directory: Path) -> Path:
     """
     legacy = directory / "monitored_channels.json"
     target = directory / "accounts" / "default" / "monitored_channels.json"
-    if target.exists() or not legacy.is_file():
+    if data_file_present(target) or not data_file_present(legacy):
         return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".migrating")
-    try:
-        shutil.copy2(legacy, temporary)
+
+    def validate(temporary: Path) -> None:
         data = json.loads(temporary.read_text(encoding="utf-8"))
         if not isinstance(data, list):
             raise ValueError("Invalid legacy channel monitor configuration")
-        temporary.replace(target)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+
+    _atomic_import(legacy, target, validate=validate)
     return target
 
 
@@ -138,16 +158,18 @@ def prepare_data_dir() -> Path:
     _MONITOR_MIGRATION_ERRORS.pop(destination, None)
     for filename in (".env", session_filename, history_filename, monitor_filename):
         target = destination / filename
-        if target.exists() or (filename != history_filename and (default / filename).exists()):
-            continue
         try:
+            if filename != history_filename and data_file_present(default / filename):
+                continue
+            if data_file_present(target):
+                continue
             for source in sources:
                 # Prefer the active default-account version in each source,
                 # not that source's stale root-level rollback copy.
                 candidates = (source / filename,) if filename == history_filename else (
                     source / "accounts" / "default" / filename, source / filename,
                 )
-                candidate = next((path for path in candidates if path.is_file()), None)
+                candidate = next((path for path in candidates if data_file_present(path)), None)
                 if candidate is not None:
                     _atomic_import(candidate, target, sqlite=filename in (session_filename, history_filename))
                     break
@@ -157,7 +179,8 @@ def prepare_data_dir() -> Path:
             _MONITOR_MIGRATION_ERRORS[destination] = str(exc)
     migrate_default_session(destination)
     try:
-        migrate_default_monitors(destination)
+        if destination not in _MONITOR_MIGRATION_ERRORS:
+            migrate_default_monitors(destination)
     except (ValueError, OSError) as exc:
         # Invalid legacy JSON should not prevent the entire app from opening.
         # The original file remains available for recovery.
