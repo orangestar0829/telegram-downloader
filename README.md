@@ -6,14 +6,14 @@
 
 ## 下载安装
 
-Windows x64 用户任选一个 [v2.1.0 正式版](https://github.com/orangestar0829/telegram-downloader/releases/tag/v2.1.0) 下载包，无需另装 Python。
+打开 [最新正式版](https://github.com/orangestar0829/telegram-downloader/releases/latest)，在页面底部的 **Assets（资源）** 中选择 Windows x64 安装版或便携版，无需另装 Python。
 
 | 下载 | 如何启动 | 程序数据目录 |
 | --- | --- | --- |
-| [安装版 EXE](https://github.com/orangestar0829/telegram-downloader/releases/download/v2.1.0/TelegramDownloader-Setup-2.1.0.exe) | 安装后从开始菜单打开 | `%LOCALAPPDATA%\TelegramDownloader` |
-| [便携版 ZIP](https://github.com/orangestar0829/telegram-downloader/releases/download/v2.1.0/TelegramDownloader-2.1.0-portable-win64.zip) | 完整解压，运行 `TelegramDownloader.exe` | 程序旁的 `data/` |
+| 安装版 EXE | 安装后从开始菜单打开 | `%LOCALAPPDATA%\TelegramDownloader` |
+| 便携版 ZIP | 完整解压，运行 `TelegramDownloader.exe` | 程序旁的 `data/` |
 
-[校验值 SHA256SUMS.txt](https://github.com/orangestar0829/telegram-downloader/releases/download/v2.1.0/SHA256SUMS.txt) · [所有版本](https://github.com/orangestar0829/telegram-downloader/releases)
+同一版本的 Assets 中也有校验文件 `SHA256SUMS.txt`。需要下载旧版时，查看[所有版本](https://github.com/orangestar0829/telegram-downloader/releases)
 
 > **从旧版升级？** 先退出旧版并[备份整个数据目录](#备份与升级)。便携版首次启动可能导入同一 Windows 用户下安装版的默认账号和历史，换个解压目录并不能隔离账号。
 
@@ -126,7 +126,7 @@ py -3.12 -m venv .venv
 
 - 只下载你有权访问和保存的内容，遵守版权和频道规定。本工具不能绕过 Telegram 的访问权限。
 - 不要分享或提交 `.env`、`api_hash`、`*.session` 或整个数据目录。反馈问题时请先遮盖日志和截图中的账号、链接等敏感信息。
-- 在下载目录打开 PowerShell，运行 `Get-FileHash .\TelegramDownloader-Setup-2.1.0.exe -Algorithm SHA256`，对照 `SHA256SUMS.txt` 中对应文件的值。便携版换成 ZIP 文件名。校验值不是数字签名，不要直接忽略安全软件的告警。
+- 在下载目录打开 PowerShell，运行 `Get-FileHash -LiteralPath '.\实际下载的文件名.exe' -Algorithm SHA256`，将示例文件名换成实际下载的 EXE 或 ZIP 文件名，再与同一版本的 `SHA256SUMS.txt` 核对。校验值不是数字签名，不要直接忽略安全软件的告警。
 
 ## 致谢
 
