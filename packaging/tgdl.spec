@@ -39,6 +39,8 @@ for pkg in ("telethon", "aiohttp", "dotenv", "tqdm", "rsa", "pyaes", "PIL", "qrc
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
 hiddenimports += collect_submodules("tgdl")
+if sys.platform == "win32":
+    hiddenimports = [module for module in hiddenimports if module != "PIL._imagingft"]
 # The frozen runtime probe requires distribution metadata even when an
 # indirect dependency is included by a module hook without its dist-info.
 from tgdl.build_runtime import BUNDLED_WITH_METADATA
@@ -59,7 +61,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # The app uses Image/ImageTk for QR codes and thumbnails, never font
+    # files. Omit the unused Windows FreeType extension (statically linked
+    # Brotli) and test-only packages installed on the build runner.
+    excludes=["PIL._imagingft", "pytest", "_pytest"] if sys.platform == "win32" else [],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
