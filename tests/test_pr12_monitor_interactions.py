@@ -100,6 +100,38 @@ def test_duplicate_add_opens_the_correct_paused_row_in_priority_order(desktop):
     assert app._monitor_toggle_button.cget("text") == "启用此频道"
 
 
+def test_marked_id_without_cache_opens_saved_peer_but_does_not_prove_membership(desktop):
+    app, _ = desktop
+    app._dialog_rows = []
+    saved = dict(target="@channel_a", peer_id=123, minutes=17, enabled=False, types="video")
+    app._monitored = [saved]
+    app._monitor_refresh()
+    app.manual_var.set("-1000000000123")
+    win = app._open_monitor_dialog(editing=False)
+    assert win.title() == "编辑监控频道"
+    assert app.monitor_minutes_var.get() == "17"
+    _press(app, win, "取消")
+    assert app._monitored == [saved] and not saved["enabled"]
+    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
+    with pytest.raises(ValueError, match="已加入"):
+        app._monitor_candidate("-1000000000123", None)
+
+
+def test_no_cache_duplicate_save_only_matches_unambiguous_marked_channel_id(tmp_path):
+    app, _ = _make_app(tmp_path)
+    app._dialog_rows = []
+    saved = dict(target="@channel_a", peer_id=123, minutes=17, enabled=False, types="video")
+    app._monitored = [saved]
+    for other in ("123", "-123", "-1000000000124", "-1000000000_123"):
+        assert app._monitor_target_index(app._monitored, other) is None
+    app._save_visible_monitors = lambda _: pytest.fail("Duplicate Add must not write")
+    warnings = []
+    app.messagebox.showwarning = lambda _, text: warnings.append(text)
+    app.manual_var.set("-1000000000123")
+    assert not app._monitor_add()
+    assert "编辑所选" in warnings[-1] and not saved["enabled"]
+
+
 def test_add_cannot_overwrite_a_row_created_while_the_form_was_open(tmp_path):
     app, secondary = _make_app(tmp_path)
     app._switch_main_account(secondary.id)

@@ -1138,7 +1138,17 @@ class _App(LinkDownloadUI):
         try:
             peer = joined_channel_peer(dialogs, target)
         except ValueError:
+            # The dialog list can still be loading. A Telegram-marked channel ID
+            # identifies a saved peer, but an unmarked number or a chat ID cannot.
             peer = None
+            try:
+                marked_id = int(target)
+            except ValueError:
+                pass
+            else:
+                canonical, kind = utils.resolve_id(marked_id)
+                if str(marked_id) == target and kind is PeerChannel and canonical > 0:
+                    peer = canonical
         else:
             marked = str(utils.get_peer_id(PeerChannel(peer)))
             candidates.update((marked, str(peer)))
