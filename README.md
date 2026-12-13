@@ -6,16 +6,26 @@
 
 ## 下载安装
 
-打开 [最新正式版](https://github.com/orangestar0829/telegram-downloader/releases/latest)，在页面底部的 **Assets（资源）** 中选择 Windows x64 安装版或便携版，无需另装 Python。
+打开 [最新正式版](https://github.com/orangestar0829/telegram-downloader/releases/latest)，在页面底部的 **Assets（资源）** 中按文件名选择 Windows x64 安装版或便携版，无需另装 Python。
 
-| 下载 | 如何启动 | 程序数据目录 |
-| --- | --- | --- |
-| 安装版 EXE | 安装后从开始菜单打开 | `%LOCALAPPDATA%\TelegramDownloader` |
-| 便携版 ZIP | 完整解压，运行 `TelegramDownloader.exe` | 程序旁的 `data/` |
+| 下载 | 文件名 | 如何启动 | 程序数据目录 |
+| --- | --- | --- | --- |
+| 安装版 | `TelegramDownloader-Setup-<版本>.exe` | 安装后从开始菜单或桌面快捷方式打开 | `%LOCALAPPDATA%\TelegramDownloader` |
+| 便携版 | `TelegramDownloader-<版本>-portable-win64.zip` | 完整解压，运行 `TelegramDownloader.exe` | 程序旁的 `data/` |
 
-同一版本的 Assets 中也有校验文件 `SHA256SUMS.txt`。需要下载旧版时，查看[所有版本](https://github.com/orangestar0829/telegram-downloader/releases)
+Assets 中的 `SHA256SUMS.txt` 用于[核对下载文件](#核对下载文件)，它和 `runtime-dependencies.json` 都不是程序本身。需要下载旧版时，查看[所有版本](https://github.com/orangestar0829/telegram-downloader/releases)。
 
 > **从旧版升级？** 先退出旧版并[备份整个数据目录](#备份与升级)。便携版首次启动可能导入同一 Windows 用户下安装版的默认账号和历史，换个解压目录并不能隔离账号。
+
+### 核对下载文件
+
+想确认文件完整、没被改过，在下载目录打开 PowerShell，运行下面的命令（文件名换成实际下载的 EXE 或 ZIP）：
+
+```powershell
+(Get-FileHash .\TelegramDownloader-Setup-2.1.0.exe).Hash
+```
+
+得到的值应与同一版本 `SHA256SUMS.txt` 中该文件那一行相同，字母大小写不同没关系。校验值不是数字签名，安全软件告警时不要直接忽略。
 
 ## 快速开始
 
@@ -51,7 +61,7 @@
 
 - **只控制一个文件**：在「下载进度」选中当前账号的监控文件，点击「暂停文件」「继续下载」或「取消文件」。这些按钮不控制手动下载。
 - **停止监控**：「停止监控（下载不中断）」不再调度新任务，但会让正在下载的文件继续完成。「移除监控」只移除该频道的监控规则，不删除已保存的文件。
-- **处理限流**：同一监控文件连续 3 次因 Telegram 限流而推迟，且每次都没超过此前已下载的最大字节数，程序会停止自动重试。在「重试列表…」选中文件，点击「重新排队」。列表由所有账号共享，重新排队不会缩短 Telegram 要求的等待时间。
+- **处理限流**：同一个监控文件连续 3 次因 Telegram 限流被迫等待，而且每次都没比之前下得更多，程序就不再自动重试。在「重试列表…」选中文件，点击「重新排队」。列表由所有账号共享，重新排队不会缩短 Telegram 要求的等待时间。
 
 ### 下载设置
 
@@ -74,7 +84,7 @@
 
 从频道原帖找到的评论保存在上面的「评论」目录中。直接把讨论组当作下载目标时，文件保存在讨论组自己的目录。下载根目录的 `.tgdl-channel-folders.sqlite3` 记录频道和目录的对应关系，请保留。
 
-频道和超级群的手动媒体下载与监控共享成功记录。**已记为下载成功的文件，即使归档后删除了本地副本，监控也不会因此重下。** 重启程序后，再次启动监控即可继续处理未完成的队列。普通群的消息编号可能因账号而异，只支持用原始账号定时监控。
+频道和超级群的手动媒体下载与监控共享成功记录。**已记为下载成功的文件，即使归档后删除了本地副本，监控也不会因此重下。** 重启程序后，再次启动监控即可继续处理未完成的队列。普通群的消息编号可能因账号而异，只能用默认账号定时监控，也就是账号下拉框里的第一个账号（未登录时显示为「原账号」）。
 
 ## 备份与升级
 
@@ -84,7 +94,7 @@
 
 ## 从源码运行
 
-推荐使用 Python 3.12。Windows 用户可双击 [start-gui.cmd](start-gui.cmd)，自动创建虚拟环境、安装依赖并打开图形界面。也可以在仓库根目录用 PowerShell 手动启动：
+需要 Python 3.10 或更高版本，推荐 3.12（自动测试用的就是 3.12）。Windows 用户可双击 [start-gui.cmd](start-gui.cmd)，自动创建虚拟环境、安装依赖并打开图形界面；它使用 `py -3` 找到的默认 Python。想指定 3.12 时，在仓库根目录用 PowerShell 手动启动：
 
 ```powershell
 py -3.12 -m venv .venv
@@ -126,7 +136,6 @@ py -3.12 -m venv .venv
 
 - 只下载你有权访问和保存的内容，遵守版权和频道规定。本工具不能绕过 Telegram 的访问权限。
 - 不要分享或提交 `.env`、`api_hash`、`*.session` 或整个数据目录。反馈问题时请先遮盖日志和截图中的账号、链接等敏感信息。
-- 在下载目录打开 PowerShell，运行 `Get-FileHash -LiteralPath '.\实际下载的文件名.exe' -Algorithm SHA256`，将示例文件名换成实际下载的 EXE 或 ZIP 文件名，再与同一版本的 `SHA256SUMS.txt` 核对。校验值不是数字签名，不要直接忽略安全软件的告警。
 
 ## 致谢
 
