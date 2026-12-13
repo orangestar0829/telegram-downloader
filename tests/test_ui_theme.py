@@ -118,3 +118,17 @@ def test_elide_middle_keeps_both_ends_of_a_long_path():
     short = ui_theme.elide_middle(path, font, 20)
     assert len(short) <= 20 and "…" in short
     assert short.startswith("C:\\Users") and short.endswith("Downloader")
+
+
+def test_centered_position_is_over_the_owner_and_kept_on_screen():
+    def owner(x, y, width=1600, height=1000):
+        return SimpleNamespace(winfo_rootx=lambda: x, winfo_rooty=lambda: y,
+                               winfo_width=lambda: width, winfo_height=lambda: height,
+                               winfo_screenwidth=lambda: 3840, winfo_screenheight=lambda: 2160)
+
+    x, y = ui_theme.centered_position(owner(900, 400), 1200, 700)
+    assert x + 600 == 900 + 800  # Same horizontal centre as the app window.
+    assert 400 < y and y + 700 < 400 + 1000
+    # An app window near a screen edge never pushes the window off screen.
+    assert ui_theme.centered_position(owner(-500, -300), 1200, 700) == (0, 0)
+    assert ui_theme.centered_position(owner(3500, 2000), 1200, 700) == (3840 - 1200, 2160 - 700)

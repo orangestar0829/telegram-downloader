@@ -482,7 +482,7 @@ def test_main_settings_dialog_preserves_peer_edits_to_same_profile(tmp_path):
 
     def button(_parent, *, text, command, **_options):
         buttons[text] = command
-        return SimpleNamespace(grid=lambda **_kwargs: None)
+        return SimpleNamespace(grid=lambda **_kwargs: None, pack=lambda **_kwargs: None)
 
     def unexpected(*_args):
         raise AssertionError("unexpected warning")
@@ -490,9 +490,9 @@ def test_main_settings_dialog_preserves_peer_edits_to_same_profile(tmp_path):
     app.tk = SimpleNamespace(Toplevel=lambda _parent: SimpleNamespace(
         title=lambda _text: None, transient=lambda _parent: None, withdraw=lambda: None, destroy=lambda: None,
     ), StringVar=variable)
-    widget = lambda *_args, **_kwargs: SimpleNamespace(grid=lambda **_kwargs: None)
-    frame = lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kwargs: None)
-    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button, Frame=frame)
+    widget = lambda *_args, **_kwargs: SimpleNamespace(grid=lambda **_kwargs: None, pack=lambda **_kwargs: None)
+    frame = lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kwargs: None, grid=lambda **_kwargs: None)
+    app.ttk = SimpleNamespace(Label=widget, Entry=widget, Button=button, Frame=frame, Separator=widget)
     app.messagebox = SimpleNamespace(showwarning=unexpected, showinfo=lambda *_: None)
     app._log = lambda *_args: None
     app._show_centered_settings = lambda _window: None
@@ -632,7 +632,7 @@ def test_settings_saves_inline_remark_and_updates_dropdown_without_relogin(tmp_p
         drafts.append(var)
         return var
 
-    widget = SimpleNamespace(grid=lambda **_kwargs: None)
+    widget = SimpleNamespace(grid=lambda **_kwargs: None, pack=lambda **_kwargs: None)
 
     def label_widget(_parent, *, text, **_kwargs):
         labels.append(text)
@@ -647,13 +647,14 @@ def test_settings_saves_inline_remark_and_updates_dropdown_without_relogin(tmp_p
         destroy=lambda: destroyed.append(True),
     ), StringVar=make_var)
     app.ttk = SimpleNamespace(Label=label_widget, Entry=lambda *_args, **_kwargs: widget,
-                              Button=button,
-                              Frame=lambda *_a, **_kw: SimpleNamespace(pack=lambda **_k: None))
+                              Button=button, Separator=lambda *_a, **_kw: widget,
+                              Frame=lambda *_a, **_kw: widget)
 
     app._show_centered_settings = lambda _window: None
     app._open_settings()
     assert "修改备注" not in buttons  # One settings form, one Save action.
-    assert "本地备注（可留空）" in labels
+    assert ("删除此账号…" in buttons) == (kind != "default")  # The original account stays.
+    assert "本地备注（选填）" in labels
     assert drafts[-1].get() == ("" if kind == "default" else b.name)
     drafts[-1].set("  下载专用  ")
     buttons["保存"]()

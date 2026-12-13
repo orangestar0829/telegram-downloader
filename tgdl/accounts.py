@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -117,6 +118,30 @@ class AccountRegistry:
         if not any(a.id == account_id for a in rows):
             raise ValueError("Unknown account")
         self._write([Account(a.id, name if a.id == account_id else a.name) for a in rows])
+
+    def remove(self, account_id: str) -> Path | None:
+        """Forget a secondary account, then delete its folder (session, settings, monitors).
+
+        Downloaded files and the shared download history are kept. The account
+        leaves the list first, so a locked file cannot leave it half-listed.
+        Returns the folder if it could not be deleted completely, else None.
+        """
+        self.validate(account_id)
+        if account_id == DEFAULT_ACCOUNT:
+            raise ValueError("原账号不能删除")
+        rows = self.accounts()[1:]
+        if not any(a.id == account_id for a in rows):
+            raise ValueError("Unknown account")
+        self._write([a for a in rows if a.id != account_id])
+        # Never account_dir(): for the original account that is the data root.
+        folder = self.root / "accounts" / account_id
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return folder
+        return None
 
     def account_dir(self, account_id: str) -> Path:
         self.validate(account_id)

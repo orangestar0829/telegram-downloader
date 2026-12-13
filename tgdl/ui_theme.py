@@ -674,15 +674,20 @@ class ThemedDialogs:
                           initialvalue=initialvalue or "", show=show or "")
 
 
+def centered_position(owner: tk.Misc, width: int, height: int) -> tuple[int, int]:
+    """Top-left corner placing a width x height window over the middle of owner, on screen."""
+    x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
+    y = owner.winfo_rooty() + (owner.winfo_height() - height) // 3
+    x = max(0, min(x, owner.winfo_screenwidth() - width))
+    y = max(0, min(y, owner.winfo_screenheight() - height))
+    return x, y
+
+
 def center_over(win: tk.Toplevel, owner: tk.Misc) -> None:
     """Place a dialog over the middle of its owner, kept on screen."""
     try:
         win.update_idletasks()
-        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
-        x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
-        y = owner.winfo_rooty() + (owner.winfo_height() - height) // 3
-        x = max(0, min(x, win.winfo_screenwidth() - width))
-        y = max(0, min(y, win.winfo_screenheight() - height))
+        x, y = centered_position(owner, win.winfo_reqwidth(), win.winfo_reqheight())
         win.geometry(f"+{x}+{y}")
     except tk.TclError:
         pass

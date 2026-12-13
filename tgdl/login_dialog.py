@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from tgdl import ui_theme
 from tgdl.client import validate_login_phone
 from tgdl.errors import TGDLInputError
 from tgdl.qr_auth import login_with_qr, qr_image
@@ -258,6 +259,10 @@ class TelegramLoginDialog:
             remember_phone=remember_phone,
         )
         self.win = tk.Toplevel(app.root)
+        # Build hidden, then show over the main window instead of the desktop corner.
+        self.win.withdraw()
+        self._anchor: tuple[int, int] | None = None
+        self._follow = True
         self.win.title("登录 Telegram")
         self.win.transient(app.root)
         self.win.resizable(False, False)
@@ -281,21 +286,47 @@ class TelegramLoginDialog:
         ttk.Button(body, text="取消", command=self.cancel).pack(anchor="e")
         self._render(LoginUpdate("qr", "正在准备扫码登录…"))
         self.win.bind("<Map>", self._on_map)
+        ui_theme.center_over(self.win, app.root)
+        self.win.deiconify()
 
     def _on_map(self, event) -> None:
         if self._closed or event.widget is not self.win:
             return
+        if self._anchor is None and self._follow:
+            self._anchor = self._position()
         self.win.grab_set()
         self.win.focus_set()
+
+    def _position(self) -> tuple[int, int] | None:
+        try:
+            self.win.update_idletasks()
+            return self.win.winfo_rootx(), self.win.winfo_rooty()
+        except self.app.tk.TclError:
+            return None
+
+    def _keep_centered(self) -> None:
+        """Re-center when the QR code or another step resizes the dialog.
+
+        Once the user drags the dialog, leave it where they put it.
+        """
+        if self._closed or not self._follow or self._anchor is None:
+            return
+        if self._position() != self._anchor:
+            self._follow = False
+            return
+        ui_theme.center_over(self.win, self.app.root)
+        self._anchor = self._position()
 
     def _switch_method(self) -> None:
         mode = self._method.get()
         self.flow.choose(mode)
         self._render(LoginUpdate("qr" if mode == "qr" else "waiting", "正在准备登录…"))
+        self._keep_centered()
 
     def _update(self, generation: int, update: LoginUpdate) -> None:
         if not self._closed and generation == self.flow.generation:
             self._render(update)
+            self._keep_centered()
 
     def _render(self, update: LoginUpdate) -> None:
         tk, ttk = self.app.tk, self.app.ttk

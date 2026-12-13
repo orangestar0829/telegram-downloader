@@ -96,6 +96,7 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
+_DIALOG_KIND_LABELS = {"channel": "频道", "supergroup": "超级群", "group": "群组"}
 _TERMINAL_PROGRESS = frozenset((
     "完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "等待重新调度", "tdln 无法下载",
 ))
@@ -441,7 +442,7 @@ class _App(LinkDownloadUI):
                     raise ValueError
             except (TypeError, ValueError):
                 if selected and extra_slots is not None:
-                    raise ValueError("实时额外槽位必须在 0–8 范围内。") from None
+                    raise ValueError("实时额外名额必须在 0–8 范围内。") from None
                 # Keep this account's base slots and the other accounts' settings.
                 extra = 0
                 problems[account.id, "extra"] = str(value)
@@ -463,9 +464,9 @@ class _App(LinkDownloadUI):
         for (key, field), value in problems.items():
             if previous.get((key, field)) != value:
                 if field == "workers":
-                    message = "[实时监控] 文件并发设置无效，槽位规划暂用默认值。请在下载设置中改为 1–8。"
+                    message = "[实时监控] 文件并发设置无效，名额分配暂用默认值。请在下载设置中改为 1–8。"
                 else:
-                    message = "[实时监控] 实时额外槽位设置无效，已临时使用 0。请在下载设置中改为 0–8。"
+                    message = "[实时监控] 实时额外名额设置无效，已临时使用 0。请在下载设置中改为 0–8。"
                 if hasattr(self, "_timestamp_formatter"):
                     self._log(message, owner_id=key)
                 elif hasattr(self, "log_queue"):
@@ -968,8 +969,8 @@ class _App(LinkDownloadUI):
 
     def _build_progress_actions(self, parent):
         self._progress_actions = {}
-        for index, (title, action) in enumerate((("暂停文件", "paused"), ("继续下载", "resume"),
-                                                 ("取消文件", "cancelled"))):
+        for index, (title, action) in enumerate((("暂停此文件", "paused"), ("继续此文件", "resume"),
+                                                 ("取消此文件", "cancelled"))):
             button = self.ttk.Button(
                 parent, text=title, state="disabled",
                 command=lambda op=action: self._control_monitor_file(op),
@@ -1067,20 +1068,16 @@ class _App(LinkDownloadUI):
         self.monitor_button = ttk.Button(actions, text="启动监控", style="Accent.TButton",
                                          command=self._monitor_start_stop)
         self.monitor_button.pack(side="left")
-        more = ttk.Menubutton(actions, text="更多操作")
-        theme = ui_theme.theme_of(actions)
-        if theme and theme.icons:
-            more.configure(style="TButton", image=theme.icons["chevron"], compound="right")
-        menu = tk.Menu(more, tearoff=False)
-        menu.add_command(label="取消本账号下载…", command=self._confirm_cancel_current_download)
-        more.configure(menu=menu)
-        more.pack(side="left", padx=(p(8), 0))
         ttk.Button(actions, text="重试列表…", command=self._open_stopped_downloads).pack(side="right")
+        # Interrupting downloads sits on the far side, away from the stop button;
+        # it always asks for confirmation (default "No") before doing anything.
+        ttk.Button(actions, text="取消本账号下载…", command=self._confirm_cancel_current_download).pack(
+            side="right", padx=(0, p(8)))
 
         notes = ttk.Label(
             frame, style="Muted.TLabel",
-            text="停止监控后不再调度新任务，正在下载的文件会继续完成。"
-                 "实时监听处理新消息及断线补漏，每个实时频道各保留 1 个基础下载位。",
+            text="停止监控后不再开始新任务，正在下载的文件会下完。"
+                 "实时频道有新消息就下载，断线后自动补下；每个实时频道固定占 1 个下载名额。",
         )
         notes.pack(side="bottom", fill="x", pady=(p(8), 0))
         self._wrap_to_width(notes, frame, margin=p(24))
@@ -1262,11 +1259,11 @@ class _App(LinkDownloadUI):
         for text, variable in (("图片", self.monitor_type_photo), ("视频", self.monitor_type_video),
                                ("GIF", self.monitor_type_anim)):
             ttk.Checkbutton(kinds, text=text, variable=variable).pack(side="left", padx=(0, p(14)))
-        ttk.Checkbutton(group, text="额外下载评论媒体（定时，需要普通名额）",
+        ttk.Checkbutton(group, text="同时下载评论里的媒体（定时扫描，占用普通下载名额）",
                         variable=self.monitor_comments).pack(anchor="w", pady=(p(4), 0))
         realtime_hint = ttk.Label(body, style="Muted.TLabel", wraplength=p(420),
-                                  text="实时监听在新消息到达时下载；只有同时下载评论媒体时，"
-                                       "才会用到扫描间隔、每轮数量和优先级。")
+                                  text="实时监听：新消息一到就下载。"
+                                       "扫描间隔、每轮数量和优先级只对评论里的媒体有效。")
         ttk.Separator(body).grid(row=7, column=0, columnspan=4, sticky="ew", pady=p(14))
         buttons = ttk.Frame(body)
         buttons.grid(row=8, column=0, columnspan=4, sticky="e")
@@ -1880,7 +1877,7 @@ class _App(LinkDownloadUI):
             extra_var = getattr(self, "realtime_extra_slots_var", None)
             extra_slots = int(extra_var.get()) if extra_var is not None else None
             if extra_slots is not None and not 0 <= extra_slots <= 8:
-                raise ValueError("实时额外槽位必须为 0–8")
+                raise ValueError("实时额外名额必须为 0–8")
         except (ValueError, TypeError, AttributeError):
             self.messagebox.showwarning("下载设置", "请填写完整的整数参数，未应用任何更改")
             return
@@ -2390,7 +2387,7 @@ class _App(LinkDownloadUI):
                                 variant=deferred.media_variant_key,
                             )
                             if result is not None and result.stopped:
-                                print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
+                                print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「多频道监控」的「重试列表…」处理")
                         elif unreadable_reply:
                             retry = history.finish_unreadable_claim(
                                 "default", job.peer_id, job.message_id, token=claim_token,
@@ -2943,7 +2940,7 @@ class _App(LinkDownloadUI):
         ttk.Label(types, text="媒体类型").pack(side="left", padx=(0, p(10)))
         for label, variable in (("图片", self.type_photo), ("视频", self.type_video), ("GIF", self.type_anim)):
             ttk.Checkbutton(types, text=label, variable=variable).pack(side="left", padx=(0, p(12)))
-        ttk.Label(types, text="与「批量下载」「按链接下载」共用", style="Muted.TLabel").pack(side="left")
+        ttk.Label(types, text="勾选会同步到「批量下载」「按链接下载」", style="Muted.TLabel").pack(side="left")
 
         wrap = ttk.Frame(frame)
         wrap.pack(side="top", fill="both", expand=True, pady=(p(8), 0))
@@ -3159,7 +3156,7 @@ class _App(LinkDownloadUI):
             return
         target = self._selected_target()
         if not target:
-            self.messagebox.showwarning("未选择", "请先在上面列表里选一个群组/频道,或手动输入。")
+            self.messagebox.showwarning("未选择", "请先在左侧列表选一个群组 / 频道，或在列表下方手动输入。")
             return
         limit_raw = self.g_limit.get().strip()
         types_raw = self._types_string()
@@ -3170,7 +3167,7 @@ class _App(LinkDownloadUI):
         async def load(client, _settings):
             entity = await resolve_channel(client, target)
             title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
-            print(f"正在加载『{title}』的媒体缩略图…")
+            print(f"正在加载「{title}」的媒体缩略图…")
             items = await list_media(client, entity, limit=int(limit_raw) if limit_raw else 60,
                                      types=set(types_raw.split(",")) if types_raw else None)
             def apply():
@@ -3214,7 +3211,7 @@ class _App(LinkDownloadUI):
                              on_saved=lambda detail: self._log_download(f"[手动下载] {detail}"),
                              gui_slots=getattr(self, "_slots", None), stop_event=job.stop,
                              account_id=job.account)
-            print("保存完成。点『打开下载文件夹』查看。")
+            print("保存完成。点窗口底部的「打开文件夹」查看。")
         self._submit_manual(job, self.save_sel_btn, save, transfer=True)
 
     def _build_download_tab(self, parent=None):
@@ -3318,7 +3315,7 @@ class _App(LinkDownloadUI):
             (1, 3, "失败重试", "0–5", self.media_retries_var),
             (2, 0, "单文件分块并发", "1–8", self.chunk_concurrency_var),
             (2, 3, "监控总限速 (KiB/s)", "0 = 不限", self.media_speed_kib_var),
-            (3, 0, "实时额外槽位", "0–8", self.realtime_extra_slots_var),
+            (3, 0, "实时额外名额", "0–8", self.realtime_extra_slots_var),
         ):
             ttk.Label(frame, text=title).grid(row=row, column=col, sticky="w", pady=p(4))
             entry = ttk.Entry(frame, textvariable=var, width=8)
@@ -3370,8 +3367,8 @@ class _App(LinkDownloadUI):
         options = ttk.Frame(frame)
         options.grid(row=2, column=0, columnspan=4, sticky="w", pady=(p(6), 0))
         for index, (text, variable) in enumerate((
-            ("解析时不另存带链接消息的媒体", self.p_no_previews), ("只存清单", self.p_catalog_only),
-            ("不下磁力 / 种子", self.p_no_bt), ("试运行", self.p_dry),
+            ("不保存链接预览图 / 视频", self.p_no_previews), ("只存链接清单，不下载", self.p_catalog_only),
+            ("不下载磁力 / 种子", self.p_no_bt), ("试运行（只列出链接，不保存）", self.p_dry),
         )):
             ttk.Checkbutton(options, text=text, variable=variable).grid(
                 row=index // 2, column=index % 2, sticky="w", padx=(0, p(24)), pady=p(2))
@@ -3434,6 +3431,120 @@ class _App(LinkDownloadUI):
             account_identity.rename_fallback(account_id, remark)
         self._refresh_main_account_choices()
         self._refresh_log_accounts()
+
+    def _account_delete_blocker(self, account_id: str) -> str | None:
+        """Why an account cannot be deleted right now; None when it can."""
+        if account_id in getattr(self, "_deleting_accounts", set()):
+            return "这个账号正在删除，请稍候。"
+        if getattr(self, "_login_dialog", None) is not None:
+            return "请先关闭登录窗口。"
+        if getattr(self, "_tdln_setup_dialog", None) is not None:
+            return "请先关闭 tdln 内核设置窗口。"
+        if account_id in getattr(self, "_link_jobs", {}):
+            return "这个账号还有按链接下载的任务。请等它完成或先取消。"
+        if any(job.account == account_id for job in getattr(self, "_manual_jobs", {}).values()):
+            return "这个账号还有手动下载、浏览媒体或解析任务。请等它完成或先取消。"
+        runtime = self._extra_runtimes.get(account_id)
+        future = self._extra_futures.get(account_id)
+        if runtime is not None and future is not None and not future.done():
+            if runtime.monitoring or runtime.monitoring_draining or runtime.active_count > 0:
+                return "这个账号还在监控或下载。请先停止监控，等文件下完再删除。"
+            if not str(runtime.status).startswith("已连接"):
+                return "这个账号正在连接，请稍后再试。"
+        return None
+
+    def _confirm_delete_account(self, account_id: str, win) -> None:
+        if self._closing or account_id == DEFAULT_ACCOUNT:
+            return
+        if self._selected_view_account() != account_id:
+            self.messagebox.showwarning(
+                "账号已切换", "设置窗口对应的账号已切换，请关闭窗口后重新打开。", parent=win)
+            return
+        if blocker := self._account_delete_blocker(account_id):
+            self.messagebox.showinfo("暂时不能删除", blocker, parent=win)
+            return
+        name = account_identity.label(account_id)
+        try:
+            logged_in = self._saved_session_file(account_id).is_file()
+        except OSError:
+            logged_in = True
+        note = ("\n\n手机 Telegram「设置 → 设备」里还会留着这台电脑的登录记录，"
+                "需要的话可以在那里移除。" if logged_in else "")
+        if not self.messagebox.askyesno(
+            "删除此账号",
+            f"确定删除账号「{name}」吗？\n\n会删掉它在本软件里的登录信息、设置和监控列表，删除后不能恢复。"
+            f"\n已经下载的文件不会删除，其他账号不受影响。{note}",
+            parent=win, default="no", icon="warning",
+        ):
+            return
+        # Tk kept handling events while the prompt was open; check again.
+        if self._closing or self._selected_view_account() != account_id:
+            return
+        if blocker := self._account_delete_blocker(account_id):
+            self.messagebox.showinfo("暂时不能删除", blocker, parent=win)
+            return
+        if not hasattr(self, "_deleting_accounts"):
+            self._deleting_accounts = set()
+        self._deleting_accounts.add(account_id)
+        win.destroy()
+        self._switch_main_account(DEFAULT_ACCOUNT)
+        runtime = self._extra_runtimes.get(account_id)
+        future = self._extra_futures.get(account_id)
+        if runtime is not None and future is not None and not future.done():
+            # Disconnect first: Windows cannot delete a session file that is still open.
+            self._log(f"[账号] 正在断开「{name}」，断开后删除\n")
+            runtime.stop()
+            self._finish_account_delete_when_stopped(account_id, future, time.monotonic() + 30)
+            return
+        self._finish_account_delete(account_id)
+
+    def _finish_account_delete_when_stopped(self, account_id: str, future, deadline: float) -> None:
+        if self._closing:
+            return
+        if future.done():
+            self._finish_account_delete(account_id)
+        elif time.monotonic() < deadline:
+            self.root.after(200, self._finish_account_delete_when_stopped, account_id, future, deadline)
+        else:
+            self._deleting_accounts.discard(account_id)
+            name = account_identity.label(account_id)
+            self._log(f"[账号] 「{name}」没能及时断开，这次没有删除，请稍后再试\n")
+            self.messagebox.showwarning(
+                "没有删除", f"账号「{name}」还没断开，这次没有删除。请稍后再试。", parent=self.root)
+
+    def _finish_account_delete(self, account_id: str) -> None:
+        name = account_identity.label(account_id)
+        try:
+            leftover = self._account_registry.remove(account_id)
+        except (ValueError, OSError) as exc:
+            self._deleting_accounts.discard(account_id)
+            self.messagebox.showerror("删除失败", f"账号「{name}」没有删除：{exc}", parent=self.root)
+            return
+        self._extra_runtimes.pop(account_id, None)
+        self._extra_futures.pop(account_id, None)
+        getattr(self, "_account_dialog_cache", {}).pop(account_id, None)
+        getattr(self, "_account_dialog_fetches", set()).discard(account_id)
+        # Without its runtime, progress_owner() would file leftover rows under the original account.
+        prefix = f"{account_id}:"
+        for key in [key for key in self._progress_entries if key.startswith(prefix)]:
+            self._progress_entries.pop(key, None)
+            tree = getattr(self, "progress_tree", None)
+            if tree is not None and tree.exists(key):
+                tree.delete(key)
+        states = getattr(self, "_monitor_progress_states", {})
+        for key in [key for key in states if key.startswith(prefix)]:
+            states.pop(key, None)
+        self._deleting_accounts.discard(account_id)
+        self._refresh_main_account_choices()
+        self._refresh_log_accounts()
+        try:
+            self._refresh_slot_plan()
+        except (OSError, ValueError) as exc:
+            self._log(f"[实时监控] 名额配置无效：{exc}\n")
+        if leftover is None:
+            self._log(f"[账号] 已删除账号「{name}」\n")
+        else:
+            self._log(f"[账号] 已删除账号「{name}」，但它的文件夹没能删干净，可以手动删除：{leftover}\n")
 
     def _selected_view_account(self) -> str:
         return getattr(self, "_view_account_id", "default")
@@ -3928,7 +4039,9 @@ class _App(LinkDownloadUI):
             return
         win = self.tk.Toplevel(self.root)
         win.title("Telegram 下载器 - 实时日志")
-        win.geometry(f"{self._px(850)}x{self._px(480)}")
+        width, height = self._px(850), self._px(480)
+        x, y = ui_theme.centered_position(self.root, width, height)  # Over the app, not a desktop corner.
+        win.geometry(f"{width}x{height}+{x}+{y}")
         body = self.ttk.Frame(win, padding=self._px(10))
         body.pack(fill="both", expand=True)
         self.ttk.Button(body, text="跳转最新", command=lambda: view.see("end")).pack(
@@ -3954,7 +4067,9 @@ class _App(LinkDownloadUI):
             return
         win = self.tk.Toplevel(self.root)
         win.title("Telegram 下载器 - 下载记录")
-        win.geometry(f"{self._px(850)}x{self._px(480)}")
+        width, height = self._px(850), self._px(480)
+        x, y = ui_theme.centered_position(self.root, width, height)  # Over the app, not a desktop corner.
+        win.geometry(f"{width}x{height}+{x}+{y}")
         body = self.ttk.Frame(win, padding=self._px(10))
         body.pack(fill="both", expand=True)
         self.ttk.Button(body, text="跳转最新", command=lambda: view.see("end")).pack(
@@ -4543,7 +4658,7 @@ class _App(LinkDownloadUI):
                 self._save_monitor_details(changes)
 
         self.root.after(0, apply)
-        print(f"已加载 {len(rows)} 个群组/频道。点选一个,然后『下载所选』。")
+        print(f"已加载 {len(rows)} 个群组 / 频道。在左侧选一个，就能在右边各页操作。")
 
     def _filter_dialog_tree(self) -> None:
         rows = getattr(self, "_dialog_rows", [])
@@ -4554,7 +4669,8 @@ class _App(LinkDownloadUI):
         self.tree.delete(*self.tree.get_children())
         for row in visible:
             iid = str(row[0])
-            self.tree.insert("", "end", iid=iid, values=row[:3])
+            kind = _DIALOG_KIND_LABELS.get(str(row[1]), row[1])
+            self.tree.insert("", "end", iid=iid, values=(row[0], kind, row[2]))
             if iid == chosen:
                 self.tree.selection_set(iid)
         self.dialog_search_count.set(f"{len(visible)} / {len(rows)}")
@@ -4582,7 +4698,7 @@ class _App(LinkDownloadUI):
             return
         target = self._selected_target()
         if not target:
-            self.messagebox.showwarning("未选择", "请先在列表里选一个群组/频道,或手动输入。")
+            self.messagebox.showwarning("未选择", "请先在左侧列表选一个群组 / 频道，或在列表下方手动输入。")
             return
         types_raw = self._types_string()
         if not types_raw:
@@ -4603,7 +4719,7 @@ class _App(LinkDownloadUI):
                                    on_progress=self._manual_progress(job.account),
                                    gui_slots=getattr(self, "_slots", None),
                                    stop_event=job.stop, account_id=job.account)
-            print("下载完成。点『打开下载文件夹』查看。")
+            print("下载完成。点窗口底部的「打开文件夹」查看。")
         self._submit_manual(job, self.download_btn, download, transfer=True)
 
     def _manual_capacity_available(self, account: str, workers: int) -> bool:
@@ -4653,7 +4769,7 @@ class _App(LinkDownloadUI):
             return
         target = self._selected_target()
         if not target:
-            self.messagebox.showwarning("未选择", "请先在列表里选一个群组/频道,或手动输入。")
+            self.messagebox.showwarning("未选择", "请先在左侧列表选一个群组 / 频道，或在列表下方手动输入。")
             return
         limit = self.p_limit.get().strip()
         opts = {
@@ -4740,8 +4856,8 @@ class _App(LinkDownloadUI):
             ("api_hash", "api_hash", self.api_hash_var, True),
             ("proxy_host", "SOCKS5 主机（留空则不用代理）", self.proxy_host_var, False),
             ("proxy_port", "SOCKS5 端口（例如 1080）", self.proxy_port_var, False),
-            ("proxy_username", "代理用户名（可空）", self.proxy_username_var, False),
-            ("proxy_password", "代理密码（可空）", self.proxy_password_var, True),
+            ("proxy_username", "代理用户名（选填）", self.proxy_username_var, False),
+            ("proxy_password", "代理密码（选填）", self.proxy_password_var, True),
             ("download_dir", "下载目录", self.download_dir_var, False),
             ("temp_download_dir", "分块临时目录（建议 SSD，留空=下载目录）", self.temp_download_dir_var, False),
             ("phone", "手机号（选填，带国际区号）", None, False),
@@ -4749,7 +4865,7 @@ class _App(LinkDownloadUI):
         draft = {key: tk.StringVar(master=win, value=original[key])
                  for key, _label, _main_var, _secret in fields}
         remark = tk.StringVar(master=win, value=account.name)
-        ttk.Label(body, text="本地备注（可留空）").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(body, text="本地备注（选填）").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(body, textvariable=remark, width=43).grid(row=0, column=1, sticky="we", **pad)
         for row, (key, label, _main_var, secret) in enumerate(fields, start=1):
             ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", **pad)
@@ -4761,7 +4877,7 @@ class _App(LinkDownloadUI):
             body,
             text=("当前账号已启用 tdln；关闭 tdln 后可修改 SSD 缓存。"
                   if tdln_locked else
-                  "SSD 缓存：最大 20 GiB，至少保留 10 GiB 可用空间；满额排队等待，不回退机械盘"),
+                  "SSD 缓存：最多占用 20 GiB，磁盘至少留 10 GiB 空闲；占满时新文件排队等待，不会改存到下载目录"),
             style="Muted.TLabel",
         ).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", **pad)
         ttk.Button(body, text="检查并清理残留缓存", command=lambda: self._manual_cache_cleanup(
@@ -4822,6 +4938,16 @@ class _App(LinkDownloadUI):
         ttk.Button(body, text="保存", command=save_and_close, style="Accent.TButton").grid(
             row=len(fields) + 2, column=1, sticky="e", **pad
         )
+        if settings_account_id != DEFAULT_ACCOUNT:
+            # Kept apart from Save; it always asks first (default "No").
+            ttk.Separator(body).grid(row=len(fields) + 3, column=0, columnspan=2, sticky="ew",
+                                     padx=pad["padx"], pady=self._px(10))
+            danger = ttk.Frame(body)
+            danger.grid(row=len(fields) + 4, column=0, columnspan=2, sticky="w", **pad)
+            ttk.Button(danger, text="删除此账号…",
+                       command=lambda: self._confirm_delete_account(settings_account_id, win)).pack(side="left")
+            ttk.Label(danger, text="删除后不能恢复；已下载的文件不会删除", style="Muted.TLabel").pack(
+                side="left", padx=(self._px(10), 0))
         self._show_centered_settings(win)
 
     # ---------- lifecycle ----------

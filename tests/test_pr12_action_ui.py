@@ -136,7 +136,7 @@ def test_log_tools_hide_and_return_after_resize_without_resetting_filter(desktop
         assert all(b.winfo_viewable() == (tab == app._progress_tab) for b in app._progress_actions.values())
 
 
-def test_cancel_is_in_more_menu_and_retry_requires_separate_requeue_click(desktop, monkeypatch):
+def test_cancel_sits_right_away_from_stop_and_retry_requires_separate_requeue_click(desktop, monkeypatch):
     app = desktop
     app._monitor_active = True
     app._monitor_download_future = Future()
@@ -146,12 +146,14 @@ def test_cancel_is_in_more_menu_and_retry_requires_separate_requeue_click(deskto
     app._refresh_monitor_button()
     app.root.update()
     buttons = {b.cget("text"): b for b in app.monitor_button.master.winfo_children()}
-    assert "停止监控（下载不中断）" in buttons and "取消本账号下载…" not in buttons
-    more = buttons["更多操作"]
-    menu = more.nametowidget(str(more.cget("menu")))
-    assert menu.entrycget(0, "label") == "取消本账号下载…"
-    menu.invoke(0)
+    assert "停止监控（下载不中断）" in buttons and "更多操作" not in buttons
+    cancel = buttons["取消本账号下载…"]
+    assert cancel.pack_info()["side"] == "right"  # Not next to the stop button.
+    assert cancel.winfo_rootx() > app.monitor_button.winfo_rootx() + app.monitor_button.winfo_width()
+    app._cancel_current_download = Mock()
+    cancel.invoke()
     app.messagebox.askyesno.assert_called_once()
+    app._cancel_current_download.assert_not_called()  # Declining the prompt interrupts nothing.
 
     history = Mock()
     history.stopped_media_downloads.return_value = [
