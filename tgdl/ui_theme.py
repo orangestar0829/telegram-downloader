@@ -67,6 +67,50 @@ def enable_high_dpi() -> None:
             pass
 
 
+def _redraw_window_client(hwnd: int) -> bool:
+    """Repaint the Tk client and its children without requesting a background erase."""
+    import ctypes
+    from ctypes import wintypes
+
+    redraw = ctypes.windll.user32.RedrawWindow
+    redraw.argtypes = (wintypes.HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT)
+    redraw.restype = wintypes.BOOL
+    # RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW
+    return bool(redraw(hwnd, None, None, 0x0001 | 0x0080 | 0x0100))
+
+
+def repaint_after_restore(root: tk.Misc) -> None:
+    """Refresh the main window once on Windows remaps, not on startup or resize."""
+    if sys.platform != "win32":
+        return
+    mapped_once = False
+    pending = False
+
+    def repaint() -> None:
+        nonlocal pending
+        pending = False
+        try:
+            if root.winfo_viewable():
+                _redraw_window_client(root.winfo_id())
+        except (AttributeError, OSError, tk.TclError):
+            # The window may have been destroyed, or Win32 unavailable.
+            pass
+
+    def on_map(event) -> None:
+        nonlocal mapped_once, pending
+        # A Toplevel binding also sees its descendants' Map events.
+        if event.widget is not root:
+            return
+        if not mapped_once:
+            mapped_once = True
+            return
+        if not pending:
+            pending = True
+            root.after_idle(repaint)
+
+    root.bind("<Map>", on_map, add="+")
+
+
 class Theme:
     """Scale helper, fonts and images shared by every window of one root."""
 

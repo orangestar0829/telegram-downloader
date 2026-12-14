@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from math import ceil
+import asyncio
 import time
 
-from telethon import TelegramClient
+from telethon import TelegramClient, functions
+from telethon.network import MTProtoSender
+from telethon.tl.alltlobjects import LAYER
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from telethon import errors
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
@@ -235,6 +239,41 @@ class DiagnosticTelegramClient(TelegramClient):
         # Only its successful CDN bytes may belong to this account's scope.
         client._tgdl_cdn_parent = self
         return client
+
+    async def _create_exported_sender(self, dc_id):
+        """Own the new media sender until Telethon can publish it in its cache."""
+        # Telethon 1.46 opens two transport tasks *before* generating the key.
+        # Its _borrow_exported_sender only registers the sender once this
+        # method returns. A realtime sibling win can cancel us in that gap.
+        dc = await self._get_dc(dc_id)
+        wire = self._connection(
+            dc.ip_address, dc.port, dc.id, loggers=self._log,
+            proxy=self._proxy, local_addr=self._local_addr,
+        )
+        sender = MTProtoSender(None, loggers=self._log)
+        try:
+            await sender.connect(wire)
+            auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            init = copy(self._init_request)
+            init.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+            await sender.send(functions.InvokeWithLayerRequest(LAYER, init))
+            return sender
+        except (Exception, asyncio.CancelledError) as failure:
+            # Only this uncached sender belongs to us. Join its disconnect
+            # before releasing the borrow lock, including on repeated stop.
+            closing = asyncio.gather(sender.disconnect(), return_exceptions=True)
+            interrupted = None
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError as exc:
+                    interrupted = exc
+            issue, = closing.result()
+            if isinstance(issue, BaseException):
+                self._log[__name__].warning("Media DC cleanup failed: %s", type(issue).__name__)
+            if interrupted is not None and not isinstance(failure, asyncio.CancelledError):
+                raise interrupted
+            raise
 
     async def _borrow_exported_sender(self, dc_id):
         sender = await super()._borrow_exported_sender(dc_id)

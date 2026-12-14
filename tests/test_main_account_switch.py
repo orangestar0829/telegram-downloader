@@ -200,7 +200,7 @@ def test_switch_uses_b_config_channel_list_and_monitor_without_modifying_a(tmp_p
     app._monitor_start_stop()
     assert visited == ["B"]
     assert app._monitor_active is True
-    assert app.monitor_button.options["text"] == "停止监控（下载不中断）"
+    assert app.monitor_button.options["text"] == "停止监控"
 
     # Switching back restores A's data, not B's.
     app._switch_main_account("default")
