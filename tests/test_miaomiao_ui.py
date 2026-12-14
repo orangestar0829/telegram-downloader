@@ -67,6 +67,25 @@ def test_single_selection_preview_never_submits_for_download(dialog):
         assert part in summary
 
 
+def test_catalog_numbers_all_44_rows_but_submits_original_page_local_folder(dialog):
+    # Even folders with identical names and counts must remain distinguishable.
+    folders = tuple(Folder(i % 10 + 1, "同名", 8, i // 10 + 1) for i in range(44))
+    dialog._submit.return_value = _done(Catalog(70, folders))
+    dialog._start("folders")
+    labels = next(call.kwargs["values"] for call in dialog._folder.configure.call_args_list
+                  if call.kwargs.get("values"))
+    assert labels == tuple(f"{n} · 同名（8 条）" for n in range(1, 45))
+
+    for ordinal in (1, 10, 11, 12, 20, 21, 40, 41, 44):
+        index = ordinal - 1
+        dialog._folder.current.return_value = index
+        dialog._submit.return_value = _done(Manifest(70, (), 0, (folders[index],)))
+        dialog._start("preview")
+        selected, = dialog._submit.call_args.kwargs["folders"]
+        assert selected is folders[index]
+        assert (selected.page, selected.number) == (index // 10 + 1, index % 10 + 1)
+
+
 def test_bad_handle_blank_keywords_and_mismatched_manifest_fail_closed(dialog):
     dialog._bot.get.return_value = "https://example.invalid/?start=abc"
     dialog._start("folders")

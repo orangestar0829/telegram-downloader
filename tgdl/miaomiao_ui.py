@@ -203,8 +203,10 @@ class MiaomiaoDialog:
                     raise TGDLInputError("未找到可试跑的文件夹。")
                 self._catalog = result
                 self._identity.configure(text=f"Bot ID：{result.bot_id}")
+                # Button numbers can restart on each page; only the display is global.
                 self._folder.configure(values=tuple(
-                    f"{f.number} · {f.name}（{f.count} 条）" for f in result.folders))
+                    f"{ordinal} · {f.name}（{f.count} 条）"
+                    for ordinal, f in enumerate(result.folders, start=1)))
                 self._reset_preview()
             else:
                 if (result.bot_id != self._catalog.bot_id or result.completed != folders
