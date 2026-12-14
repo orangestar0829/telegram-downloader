@@ -1,0 +1,424 @@
+"""Single-folder, metadata-only trial for the 妙妙屋 bot, on a caller-owned client.
+
+A command starts a fresh conversation window. Each action consumes one new
+menu (or an edit of the last menu). Never follow links, invent callback data,
+save messages, or send a second click when the result is uncertain. This
+does not override the shared client's own transport retries or flood waits.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+import re
+
+from telethon import types as tl
+from telethon.errors import FloodWaitError, FloodPremiumWaitError
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+
+from tgdl.downloader import _media_variant, classify_message, document_filename
+from tgdl.errors import TGDLInputError
+
+_POLL_SECONDS = 1.0
+_REPLY_TIMEOUT = 60.0
+_RPC_TIMEOUT = 20.0
+_MAX_WINDOW = 100
+_MAX_PAGES = 20
+_MAX_BATCHES = 50
+
+_FOLDER_LIST = "文件夹列表"
+_NEXT_PAGE = "下一页"
+_VIEW = "查看内容"
+_NEXT_BATCH = "点击查看下一组"
+_BATCH_END = "当前批次发送完成"
+_FOLDER_END = "文件夹内容发送完成"
+_PROMPT = re.compile(
+    r"验证|密码|人机|扣除|扣费|支付|付费|购买|付款|消耗|解锁|充值|花费|"
+    r"银币|金币|余额不足|星币|收费|转账|captcha|password|payment|pay\b|stars\b", re.I,
+)
+_PAGE = re.compile(r"共\s*(\d+)\s*个文件夹\s*[（(]\s*第\s*(\d+)\s*/\s*(\d+)\s*页\s*[）)]")
+_ROW = re.compile(r"(\d+)\s*[.、]\s*[📁📂]\s*(.+?)\s*[（(]\s*(\d+)\s*条\s*[）)]")
+
+
+class BotError(TGDLInputError):
+    """An intentionally short, safe-to-display error without private chat text."""
+
+
+@dataclass(frozen=True)
+class Folder:
+    number: int
+    name: str
+    count: int
+    page: int
+
+
+@dataclass(frozen=True)
+class Catalog:
+    bot_id: int
+    folders: tuple[Folder, ...]
+
+
+@dataclass(frozen=True)
+class Item:
+    folder: Folder
+    message_id: int
+    grouped_id: int | None
+    size: int | None
+    kind: str
+    file_name: str
+    media_id: int
+
+
+@dataclass(frozen=True)
+class Manifest:
+    bot_id: int
+    items: tuple[Item, ...]
+    filtered: int
+    completed: tuple[Folder, ...]
+    received: int = 0  # Bot's reported message count, not an attachment count.
+    filtered_groups: int = 0
+
+
+def validate_bot_username(text: str) -> str:
+    handle = text.strip()
+    if not re.fullmatch(r"@[a-zA-Z][a-zA-Z0-9_]{3,31}", handle):
+        raise BotError("请输入妙妙屋 Bot 的 @用户名，不要填写分享链接。")
+    return handle
+
+
+async def _rpc(action):
+    try:
+        return await asyncio.wait_for(action, timeout=_RPC_TIMEOUT)
+    except (FloodWaitError, FloodPremiumWaitError) as exc:
+        raise BotError(f"Telegram 限流，请至少等待 {exc.seconds} 秒后再试。") from None
+    except asyncio.TimeoutError:
+        raise BotError("Telegram 请求超时，已停止，请先在聊天中确认结果。") from None
+    except Exception:
+        raise BotError("Telegram 请求失败，已停止，请检查账号、Bot 和网络。") from None
+
+
+async def resolve_bot(client, bot_username: str, expected_bot_id: int | None = None) -> tl.User:
+    handle = validate_bot_username(bot_username)
+    user = await _rpc(client.get_entity(handle))
+    if (not isinstance(user, tl.User) or not user.bot or user.deleted or user.fake or user.scam
+            or not user.id or user.send_paid_messages_stars
+            or (user.username or "").casefold() != handle[1:].casefold()):
+        raise BotError("未找到匹配的免费 Bot 私聊，请核对用户名。")
+    name = (user.first_name or "") + (user.last_name or "")
+    if "".join(name.split()).casefold() != "妙妙屋【严】选bot":
+        raise BotError("Bot 显示名称与妙妙屋不匹配，未发送命令。")
+    if expected_bot_id is not None and user.id != expected_bot_id:
+        raise BotError("Bot 身份已变化，请重新读取目录。")
+    return user
+
+
+def _label(text: str) -> str:
+    # Strip only the known menu decorations, never extra words or prices.
+    return re.sub(r"^[🗂➡📋✅🤖📁📂]\s*", "", text.replace("\ufe0f", "").strip())
+
+
+def _text(msg) -> str:
+    return (msg.message or "").strip().replace("\ufe0f", "")
+
+
+def _title(msg) -> str:
+    return _label(_text(msg).partition("\n")[0])
+
+
+def _check_prompt(text: str):
+    # The welcome message includes an informational balance, not a charge.
+    text = re.sub(r"(?m)^\s*💰?\s*您的银币余额\s*[:：]\s*\d+\s*$", "", text)
+    if _PROMPT.search(text):
+        raise BotError("Bot 提示付费、验证或其他人工操作，已停止。")
+
+
+def _callback(msg, label: str) -> bytes:
+    if not isinstance(msg.reply_markup, tl.ReplyInlineMarkup):
+        raise BotError("未找到当前菜单的内联按钮，已停止。")
+    matches = [b for row in msg.reply_markup.rows for b in row.buttons if _label(b.text) == label]
+    if len(matches) != 1:
+        raise BotError("菜单按钮缺失或不唯一，已停止。")
+    button = matches[0]
+    if (not isinstance(button, tl.KeyboardInlineButton)
+            or not isinstance(button.type, tl.InlineButtonTypeCallback)
+            or button.type.requires_password or not button.type.data):
+        raise BotError("按钮不是普通回调，已停止，不会打开链接或进行验证。")
+    return button.type.data
+
+
+def _menu_identity(msg):
+    return msg.id, msg.message, bytes(msg.reply_markup) if msg.reply_markup else b""
+
+
+def _check_panel(panel):
+    if (panel.fwd_from or panel.via_bot_id or panel.grouped_id is not None or panel.noforwards
+            or not isinstance(panel.media, (type(None), tl.MessageMediaEmpty, tl.MessageMediaWebPage))):
+        raise BotError("菜单来源或类型不符合预期，已停止。")
+    _check_prompt(_text(panel))
+
+
+def _parse_page(menu, expected_page: int) -> tuple[int, int, list[Folder]]:
+    lines = [s.strip() for s in _text(menu).splitlines() if s.strip()]
+    match = _PAGE.fullmatch(lines[1]) if len(lines) > 2 else None
+    if _title(menu) != _FOLDER_LIST or not match:
+        raise BotError("无法识别文件夹列表，已停止。")
+    total, page, pages = map(int, match.groups())
+    if not (page == expected_page <= pages <= _MAX_PAGES and pages <= total):
+        raise BotError("文件夹分页重复、顺序异常或超过试跑上限。")
+    folders = []
+    for line in lines[2:]:
+        row = _ROW.fullmatch(line)
+        if not row:
+            raise BotError("文件夹列表格式已变化，请在聊天中核对。")
+        number, name, count = row.groups()
+        folder = Folder(int(number), name.strip(), int(count), page)
+        if folder.number <= 0 or not folder.name or any(f.number == folder.number for f in folders):
+            raise BotError("目录编号重复或文件夹名称为空，已停止。")
+        _callback(menu, number)
+        folders.append(folder)
+    return total, pages, folders
+
+
+def _one_count(msg, pattern: str) -> int:
+    numbers = re.findall(pattern, _text(msg))
+    if len(numbers) != 1:
+        raise BotError("无法确认消息数量，已停止。")
+    return int(numbers[0])
+
+
+def _batch_progress(menu, previous: int, total: int) -> tuple[int, bool]:
+    title = _title(menu)
+    if title == _FOLDER_END and _BATCH_END not in _text(menu):
+        if isinstance(menu.reply_markup, tl.ReplyInlineMarkup) and any(
+                "下一组" in b.text for row in menu.reply_markup.rows for b in row.buttons):
+            raise BotError("结束提示仍包含下一组，无法确认进度。")
+        if _one_count(menu, r"共发送\s*(\d+)\s*条消息") == total > previous:
+            return total, True
+    if title == _BATCH_END and _FOLDER_END not in _text(menu):
+        values = re.findall(r"已发送\s*[:：]\s*(\d+)\s*/\s*(\d+)\s*条消息", _text(menu))
+        if len(values) == 1:
+            sent, reported = map(int, values[0])
+            if previous < sent < reported == total:
+                return sent, False
+    raise BotError("发送进度未推进或与目录不符，已停止，未重复点击。")
+
+
+def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
+    media = message.media
+    if (message.noforwards or not isinstance(media, (tl.MessageMediaDocument, tl.MessageMediaPhoto))
+            or media.ttl_seconds):
+        return None
+    payload = media.document if isinstance(media, tl.MessageMediaDocument) else media.photo
+    if not isinstance(payload, (tl.Document, tl.Photo)):
+        return None
+    kind = classify_message(message)
+    if not kind:
+        return None
+    size, suffix = _media_variant(message)
+    name = document_filename(payload) or f"{message.id}{suffix or ''}"
+    return Item(folder, message.id, message.grouped_id, size, kind, name, payload.id)
+
+
+def _group(msg):
+    return ("album", msg.grouped_id) if msg.grouped_id is not None else ("message", msg.id)
+
+
+def _manifest(bot_id, folder, messages, keywords, received):
+    # Delay filtering until the whole trial is complete: an album's only
+    # caption may be on its last member, even across a batch boundary.
+    ads = {_group(m) for m in messages if any(k in _text(m).casefold() for k in keywords)}
+    kept, filtered = {}, 0
+    for msg in messages:
+        item = item_from_message(folder, msg)
+        if item is None:
+            continue
+        if _group(msg) in ads:
+            filtered += 1
+        else:
+            kept.setdefault((item.kind, item.media_id), item)
+    return Manifest(bot_id, tuple(kept.values()), filtered, (folder,), received, len(ads))
+
+
+class _Trial:
+    def __init__(self, client, bot, progress, cancelled, keywords=()):
+        self.client, self.bot = client, bot
+        self.progress, self.cancelled = progress, cancelled
+        self.keywords = keywords
+        self.high = 0
+
+    def check(self):
+        if self.cancelled and self.cancelled():
+            raise BotError("已停止妙妙屋试跑。")
+
+    def report(self, status):
+        if self.progress:
+            self.progress(status)
+        self.check()
+
+    def _verify(self, msg):
+        if (not isinstance(msg, tl.Message) or not isinstance(msg.peer_id, tl.PeerUser)
+                or msg.peer_id.user_id != self.bot.id or msg.sender_id != self.bot.id or msg.out):
+            raise BotError("Bot 私聊出现其他操作或消息来源不符，已停止。")
+        if isinstance(msg.media, (tl.MessageMediaInvoice, tl.MessageMediaPaidMedia)):
+            raise BotError("Bot 请求付费，已停止。")
+
+    async def _current(self, old, *, waiting=False):
+        msg = await _rpc(self.client.get_messages(self.bot, ids=old.id))
+        if msg is None and waiting:  # Bot may replace a deleted menu with a fresh one.
+            return None
+        self._verify(msg)
+        if msg.id != old.id:
+            raise BotError("原菜单已失效，请重新读取目录。")
+        return msg
+
+    async def click(self, menu, label, *, collect=None):
+        """Recheck both the latest chat position and the exact keyboard before clicking."""
+        self.check()
+        latest = await _rpc(self.client.get_messages(self.bot, limit=1))
+        if not latest or latest[0].id != self.high:
+            raise BotError("聊天内容已变化，请重新读取目录。")
+        current = latest[0] if menu.id == self.high else await self._current(menu)
+        self._verify(current)
+        _check_panel(current)
+        if _menu_identity(current) != _menu_identity(menu):
+            raise BotError("菜单已变化，请重新读取目录。")
+        data = _callback(current, label)
+        self.check()
+        answer = await _rpc(self.client(GetBotCallbackAnswerRequest(
+            peer=self.bot, msg_id=current.id, data=data,
+        )))
+        if (not isinstance(answer, tl.messages.BotCallbackAnswer) or answer.alert or answer.has_url
+                or answer.url or answer.native_ui):
+            raise BotError("Bot 需要人工确认或打开链接，已停止。")
+        _check_prompt(answer.message or "")
+        return await self.reply(current, collect)
+
+    async def reply(self, old=None, collect=None):
+        try:
+            return await asyncio.wait_for(self._poll(old, collect), timeout=_REPLY_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise BotError("等待 Bot 回复超时，已停止，未重复点击。") from None
+
+    async def _poll(self, old, collect):
+        settled = None
+        while True:
+            self.check()
+            await asyncio.sleep(_POLL_SECONDS)
+            self.check()
+            # Read one bounded action window, not the account's old history.
+            rows = await _rpc(self.client.get_messages(self.bot, min_id=self.high, limit=_MAX_WINDOW))
+            if len(rows) >= _MAX_WINDOW:
+                raise BotError("单批消息超过安全上限，无法确认完整范围。")
+            panels, messages = [], {}
+            cursor = self.high
+            for msg in reversed(rows):
+                self._verify(msg)
+                if msg.id <= cursor:
+                    raise BotError("收到过期的 Bot 回复，已停止。")
+                cursor = msg.id
+                if isinstance(msg.media, (tl.MessageMediaDocument, tl.MessageMediaPhoto)):
+                    if collect is None:
+                        raise BotError("目录操作收到意外附件，已停止。")
+                    messages[msg.id] = msg
+                    continue
+                text = _text(msg)
+                _check_prompt(text)
+                if _title(msg) in (_BATCH_END, _FOLDER_END):
+                    panels.append(msg)
+                elif collect is not None and any(k in text.casefold() for k in self.keywords):
+                    messages[msg.id] = msg  # A text ad can have its own inline links.
+                elif msg.reply_markup:
+                    panels.append(msg)
+                elif collect is not None:
+                    messages[msg.id] = msg
+            if not panels and old is not None:
+                edited = await self._current(old, waiting=True)
+                if edited and _menu_identity(edited) != _menu_identity(old) and (
+                        edited.reply_markup or _title(edited) in (_BATCH_END, _FOLDER_END)):
+                    panels.append(edited)
+            if not panels:
+                continue
+            if len(panels) != 1:
+                raise BotError("收到多个菜单，无法确认当前回复。")
+            panel = panels[0]
+            _check_panel(panel)
+            if collect is not None:
+                # The old panel might be edited between the history read and
+                # the ID lookup. Wait for a stable window, including late albums.
+                snapshot = _menu_identity(panel), tuple(messages)
+                if settled != snapshot:
+                    settled = snapshot
+                    continue
+                if not messages or (panel.id != getattr(old, "id", None) and panel.id < max(messages)):
+                    raise BotError("批次内容缺失或结束后仍有消息，无法确认范围。")
+                collect.extend(messages.values())
+            self.high = max(self.high, panel.id, *messages)
+            self.check()
+            return panel
+
+    async def pages(self):
+        self.report("正在读取妙妙屋文件夹列表…")
+        command = await _rpc(self.client.send_message(self.bot, "/start"))
+        if (not isinstance(command, tl.Message) or not command.out or command.chat_id != self.bot.id
+                or command.id <= 0):
+            raise BotError("无法确认命令所在的会话，已停止。")
+        self.high = command.id
+        welcome = await self.reply()
+        if _title(welcome) != "欢迎使用网盘机器人" or "资源统计" not in _text(welcome):
+            raise BotError("未识别到妙妙屋欢迎菜单，已停止。")
+        menu = await self.click(welcome, _FOLDER_LIST)
+        total, pages, folders = _parse_page(menu, 1)
+        seen = 0
+        for page in range(1, pages + 1):
+            if page > 1:
+                menu = await self.click(menu, _NEXT_PAGE)
+                new_total, new_pages, folders = _parse_page(menu, page)
+                if (new_total, new_pages) != (total, pages):
+                    raise BotError("目录页数或总数已变化，请重新读取。")
+            seen += len(folders)
+            if (page < pages and seen >= total) or (page == pages and seen != total):
+                raise BotError("目录数量与列表不符，请重新读取。")
+            self.report(f"读取目录：第 {page}/{pages} 页")
+            yield menu, folders
+
+
+async def list_folders(client, bot_username: str, *, progress=None, cancelled=None) -> Catalog:
+    """List metadata only. Never open a folder or send its contents."""
+    bot = await resolve_bot(client, bot_username)
+    trial = _Trial(client, bot, progress, cancelled)
+    folders = []
+    async for _, page in trial.pages():
+        folders.extend(page)
+    return Catalog(bot.id, tuple(folders))
+
+
+async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
+                       keywords: Sequence[str] = ("赞助",), *, expected_bot_id: int,
+                       progress=None, cancelled=None) -> Manifest:
+    """Re-open exactly one chosen folder; only return a manifest on explicit completion."""
+    if len(selected) != 1 or not isinstance(selected[0], Folder) or not expected_bot_id:
+        raise BotError("试跑只支持一个已确认的 Bot 文件夹。")
+    folder = selected[0]
+    words = tuple(word.strip().casefold() for word in keywords if word.strip())
+    if not words:
+        raise BotError("请至少填写一个广告关键词。")
+    bot = await resolve_bot(client, bot_username, expected_bot_id)
+    trial = _Trial(client, bot, progress, cancelled, words)
+    async for menu, folders in trial.pages():
+        if folders[0].page == folder.page:
+            if folder not in folders:
+                break
+            detail = await trial.click(menu, str(folder.number))
+            if (_title(detail) != folder.name or "内容统计" not in _text(detail)
+                    or _one_count(detail, r"消息数\s*[:：]\s*(\d+)\s*条") != folder.count):
+                raise BotError("目录详情与选择不符，请重新读取。")
+            trial.report(f"正在试跑：0/{folder.count} 条")
+            rows, previous = [], 0
+            for batch in range(_MAX_BATCHES):
+                detail = await trial.click(detail, _NEXT_BATCH if batch else _VIEW, collect=rows)
+                previous, complete = _batch_progress(detail, previous, folder.count)
+                trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
+                if complete:
+                    return _manifest(bot.id, folder, rows, words, previous)
+            raise BotError("试跑批次数已达安全上限，已停止。")
+    raise BotError("所选目录已变化，请重新读取。")

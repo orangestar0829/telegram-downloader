@@ -3051,7 +3051,7 @@ class _App(LinkDownloadUI):
             return None
         return ManualAction(account, runtime.client, runtime, settings)
 
-    def _submit_manual(self, job, button, work, *, transfer=False):
+    def _submit_manual(self, job, button, work, *, transfer=False, return_result=False):
         if getattr(self, "_closing", False) or self._task_running(button):
             return
         if transfer and self._manual_transfer_busy():
@@ -3076,10 +3076,14 @@ class _App(LinkDownloadUI):
                     job.runtime.manual_actions.add(job)
                 if transfer:
                     self._download_task = task
-                await work(job.client, job.settings)
+                return await work(job.client, job.settings)
             except asyncio.CancelledError:
+                if return_result:
+                    raise
                 self._log("[下载] 已取消浏览媒体、解析或手动下载任务；已保存的文件不会删除\n")
             except Exception as exc:
+                if return_result:
+                    raise
                 self._log(f"[手动操作] 失败：{exc}\n")
             finally:
                 if job.runtime is not None:
@@ -3108,6 +3112,54 @@ class _App(LinkDownloadUI):
                     self._finish_close()
             self.root.after(0, retire)
         future.add_done_callback(finished)
+        return future
+
+    def _open_miaomiao_trial(self):
+        from tgdl.miaomiao_ui import MiaomiaoDialog
+
+        if getattr(self, "_closing", False):
+            return
+        current = getattr(self, "_miaomiao_dialog", None)
+        if current is not None and current.window.winfo_exists():
+            current.window.lift()
+            return
+        account = self._selected_view_account()
+        self._miaomiao_dialog = MiaomiaoDialog(
+            self.root, account_identity.label(account),
+            lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
+        )
+
+    def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
+                               expected_bot_id, status, cancel):
+        from tgdl.miaomiao_bot import list_folders, scan_folders
+
+        def rejected(message):
+            result = concurrent.futures.Future()
+            result.set_exception(TGDLInputError(message))
+            return result
+
+        if self._selected_view_account() != account:
+            return rejected("当前账号已切换，请关闭此窗口后重新打开")
+        if ((action == "folders" and (folders or expected_bot_id is not None))
+                or (action == "preview" and (len(folders) != 1 or not expected_bot_id))
+                or action not in ("folders", "preview")):
+            return rejected("试跑只支持读取 Bot 目录和检查一个已选文件夹")
+        job = self._pin_manual_action()
+        if job is None or job.client is None:
+            return rejected("请先登录当前 Telegram 账号")
+
+        async def run(client, _settings):
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            if action == "folders":
+                return await list_folders(client, bot, progress=status, cancelled=cancel.is_set)
+            return await scan_folders(
+                client, bot, folders, keywords, expected_bot_id=expected_bot_id,
+                progress=status, cancelled=cancel.is_set,
+            )
+
+        return (self._submit_manual(job, self._miaomiao_button, run, return_result=True)
+                or rejected("已有妙妙屋 Bot 操作，或 TGD 正在关闭"))
 
     def _manual_busy_notice(self):
         owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
