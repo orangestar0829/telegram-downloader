@@ -1,7 +1,11 @@
 """Import-level smoke tests for the GUI module (no display required)."""
 
-from tgdl import gui
+import gc
 from types import SimpleNamespace
+
+import pytest
+
+from tgdl import gui
 
 
 def test_gui_exposes_run_gui() -> None:
@@ -111,12 +115,25 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
 
 
 def _tk_root():
-    import pytest
     tk = pytest.importorskip("tkinter")
     try:
         return tk, tk.Tk()
     except tk.TclError:
         pytest.skip("Tk display unavailable")
+
+
+@pytest.fixture
+def tk_window():
+    tk, root = _tk_root()
+    try:
+        yield tk, root
+    finally:
+        try:
+            root.destroy()
+        finally:
+            # Callback cycles can hold Tk variables after destroy. Collect on
+            # the Tcl owner thread, not in some later download worker.
+            gc.collect()
 
 
 def _settle(root, seconds=0.8):
@@ -127,124 +144,115 @@ def _settle(root, seconds=0.8):
         time.sleep(0.05)
 
 
-def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(monkeypatch):
-    tk, root = _tk_root()
+def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(tk_window, monkeypatch):
+    tk, root = tk_window
     from tkinter import scrolledtext, ttk
 
-    try:
-        root.geometry("1100x900")
-        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
-        _settle(root)
-        # The list fills the sidebar instead of being capped at a few rows.
-        first, last = app.tree.yview()
-        assert round((last - first) * 30) > 10
-        assert app.tree["displaycolumns"] == ("name", "kind")
-        app.tree.yview_moveto(1)
-        assert app.tree.yview()[1] == 1
+    root.geometry("1100x900")
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+    _settle(root)
+    # The list fills the sidebar instead of being capped at a few rows.
+    first, last = app.tree.yview()
+    assert round((last - first) * 30) > 10
+    assert app.tree["displaycolumns"] == ("name", "kind")
+    app.tree.yview_moveto(1)
+    assert app.tree.yview()[1] == 1
 
-        def layout():
-            return (app.tree.winfo_height(), app.feature_tabs.winfo_y(),
-                    app.feature_tabs.winfo_height(), app.main_split.sashpos(0),
-                    app.body_split.sashpos(0))
+    def layout():
+        return (app.tree.winfo_height(), app.feature_tabs.winfo_y(),
+                app.feature_tabs.winfo_height(), app.main_split.sashpos(0),
+                app.body_split.sashpos(0))
 
-        panes = [app.main_split.nametowidget(name) for name in app.main_split.panes()]
-        for height in (900, 620):
-            root.geometry(f"1100x{height}")
-            _settle(root, 0.3)
-            before = layout()
-            for page in app.feature_tabs.tabs():
-                app.feature_tabs.select(page)
-                root.update()
-                assert layout() == before
-            assert app.feature_tabs.winfo_viewable()
-            assert panes[1].winfo_height() > 0
-    finally:
-        root.destroy()
-
-
-def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(monkeypatch):
-    tk, root = _tk_root()
-    from tkinter import scrolledtext, ttk
-
-    try:
-        root.minsize(790, 620)
-        root.geometry("790x620+20+20")
-        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
-        _settle(root)
-        tab = app.feature_tabs.nametowidget(app.feature_tabs.select())
-        canvas = next(widget for widget in tab.winfo_children() if isinstance(widget, tk.Canvas))
-        # Wide monitor rows scroll sideways instead of squeezing the name column.
-        assert app.monitor_tree.xview()[1] < 1
-        app.monitor_tree.xview_moveto(1)
-        assert app.monitor_tree.xview()[1] == 1
-        canvas.yview_moveto(1)
-        root.update()
-        button = app.monitor_button
-        button.event_generate("<FocusIn>")
-        root.update()
-        button_top = button.winfo_rooty() - canvas.winfo_rooty()
-        assert 0 <= button_top
-        assert button_top + button.winfo_height() <= canvas.winfo_height()
-
-        compact_height = canvas.winfo_height()
-        root.geometry("1100x900+20+20")
+    panes = [app.main_split.nametowidget(name) for name in app.main_split.panes()]
+    for height in (900, 620):
+        root.geometry(f"1100x{height}")
         _settle(root, 0.3)
-        assert canvas.winfo_height() > compact_height
-
-        # A 900 px window is not a promise of enough space: font metrics and
-        # display scaling affect both the monitor form and the log pane.
-        content, = canvas.winfo_children()
-        if canvas.winfo_height() < content.winfo_reqheight():
-            first, last = canvas.yview()
-            assert last - first < 1
-            # Growing the window by just the missing pixels can grow only the
-            # logs. Budget for their natural height and the measured chrome.
-            logs = app.log_tabs.master
-            chrome = root.winfo_height() - canvas.winfo_height() - logs.winfo_height()
-            height = (chrome + content.winfo_reqheight()
-                      + max(logs.winfo_height(), logs.winfo_reqheight()) + app._px(24))
-            # Tk can otherwise cap the test window at the runner's desktop size.
-            max_width, max_height = root.maxsize()
-            root.maxsize(max(max_width, 1100), max(max_height, height))
-            root.geometry(f"1100x{height}+20+20")
-            _settle(root, 0.3)
-        assert canvas.winfo_height() >= content.winfo_reqheight()
-        assert canvas.yview() == (0.0, 1.0)
-    finally:
-        root.destroy()
+        before = layout()
+        for page in app.feature_tabs.tabs():
+            app.feature_tabs.select(page)
+            root.update()
+            assert layout() == before
+        assert app.feature_tabs.winfo_viewable()
+        assert panes[1].winfo_height() > 0
 
 
-def test_collapsed_sidebar_blocks_actions_on_the_hidden_selection(monkeypatch):
-    tk, root = _tk_root()
+def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(tk_window, monkeypatch):
+    tk, root = tk_window
     from tkinter import scrolledtext, ttk
 
-    try:
-        root.geometry("1100x900")
-        app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
-        _settle(root)
-        notices = []
-        app.messagebox = SimpleNamespace(showinfo=lambda *a, **kw: notices.append(a),
-                                         showwarning=lambda *a, **kw: notices.append(a))
-        width = app.body_split.sashpos(0)
-        app.tree.selection_set(app.tree.get_children()[0])
-        app._toggle_sidebar()
-        root.update()
-        assert len(app.body_split.panes()) == 1
-        assert app._monitor_add_button.instate(["disabled"])
-        assert app._monitor_add_hint.winfo_manager() == "pack"
-        assert app._open_monitor_dialog(editing=False) is None
-        assert notices and notices[-1][0] == "频道列表已收起"
-        assert app._sidebar_layout()[0] is False
+    root.minsize(790, 620)
+    root.geometry("790x620+20+20")
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+    _settle(root)
+    tab = app.feature_tabs.nametowidget(app.feature_tabs.select())
+    canvas = next(widget for widget in tab.winfo_children() if isinstance(widget, tk.Canvas))
+    # Wide monitor rows scroll sideways instead of squeezing the name column.
+    assert app.monitor_tree.xview()[1] < 1
+    app.monitor_tree.xview_moveto(1)
+    assert app.monitor_tree.xview()[1] == 1
+    canvas.yview_moveto(1)
+    root.update()
+    button = app.monitor_button
+    button.event_generate("<FocusIn>")
+    root.update()
+    button_top = button.winfo_rooty() - canvas.winfo_rooty()
+    assert 0 <= button_top
+    assert button_top + button.winfo_height() <= canvas.winfo_height()
 
-        app._toggle_sidebar()
+    compact_height = canvas.winfo_height()
+    root.geometry("1100x900+20+20")
+    _settle(root, 0.3)
+    assert canvas.winfo_height() > compact_height
+
+    # A 900 px window is not a promise of enough space: font metrics and
+    # display scaling affect both the monitor form and the log pane.
+    content, = canvas.winfo_children()
+    if canvas.winfo_height() < content.winfo_reqheight():
+        first, last = canvas.yview()
+        assert last - first < 1
+        # Growing the window by just the missing pixels can grow only the
+        # logs. Budget for their natural height and the measured chrome.
+        logs = app.log_tabs.master
+        chrome = root.winfo_height() - canvas.winfo_height() - logs.winfo_height()
+        height = (chrome + content.winfo_reqheight()
+                  + max(logs.winfo_height(), logs.winfo_reqheight()) + app._px(24))
+        # Tk can otherwise cap the test window at the runner's desktop size.
+        max_width, max_height = root.maxsize()
+        root.maxsize(max(max_width, 1100), max(max_height, height))
+        root.geometry(f"1100x{height}+20+20")
         _settle(root, 0.3)
-        assert len(app.body_split.panes()) == 2
-        assert not app._monitor_add_button.instate(["disabled"])
-        assert app._monitor_add_hint.winfo_manager() == ""
-        assert abs(app.body_split.sashpos(0) - width) <= 2
-        assert not app._channel_list_hidden()
-    finally:
-        root.destroy()
+    assert canvas.winfo_height() >= content.winfo_reqheight()
+    assert canvas.yview() == (0.0, 1.0)
+
+
+def test_collapsed_sidebar_blocks_actions_on_the_hidden_selection(tk_window, monkeypatch):
+    tk, root = tk_window
+    from tkinter import scrolledtext, ttk
+
+    root.geometry("1100x900")
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch)
+    _settle(root)
+    notices = []
+    app.messagebox = SimpleNamespace(showinfo=lambda *a, **kw: notices.append(a),
+                                     showwarning=lambda *a, **kw: notices.append(a))
+    width = app.body_split.sashpos(0)
+    app.tree.selection_set(app.tree.get_children()[0])
+    app._toggle_sidebar()
+    root.update()
+    assert len(app.body_split.panes()) == 1
+    assert app._monitor_add_button.instate(["disabled"])
+    assert app._monitor_add_hint.winfo_manager() == "pack"
+    assert app._open_monitor_dialog(editing=False) is None
+    assert notices and notices[-1][0] == "频道列表已收起"
+    assert app._sidebar_layout()[0] is False
+
+    app._toggle_sidebar()
+    _settle(root, 0.3)
+    assert len(app.body_split.panes()) == 2
+    assert not app._monitor_add_button.instate(["disabled"])
+    assert app._monitor_add_hint.winfo_manager() == ""
+    assert abs(app.body_split.sashpos(0) - width) <= 2
+    assert not app._channel_list_hidden()
 
 
 def test_window_resize_reserves_room_for_the_progress_tab():
@@ -285,68 +293,62 @@ def _descendants(widget):
         yield from _descendants(child)
 
 
-def test_monitor_table_keeps_all_values_but_shows_the_useful_columns():
-    tk, root = _tk_root()
+def test_monitor_table_keeps_all_values_but_shows_the_useful_columns(tk_window):
+    tk, root = tk_window
     from tkinter import ttk
 
-    try:
-        app = _monitor_app(root, tk, ttk)
-        tree = app.monitor_tree
-        assert int(tree.cget("height")) == 5
-        assert len(tree["columns"]) == 10
-        assert tree["displaycolumns"] == ("name", "enabled", "next", "mode", "types",
-                                          "minutes", "direction")
-        assert tree.cget("yscrollcommand") and tree.cget("xscrollcommand")
-        assert app.monitor_button.cget("style") == "Accent.TButton"
-    finally:
-        root.destroy()
+    app = _monitor_app(root, tk, ttk)
+    tree = app.monitor_tree
+    assert int(tree.cget("height")) == 5
+    assert len(tree["columns"]) == 10
+    assert tree["displaycolumns"] == ("name", "enabled", "next", "mode", "types",
+                                      "minutes", "direction")
+    assert tree.cget("yscrollcommand") and tree.cget("xscrollcommand")
+    assert app.monitor_button.cget("style") == "Accent.TButton"
 
 
-def test_monitor_dialog_edits_the_shared_form_and_restores_it_on_cancel():
-    tk, root = _tk_root()
+def test_monitor_dialog_edits_the_shared_form_and_restores_it_on_cancel(tk_window):
+    tk, root = tk_window
     from tkinter import ttk
 
-    try:
-        app = _monitor_app(root, tk, ttk)
-        saved = []
-        app._monitor_add = lambda: saved.append(app.monitor_minutes_var.get()) or True
+    app = _monitor_app(root, tk, ttk)
+    saved = []
+    app._monitor_add = lambda: saved.append(app.monitor_minutes_var.get()) or True
 
-        win = app._open_monitor_dialog(editing=False)
+    win = app._open_monitor_dialog(editing=False)
+    root.update()
+    direction = next(w for w in _descendants(win) if isinstance(w, ttk.Combobox)
+                     and str(w.cget("textvariable")) == str(app.monitor_direction_var))
+    minutes = next(w for w in _descendants(win) if isinstance(w, ttk.Entry)
+                   and not isinstance(w, ttk.Combobox)
+                   and str(w.cget("textvariable")) == str(app.monitor_minutes_var))
+    assert str(direction.cget("state")) == "readonly"
+    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
+    assert str(direction.cget("state")) == "disabled"
+    assert str(minutes.cget("state")) == "disabled"
+    app.monitor_comments.set(True)
+    assert str(direction.cget("state")) == "readonly"
+    app.monitor_minutes_var.set("30")
+
+    def press(window, text):
+        next(w for w in _descendants(window) if isinstance(w, ttk.Button)
+             and w.cget("text") == text).invoke()
         root.update()
-        direction = next(w for w in _descendants(win) if isinstance(w, ttk.Combobox)
-                         and str(w.cget("textvariable")) == str(app.monitor_direction_var))
-        minutes = next(w for w in _descendants(win) if isinstance(w, ttk.Entry)
-                       and not isinstance(w, ttk.Combobox)
-                       and str(w.cget("textvariable")) == str(app.monitor_minutes_var))
-        assert str(direction.cget("state")) == "readonly"
-        app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
-        assert str(direction.cget("state")) == "disabled"
-        assert str(minutes.cget("state")) == "disabled"
-        app.monitor_comments.set(True)
-        assert str(direction.cget("state")) == "readonly"
-        app.monitor_minutes_var.set("30")
 
-        def press(window, text):
-            next(w for w in _descendants(window) if isinstance(w, ttk.Button)
-                 and w.cget("text") == text).invoke()
-            root.update()
+    press(win, "取消")
+    assert not win.winfo_exists()
+    assert app.monitor_minutes_var.get() == "15"
+    assert app.monitor_mode_var.get() == gui.MONITOR_MODE_LABELS[gui.SCHEDULED]
+    assert app.monitor_comments.get() is False
 
-        press(win, "取消")
-        assert not win.winfo_exists()
-        assert app.monitor_minutes_var.get() == "15"
-        assert app.monitor_mode_var.get() == gui.MONITOR_MODE_LABELS[gui.SCHEDULED]
-        assert app.monitor_comments.get() is False
-
-        win = app._open_monitor_dialog(editing=False)
-        app.monitor_minutes_var.set("45")
-        press(win, "保存")
-        assert saved == ["45"]
-        assert not win.winfo_exists()
-        assert app.monitor_minutes_var.get() == "45"
-        # Traces from closed dialogs must not touch destroyed widgets.
-        app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
-    finally:
-        root.destroy()
+    win = app._open_monitor_dialog(editing=False)
+    app.monitor_minutes_var.set("45")
+    press(win, "保存")
+    assert saved == ["45"]
+    assert not win.winfo_exists()
+    assert app.monitor_minutes_var.get() == "45"
+    # Traces from closed dialogs must not touch destroyed widgets.
+    app.monitor_mode_var.set(gui.MONITOR_MODE_LABELS[gui.REALTIME])
 
 
 def test_realtime_row_shows_comment_scan_direction_only_when_comments_enabled():
@@ -429,15 +431,10 @@ def test_startup_cleanup_waits_for_main_window_and_runs_off_tk(monkeypatch):
                for identity, ssd, _, include_old_layout in calls)
 
 
-def test_mapped_window_remains_responsive_during_slow_cleanup():
+def test_mapped_window_remains_responsive_during_slow_cleanup(tk_window):
     import threading
 
-    import pytest
-    tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("Tk display unavailable")
+    _, root = tk_window
 
     entered, release, done = threading.Event(), threading.Event(), threading.Event()
     try:
@@ -467,4 +464,3 @@ def test_mapped_window_remains_responsive_during_slow_cleanup():
         release.set()
         if entered.is_set():
             assert done.wait(2)
-        root.destroy()
