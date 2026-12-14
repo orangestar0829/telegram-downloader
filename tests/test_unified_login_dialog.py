@@ -254,6 +254,7 @@ def test_login_dialog_opens_over_the_main_window_and_follows_its_size(monkeypatc
     from PIL import Image
 
     from tgdl import ui_theme
+    from tgdl.window_state import ClientArea, primary_client_area
 
     try:
         root = tk.Tk()
@@ -278,8 +279,16 @@ def test_login_dialog_opens_over_the_main_window_and_follows_its_size(monkeypatc
         assert ry <= y and y + h <= ry + rh
 
     try:
-        ui_theme.ensure_theme(root)
-        root.geometry("1000x900+600+250")
+        theme = ui_theme.ensure_theme(root)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        area = primary_client_area(sw, sh, theme.scale) or ClientArea(0, 0, sw, sh)
+        # Keep the owner visibly off-centre but inside the work area. On a
+        # 1024-wide runner the old +600 origin forced correct screen clamping
+        # instead of testing centring (edge clamping is tested in test_ui_theme).
+        width, height = min(1000, area.width * 2 // 3), min(900, area.height)
+        x = area.left + (area.width - width) * 3 // 4
+        y = area.top + (area.height - height) // 3
+        root.geometry(f"{width}x{height}+{x}+{y}")
         settle()
         monkeypatch.setattr(login_dialog, "qr_image",
                             lambda _url, pixels=280: Image.new("RGB", (pixels, pixels), "white"))
