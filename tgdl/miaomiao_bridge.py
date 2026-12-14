@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tgdl.accounts import DEFAULT_ACCOUNT
+from tgdl.disk_probe import finish_file_write
 from tgdl.errors import TGDLInputError
 from tgdl.miaomiao_bot import Catalog, Folder, Manifest, validate_bot_username
 from tgdl.paths import data_dir
@@ -39,7 +40,8 @@ class LoginPin:
     def current(self, *, draining=False):
         # Telethon's _self_id is its local cache, populated by get_me(). No
         # get_me(), session file, or network request is involved in restoration.
-        if (self.client is None or getattr(self.client, "session", None) is not self.session
+        if (self.app._manual_account_blocked(self.account_id)
+                or self.client is None or getattr(self.client, "session", None) is not self.session
                 or getattr(self.client, "_self_id", self.telegram_id) != self.telegram_id):
             return False
         if self.account_id == DEFAULT_ACCOUNT:
@@ -197,7 +199,9 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
                 return restore_batch(**options)
 
             scope.require_current()
-            restored = await asyncio.to_thread(read_checkpoint)
+            # Keep the manual reservation until an already opened SQLite
+            # connection closes, even when the user cancels the restore.
+            restored = await finish_file_write(read_checkpoint)
             scope.require_current()
             return restored
         return await scan_selected(

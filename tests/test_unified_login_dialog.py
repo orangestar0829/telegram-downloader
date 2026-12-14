@@ -243,3 +243,72 @@ def test_same_login_entry_points_are_pinned_to_originating_account(tmp_path, mon
     app.on_login()
     assert len(dialogs) == 2
     assert submitted[-1].endswith("start_default")
+
+
+def test_login_dialog_opens_over_the_main_window_and_follows_its_size(monkeypatch):
+    import time
+
+    tk = pytest.importorskip("tkinter")
+    from tkinter import ttk
+
+    from PIL import Image
+
+    from tgdl import ui_theme
+    from tgdl.window_state import ClientArea, primary_client_area
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+
+    def settle(seconds=0.4):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+
+    def box(window):
+        window.update_idletasks()
+        return (window.winfo_rootx(), window.winfo_rooty(),
+                window.winfo_width(), window.winfo_height())
+
+    def centred_inside_root(window):
+        rx, ry, rw, rh = box(root)
+        x, y, w, h = box(window)
+        assert abs((x + w // 2) - (rx + rw // 2)) < 40
+        assert ry <= y and y + h <= ry + rh
+
+    try:
+        theme = ui_theme.ensure_theme(root)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        area = primary_client_area(sw, sh, theme.scale) or ClientArea(0, 0, sw, sh)
+        # Keep the owner visibly off-centre but inside the work area. On a
+        # 1024-wide runner the old +600 origin forced correct screen clamping
+        # instead of testing centring (edge clamping is tested in test_ui_theme).
+        width, height = min(1000, area.width * 2 // 3), min(900, area.height)
+        x = area.left + (area.width - width) * 3 // 4
+        y = area.top + (area.height - height) // 3
+        root.geometry(f"{width}x{height}+{x}+{y}")
+        settle()
+        monkeypatch.setattr(login_dialog, "qr_image",
+                            lambda _url, pixels=280: Image.new("RGB", (pixels, pixels), "white"))
+        dialog = login_dialog.TelegramLoginDialog(
+            SimpleNamespace(tk=tk, ttk=ttk, root=root), "A", on_close=lambda _dialog: None)
+        settle()
+        centred_inside_root(dialog.win)  # Not the desktop's top-left corner.
+        small = box(dialog.win)
+
+        dialog._update(dialog.flow.generation, login_dialog.LoginUpdate("qr", "scan", qr_url="x"))
+        settle()
+        assert box(dialog.win)[3] > small[3]
+        centred_inside_root(dialog.win)  # The QR code made it taller; still centred.
+
+        dialog.win.geometry("+40+50")
+        settle()
+        moved = box(dialog.win)[:2]
+        dialog._update(dialog.flow.generation, login_dialog.LoginUpdate("qr", "again", qr_url="y"))
+        settle()
+        assert box(dialog.win)[:2] == moved  # A QR refresh never undoes the user's drag.
+        dialog.cancel()
+    finally:
+        root.destroy()

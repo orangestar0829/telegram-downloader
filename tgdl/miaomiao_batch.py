@@ -1,7 +1,6 @@
 """Explicit, serialized catalog traversal. No download jobs or stored Bot replies."""
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
@@ -12,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import unicodedata
 
+from tgdl.disk_probe import finish_file_write
 from tgdl.miaomiao_bot import (
     BotError, Catalog, Folder, Item, Manifest, _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
     _Trial, _retained_manifest, _rpc, _scan_folder, resolve_bot, validate_bot_username,
@@ -211,7 +211,9 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
             return _restore(result, path)
 
         check()
-        saved = await asyncio.to_thread(read_checkpoint)
+        # A cancelled scan must not release its account while SQLite is still
+        # open. Cancel queued work, but drain a worker that already started.
+        saved = await finish_file_write(read_checkpoint)
         check()
         if (not saved or saved.high != completed.high
                 or len(saved.folders) != len(completed.folders)):
@@ -241,7 +243,7 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
             trial.high = result.high
             part, terminal = await _scan_folder(trial, folder, catalog,
                                                 previous_terminal=previous_terminal)
-            await asyncio.to_thread(_save, path, result, part, trial.high)
+            await finish_file_write(_save, path, result, part, trial.high)
             result = _append(result, part, trial.high)
             if on_checkpoint:
                 on_checkpoint(result)

@@ -45,7 +45,7 @@ class LinkDownloadUI:
         self._link_url = tk.StringVar()
         self._link_origin = tk.StringVar()
         self._link_scope = tk.StringVar(value="single")
-        for i, (label, var) in enumerate((("消息链接", self._link_url), ("频道原帖（可选）", self._link_origin))):
+        for i, (label, var) in enumerate((("消息链接", self._link_url), ("频道原帖（选填）", self._link_origin))):
             ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=px(4))
             entry = ttk.Entry(frame, textvariable=var)
             entry.grid(row=i, column=1, sticky="ew", padx=(px(10), 0), pady=px(4))

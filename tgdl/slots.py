@@ -32,7 +32,7 @@ def make_plan(accounts: Iterable[tuple[str, int, Iterable[Mapping]]], *,
               validate_all: bool = True, validate_account: str | None = None) -> SlotPlan:
     """Each configured account reserves its own live lanes."""
     if any(not 0 <= value <= 8 for value in (extras or {}).values()):
-        raise ValueError("实时额外槽位必须在 0–8 范围内。")
+        raise ValueError("实时额外名额必须在 0–8 范围内。")
     owners: dict[int, str] = {}
     limits: dict[str, int] = {}
     streams: dict[str, tuple[dict, ...]] = {}

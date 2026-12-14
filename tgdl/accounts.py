@@ -1,8 +1,12 @@
 """Per-account configuration locations with backwards-compatible migration."""
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +15,70 @@ from tgdl.paths import data_file_present, prepare_data_dir
 
 DEFAULT_ACCOUNT = "default"
 _SAFE_ID = re.compile(r"^[a-z0-9_-]{1,48}$")
+
+
+def _plain_entry(
+    path: Path, *, directory: bool = False, dir_fd: int | None = None,
+) -> tuple[int, int] | None:
+    """Missing is retryable. Never follow a link or assume an I/O error means absent."""
+    try:
+        info = (path.lstat() if dir_fd is None else
+                os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"账号数据路径包含重解析点：{path.name}")
+    if not (stat.S_ISDIR(info.st_mode) if directory else
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        raise OSError(f"账号数据路径不是独立的普通文件或目录：{path.name}")
+    return info.st_dev, info.st_ino
+
+
+def _checked_directory(path: Path) -> tuple[int, int] | None:
+    # lstat on the leaf alone follows a junction/symlink in any parent.
+    path = path.absolute()
+    for parent in reversed(path.parents):
+        if _plain_entry(parent, directory=True) is None:
+            return None
+    return _plain_entry(path, directory=True)
+
+
+def _clear_account_files(folder: Path, files: tuple[Path, ...]) -> None:
+    identity = _checked_directory(folder)
+    if identity is None:
+        return
+    # Inspect every candidate before removing the first, including SQLite sidecars.
+    candidates = [(path, _plain_entry(path)) for path in files]
+    fd = None
+    try:
+        if os.unlink in os.supports_dir_fd:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != identity:
+                raise OSError("账号目录已变更，请重试。")
+        for path, expected in candidates:
+            if expected is None:
+                continue
+            if fd is None and _checked_directory(folder) != identity:
+                raise OSError("账号目录已变更，请重试。")
+            if _plain_entry(path, dir_fd=fd) != expected:
+                raise OSError("账号数据已变更，请重试。")
+            if fd is not None:
+                os.unlink(path.name, dir_fd=fd)
+            else:  # Windows does not support dir_fd.
+                path.unlink()
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if _checked_directory(folder) != identity:
+        raise OSError("账号目录已变更，请重试。")
+    try:
+        folder.rmdir()  # Empty only. Downloads and even unknown empty directories stay.
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        if _checked_directory(folder) != identity or any(_plain_entry(p) for p in files):
+            raise OSError("账号数据已变更，请重试。") from None
 
 
 @dataclass(frozen=True)
@@ -46,7 +114,10 @@ class AccountRegistry:
             # An optional display setting must not block access to any account.
             raw_remark = ""
         remark = raw_remark.strip() if isinstance(raw_remark, str) else ""
-        result = [Account(DEFAULT_ACCOUNT, remark)]
+        return [Account(DEFAULT_ACCOUNT, remark), *self._secondary_accounts()]
+
+    def _secondary_accounts(self) -> list[Account]:
+        result = []
         if not data_file_present(self.registry_file):
             return result
         rows = json.loads(self.registry_file.read_text(encoding="utf-8"))
@@ -68,12 +139,20 @@ class AccountRegistry:
     @staticmethod
     def _write_json(path: Path, data: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
+        # Do not truncate a pre-existing file or follow an old .tmp link.
+        temporary = None
         try:
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".",
+                suffix=".tmp", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(data, stream, ensure_ascii=False, indent=2)
             temporary.replace(path)
+            temporary = None
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _write(self, rows: list[Account]) -> None:
         # Older builds require a nonempty name when reading accounts.json.
@@ -117,6 +196,33 @@ class AccountRegistry:
         if not any(a.id == account_id for a in rows):
             raise ValueError("Unknown account")
         self._write([Account(a.id, name if a.id == account_id else a.name) for a in rows])
+
+    def remove(self, account_id: str) -> None:
+        """Clear known secondary-account files before unlisting the account.
+
+        A locked file or failed registry write raises and leaves a retryable
+        entry. A retry tolerates already removed files, not unsafe paths.
+        """
+        self.validate(account_id)
+        if account_id == DEFAULT_ACCOUNT:
+            raise ValueError("原账号不能删除")
+        root = _checked_directory(self.root)
+        index = _plain_entry(self.registry_file)
+        rows = self._secondary_accounts()
+        if not any(a.id == account_id for a in rows):
+            raise ValueError("Unknown account")
+        session = self.session_path(account_id).with_suffix(".session")
+        monitor = self.monitor_path(account_id)
+        # Session first: a Windows session lock should leave settings intact.
+        # tdln stores may be shared, and neither a download nor a backup is ours.
+        _clear_account_files(session.parent, (
+            session, *(session.with_name(session.name + suffix) for suffix in ("-wal", "-shm", "-journal")),
+            monitor, monitor.with_suffix(".tmp"), self.env_path(account_id),
+        ))
+        if (_checked_directory(self.root) != root or _plain_entry(self.registry_file) != index
+                or self._secondary_accounts() != rows):
+            raise OSError("账号列表已变更，请重试。")
+        self._write([a for a in rows if a.id != account_id])
 
     def account_dir(self, account_id: str) -> Path:
         self.validate(account_id)

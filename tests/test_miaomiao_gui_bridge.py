@@ -20,7 +20,7 @@ def options(**overrides):
 def app_for_trial():
     app = _App.__new__(_App)
     app._selected_view_account = Mock(return_value="alpha")
-    app._pin_manual_action = Mock(return_value=SimpleNamespace(client=object()))
+    app._pin_manual_action = Mock(return_value=SimpleNamespace(account="alpha", client=object()))
     app._submit_manual = Mock(return_value=Future())
     app._miaomiao_button = object()
     return app
@@ -42,6 +42,71 @@ def test_trials_do_not_cross_accounts():
     with pytest.raises(ValueError, match="账号已切换"):
         app._submit_miaomiao_trial("beta", "preview", **options()).result()
     app._pin_manual_action.assert_not_called()
+
+
+def test_trial_rechecks_manual_owner_before_submission():
+    app = app_for_trial()
+    app._pin_manual_action.return_value.account = "beta"
+    with pytest.raises(ValueError, match="账号已切换"):
+        app._submit_miaomiao_trial("alpha", "preview", **options()).result()
+    app._submit_manual.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["_account_cleanup_pending", "_removed_account_ids"])
+def test_queued_bot_entry_cannot_reuse_an_account_after_cleanup(tmp_path, monkeypatch, state):
+    from tests.test_manual_account_actions import manual_app
+    from tgdl import miaomiao_ui
+    from tgdl.miaomiao_bridge import LoginPin
+
+    app, owner, _, _, _ = manual_app(tmp_path)
+    factory = Mock()
+    monkeypatch.setattr(miaomiao_ui, "MiaomiaoDialog", factory)
+    job = app._pin_manual_action()
+    login = LoginPin.capture(app, job, 91)
+    assert login.current()
+    setattr(app, state, {owner.id})
+    app._open_miaomiao_trial()
+    factory.assert_not_called()
+    assert not login.current() and not login.current(draining=True)
+    assert app._pin_manual_action() is None
+    assert app._submit_manual(job, Mock(), AsyncMock(), return_result=True) is None
+    assert not app.loop.tasks
+
+
+def test_bot_constructor_failure_releases_account_reservation(tmp_path, monkeypatch):
+    from tests.test_account_delete_lifecycle import _begin, _connected, _stopped
+    from tgdl import miaomiao_ui
+
+    case = _connected(tmp_path)
+    factory = Mock(side_effect=RuntimeError("window failed"))
+    monkeypatch.setattr(miaomiao_ui, "MiaomiaoDialog", factory)
+    with pytest.raises(RuntimeError, match="window failed"):
+        case.app._open_miaomiao_trial()
+    poll = _begin(case)
+    _stopped(case)
+    poll()
+    assert not case.session.exists()
+
+
+def test_new_bot_admission_cannot_replace_unretired_job(tmp_path):
+    from tests.test_manual_account_actions import manual_app
+
+    app, owner, runtime, pump, _ = manual_app(tmp_path)
+    button, work = Mock(), AsyncMock()
+
+    async def scenario():
+        reserved = app._pin_manual_action()
+        first = app._submit_manual(reserved, button, work, return_result=True)
+        await app.loop.drain()
+        assert first.done() and not runtime.manual_actions
+        app._switch_main_account("default")
+        assert app._submit_manual(app._pin_manual_action(), button, work, return_result=True) is None
+        assert app._manual_jobs[button] is reserved and reserved.account == owner.id
+        work.assert_awaited_once()
+        pump()
+        assert button not in app._manual_jobs
+
+    asyncio.run(scenario())
 
 
 def test_approved_single_folder_uses_manual_action_without_transfer(monkeypatch):

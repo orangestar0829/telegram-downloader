@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -432,6 +433,49 @@ def test_cancel_mid_second_folder_keeps_first_prefix_without_partial_items(tmp_p
     asyncio.run(run_cancel())
     assert restore(tmp_path).manifest.completed == (FIRST,)
     assert (228, b"next-data") not in chat.actions
+
+
+@pytest.mark.parametrize("operation", ["_save", "_restore"])
+def test_cancel_does_not_release_a_scan_while_checkpoint_worker_is_running(tmp_path, monkeypatch, operation):
+    completed = None
+    if operation == "_restore":
+        prefix = []
+        completed = run(Chat(FIRST, SECOND), tmp_path, on_checkpoint=prefix.append,
+                        cancelled=lambda: bool(prefix))
+        assert completed.manifest.completed == (FIRST,)
+
+    chat = Chat(FIRST, SECOND)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = getattr(batch, operation)
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        try:
+            return original(*args)
+        finally:
+            finished.set()
+
+    async def scenario():
+        task = asyncio.create_task(batch.scan_selected(
+            chat, expected_bot_id=BOT, completed=completed, **options(tmp_path)))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not task.done()  # Tk and the runtime must retain their ownership.
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert finished.is_set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(batch, operation, slow)
+        asyncio.run(scenario())
+    assert chat.starts == (1 if operation == "_save" else 0)
+    assert restore(tmp_path).manifest.completed == (FIRST,)
 
 
 def test_same_folder_duplicate_carries_its_own_album_proof_across_restart(tmp_path):
