@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 import re
 import unicodedata
 
@@ -102,6 +103,7 @@ class Item:
     kind: str
     file_name: str
     media_id: int
+    caption_digest: str = sha256(b"").hexdigest()
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,8 @@ class Manifest:
     completed: tuple[Folder, ...]
     received: int = 0  # Bot's reported message count, not an attachment count.
     filtered_groups: int = 0
+    # Verification evidence only. Duplicate media are not extra download choices.
+    album_members: tuple[Item, ...] = ()
 
 
 def validate_bot_username(text: str) -> str:
@@ -281,7 +285,8 @@ def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
         return None
     size, suffix = _media_variant(message)
     name = document_filename(payload) or f"{message.id}{suffix or ''}"
-    return Item(folder, message.id, message.grouped_id, size, kind, name, payload.id)
+    return Item(folder, message.id, message.grouped_id, size, kind, name, payload.id,
+                sha256(_text(message).encode()).hexdigest())
 
 
 def _group(msg):
@@ -293,18 +298,33 @@ def _ad_groups(messages, keywords):
     return {_group(m) for m in messages if any(k in _text(m).casefold() for k in keywords)}
 
 
+def _retained_manifest(bot_id, folder, retained, filtered, received, groups):
+    # A duplicate payload may be the only captioned member of another album.
+    # Deduplicate what can be downloaded, never the message IDs to recheck.
+    kept, albums = {}, []
+    for item in retained:
+        if item.grouped_id is not None:
+            albums.append(item)
+        kept.setdefault((item.kind, item.media_id), item)
+    return Manifest(bot_id, tuple(kept.values()), filtered, (folder,), received, groups,
+                    tuple(albums))
+
+
 def _manifest(bot_id, folder, messages, keywords, received):
     ads = _ad_groups(messages, keywords)
-    kept, filtered = {}, 0
+    retained, unbound, filtered = [], set(), 0
     for msg in messages:
         item = item_from_message(folder, msg)
         if item is None:
-            continue
-        if _group(msg) in ads:
+            if msg.grouped_id is not None:
+                unbound.add(msg.grouped_id)
+        elif _group(msg) in ads:
             filtered += 1
         else:
-            kept.setdefault((item.kind, item.media_id), item)
-    return Manifest(bot_id, tuple(kept.values()), filtered, (folder,), received, len(ads))
+            retained.append(item)
+    if any(item.grouped_id in unbound for item in retained):
+        raise BotError("相册包含无法核实的成员，请在聊天中核对。")
+    return _retained_manifest(bot_id, folder, retained, filtered, received, len(ads))
 
 
 class _Trial:
@@ -314,6 +334,7 @@ class _Trial:
         self.keywords = keywords
         self.high = 0
         self.read_only = False
+        self.received = 0
 
     def check(self):
         if self.cancelled and self.cancelled():
@@ -340,19 +361,28 @@ class _Trial:
             raise BotError("原菜单已失效，请重新读取目录。")
         return msg
 
-    async def click(self, menu, label, *, expected_titles, collect=None):
-        """Recheck both the latest chat position and the exact keyboard before clicking."""
+    async def confirm_menu(self, menu):
+        """Recheck both the latest chat position and the exact keyboard."""
         self.check()
-        if self.read_only:
-            raise BotError("上次按钮回执未识别，已停止，未继续点击。")
         latest = await _rpc(self.client.get_messages(self.bot, limit=1))
         if not latest or latest[0].id != self.high:
             raise BotError("聊天内容已变化，请重新读取目录。")
+        self._verify(latest[0])
         current = latest[0] if menu.id == self.high else await self._current(menu)
         self._verify(current)
         _check_panel(current)
         if _menu_identity(current) != _menu_identity(menu):
             raise BotError("菜单已变化，请重新读取目录。")
+        self.check()
+        return current
+
+    async def click(self, menu, label, *, expected_titles, collect=None):
+        if self.read_only:
+            raise BotError("上次按钮回执未识别，已停止，未继续点击。")
+        # A fully cached read need not suspend. Deliver pending task cancellation
+        # before checking the menu, never after submitting the next callback.
+        await asyncio.sleep(0)
+        current = await self.confirm_menu(menu)
         data = _callback(current, label)
         self.check()
         request = GetBotCallbackAnswerRequest(peer=self.bot, msg_id=current.id, data=data)
@@ -466,11 +496,13 @@ class _Trial:
             self.check()
             return panel
 
-    async def pages(self):
+    async def pages(self, catalog: Catalog | None = None):
         self.report("正在读取妙妙屋文件夹列表…")
+        await asyncio.sleep(0)
+        self.check()
         command = await _rpc(self.client.send_message(self.bot, "/start"))
         if (not isinstance(command, tl.Message) or not command.out or command.chat_id != self.bot.id
-                or command.id <= 0):
+                or command.id <= self.high):
             raise BotError("无法确认命令所在的会话，已停止。")
         self.high = command.id
         welcome = await self.reply()
@@ -485,6 +517,10 @@ class _Trial:
                 new_total, new_pages, folders = _parse_page(menu, page)
                 if (new_total, new_pages) != (total, pages):
                     raise BotError("目录页数或总数已变化，请重新读取。")
+            if catalog is not None and (
+                    total != len(catalog.folders) or pages != catalog.folders[-1].page
+                    or tuple(folders) != tuple(f for f in catalog.folders if f.page == page)):
+                raise BotError("目录内容或分页已变化，请重新读取。")
             seen += len(folders)
             if (page < pages and seen >= total) or (page == pages and seen != total):
                 raise BotError("目录数量与列表不符，请重新读取。")
@@ -514,7 +550,13 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
         raise BotError("请至少填写一个广告关键词。")
     bot = await resolve_bot(client, bot_username, expected_bot_id)
     trial = _Trial(client, bot, progress, cancelled, words)
-    async for menu, folders in trial.pages():
+    manifest, _ = await _scan_folder(trial, folder)
+    return manifest
+
+
+async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = None):
+    """Only a complete, reconciled folder can advance the next conversation."""
+    async for menu, folders in trial.pages(catalog):
         if folders[0].page == folder.page:
             if folder not in folders:
                 break
@@ -522,7 +564,8 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
             if (_title(detail) != folder.name or "内容统计" not in _text(detail)
                     or _one_count(detail, r"消息数\s*[:：]\s*(\d+)\s*条") != folder.count):
                 raise BotError("目录详情与选择不符，请重新读取。")
-            trial.report(f"正在试跑：0/{folder.count} 条")
+            action = "正在扫描" if catalog is not None else "正在试跑"
+            trial.report(f"{action}：0/{folder.count} 条")
             rows, previous = [], 0
             for batch in range(_MAX_BATCHES):
                 before = len(rows)
@@ -543,9 +586,9 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
                         raise BotError("本批回执未识别，尚未收到文件夹结束提示，未点击下一组。")
                     if _NOTICE_REVIEW.search(unicodedata.normalize("NFKC", _text(detail))):
                         raise BotError("文件夹结束提示包含需要核对的信息，已停止。")
-                previous = sent
+                trial.received = previous = sent
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
                 if complete:
-                    return _manifest(bot.id, folder, rows, words, previous)
+                    return _manifest(trial.bot.id, folder, rows, trial.keywords, previous), detail
             raise BotError("试跑批次数已达安全上限，已停止。")
     raise BotError("所选目录已变化，请重新读取。")
