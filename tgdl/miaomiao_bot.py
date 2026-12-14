@@ -287,10 +287,22 @@ class _Trial:
         answer = await _rpc(self.client(GetBotCallbackAnswerRequest(
             peer=self.bot, msg_id=current.id, data=data,
         )))
-        if (not isinstance(answer, tl.messages.BotCallbackAnswer) or answer.alert or answer.has_url
-                or answer.url or answer.native_ui):
-            raise BotError("Bot 需要人工确认或打开链接，已停止。")
-        _check_prompt(answer.message or "")
+        if not isinstance(answer, tl.messages.BotCallbackAnswer):
+            raise BotError("Bot 按钮回执类型无法识别，已停止。")
+        if answer.has_url or answer.url:
+            raise BotError("Bot 按钮回执包含链接，已停止，不会打开链接。")
+        notice = (answer.message or "").strip()
+        _check_prompt(notice)
+        if answer.alert or answer.native_ui:
+            # Display flags alone do not prove that a plain callback requires
+            # user input. During catalog navigation only, a blank/known status
+            # may accompany a newly sent/edited, strictly validated list page.
+            status = _label(notice).strip(" 。！!…")
+            if label not in (_FOLDER_LIST, _NEXT_PAGE) or status not in {
+                "", "文件夹列表", "加载中", "正在加载", "加载成功", "请稍候",
+                "请稍等", "已加载", "已切换", "已打开文件夹列表",
+            }:
+                raise BotError("Bot 按钮返回需要核对的提示，已停止。")
         return await self.reply(current, collect)
 
     async def reply(self, old=None, collect=None):

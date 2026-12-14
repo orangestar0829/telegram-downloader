@@ -242,7 +242,9 @@ def test_duplicate_labels_and_intervening_menu_changes_stop_before_click():
     assert c.actions == ["/start"]
 
 
-@pytest.mark.parametrize("result", [tl.messages.BotCallbackAnswer(0, alert=True),
+@pytest.mark.parametrize("result", [tl.messages.BotCallbackAnswer(0, alert=True, message="请选择是否继续"),
+                                    tl.messages.BotCallbackAnswer(0, has_url=True),
+                                    tl.messages.BotCallbackAnswer(0, alert=True, message="请支付银币"),
                                     tl.messages.BotCallbackAnswer(0, url="https://example.invalid"),
                                     tl.messages.BotCallbackAnswer(0, message="请先验证"),
                                     RuntimeError("private details"), asyncio.TimeoutError()])
@@ -253,6 +255,40 @@ def test_uncertain_callback_result_never_reclicked_and_errors_are_redacted(resul
         catalog(c)
     assert "private" not in str(error.value)
     assert c.actions == ["/start", (11, b"list-A")]
+
+
+@pytest.mark.parametrize("answer", [
+    tl.messages.BotCallbackAnswer(0, alert=True),
+    tl.messages.BotCallbackAnswer(0, native_ui=True),
+    tl.messages.BotCallbackAnswer(0, native_ui=True, alert=True, message="正在加载…"),
+])
+def test_catalog_reads_fresh_pages_after_harmless_callback_display_flags(answer):
+    c = Client([page(total=2, pages=2)],
+               [page(12, 2, 2, 2, [(2, "另一个目录", 2)])])
+    c.answer = answer
+    out = catalog(c)
+    assert [f.page for f in out.folders] == [1, 2]
+    assert c.actions == ["/start", (11, b"list-A"), (11, b"page-2")]
+
+
+def test_catalog_status_does_not_substitute_for_fresh_valid_folder_list():
+    c = Client([msg(12, "其他菜单", button("下一页", b"ignored"))])
+    c.answer = tl.messages.BotCallbackAnswer(0, alert=True)
+    with pytest.raises(engine.BotError, match="无法识别文件夹列表"):
+        catalog(c)
+    assert c.actions == ["/start", (11, b"list-A")]
+
+
+def test_catalog_flag_compatibility_does_not_apply_to_opening_folder():
+    class FolderAlertClient(Client):
+        async def __call__(self, request):
+            self.answer = tl.messages.BotCallbackAnswer(0, alert=request.data != b"list-A")
+            return await super().__call__(request)
+
+    c = FolderAlertClient([page()], [detail()])
+    with pytest.raises(engine.BotError, match="需要核对"):
+        scan(c)
+    assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1")]
 
 
 def test_wrong_menu_or_manual_private_chat_action_is_not_accepted():
