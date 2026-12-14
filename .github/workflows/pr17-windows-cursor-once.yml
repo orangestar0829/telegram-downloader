@@ -1,0 +1,260 @@
+name: Windows offline realtime cursor A-B diagnostic
+on:
+  push:
+    branches: ["diag/pr17-windows-cursor-ead7063"]
+    paths: [".github/workflows/pr17-windows-cursor-once.yml"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 1c97747fab8ed31bb3c48b5ec8272cd9e638e783
+          path: before
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ead706322883ebfd1893c6ad72ce458892e35df3
+          path: integrated
+      - name: Verify both product commits
+        shell: pwsh
+        run: |
+          if ((git -C before rev-parse HEAD) -ne '1c97747fab8ed31bb3c48b5ec8272cd9e638e783') { throw "Wrong baseline" }
+          if ((git -C integrated rev-parse HEAD) -ne 'ead706322883ebfd1893c6ad72ce458892e35df3') { throw "Wrong integration" }
+          git -C before rev-parse HEAD
+          git -C integrated rev-parse HEAD
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install same pinned build dependencies for both commits
+        working-directory: integrated
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Original A-B-B-A then traced comparison with prefix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $plugin = @'
+          """Offline, synthetic-transport diagnostics: observe only, keep test limits unchanged."""
+          import asyncio, gc, json, os, sys, threading, time
+          from pathlib import Path
+          from collections import deque
+          import pytest
+          
+          FOCUS = {
+              "test_newer_push_in_flight_requires_its_own_covered_window",
+              "test_late_push_inside_repair_enqueued_even_if_missing_from_history",
+              "test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger",
+          }
+          
+          def pytest_collection_modifyitems(session, config, items):
+              indices = [i for i, item in enumerate(items) if item.name in FOCUS]
+              if len(indices) != len(FOCUS):
+                  raise RuntimeError("missing focus tests")
+              if os.environ.get("TGDL_PROBE_PREFIX") == "1":
+                  keep = max(indices) + 1
+                  config.hook.pytest_deselected(items=items[keep:])
+                  del items[keep:]  # Diagnostic only: preserve collectors and original prefix.
+          
+          def stack(frame):
+              chain = []
+              while frame and len(chain) < 10:
+                  chain.append("%s:%d:%s" % (Path(frame.f_code.co_filename).name, frame.f_lineno, frame.f_code.co_name))
+                  frame = frame.f_back
+              return chain
+          
+          def snapshot(fl, watcher, monitors):
+              h = fl["history"]
+              peer = 100 if "rt" in fl else 84563
+              epoch = fl.get("epoch", "subscription")
+              client = fl.get("client", fl.get("second", fl.get("first")))
+              rt = fl.get("rt", monitors[-1] if monitors else None)
+              sub = rt._peers.get(peer) if rt else None
+              worker = fl.get("worker")
+              states = {"calls": getattr(client, "calls", [])[-10:],
+                        "windows": getattr(client, "history_windows", []),
+                        "downloads": getattr(client, "downloads", []),
+                        "lookups": getattr(client, "lookups", []),
+                        "catchup_held": hasattr(client, "release_catchup") and not client.release_catchup.is_set(),
+                        "worker_done": worker.done() if worker else None,
+                        "tasks": [stack(t.get_stack(limit=1)[0])[:1] for t in asyncio.all_tasks() if t.get_stack(limit=1)][:24],
+                        "watchdog": list(watcher)}
+              if worker and worker.done() and not worker.cancelled():
+                  states["worker_error"] = repr(worker.exception())
+              app = fl.get("restarted", fl.get("app"))
+              if app:
+                  states["stop"] = [app._monitor_download_stop.is_set(), app._monitor_scan_stop.is_set()]
+              if sub:
+                  states.update(ready=sub.ready, highest=sub.highest_event, memory_cursor=sub.cursor,
+                                buffered=list(sub.pushes), signals=list(sub.push_committed),
+                                change=sub.change.is_set(), generation=sub.generation)
+              try:
+                  states.update(cursor=h.realtime_cursor("default", peer, epoch),
+                                pending=[p.message_id for p in h.pending_for_peer(peer, account_id="default", realtime=True, limit=100)],
+                                saved=[mid for mid in range(49,60) if h.contains(peer,mid)])
+              except Exception as e:
+                  states["snapshot_error"] = repr(e)
+              return states
+          
+          @pytest.hookimpl(hookwrapper=True)
+          def pytest_runtest_call(item):
+              if item.name not in FOCUS:
+                  yield
+                  return
+              mod = item.module
+              rt = sys.modules["tgdl.realtime"].RealtimeMonitor
+              attr = "wait_for" if hasattr(mod, "wait_for") else "eventually"
+              func = getattr(mod, attr)
+              now = time.monotonic
+              start = now()
+              def ms():
+                  return int(1000 * (now() - start))
+              logs = deque(maxlen=12)
+              history = []
+              gc_events = []
+              running = {}
+              watch = deque(maxlen=4)
+              monitors = []
+              ident = threading.get_ident()
+              stop = threading.Event()
+              def observe():
+                  while not stop.wait(.35):
+                      frames = sys._current_frames()
+                      picked = {str(t):stack(f) for t,f in frames.items()
+                                if t != threading.get_ident() and (t == ident or not f.f_code.co_name in ("_worker","wait"))}
+                      watch.append([ms(), picked])
+                      del frames
+              def collection(phase, info):
+                  key = threading.get_ident()
+                  if phase == "start":
+                      running[key] = ms()
+                  else:
+                      elapsed = ms() - running.pop(key, ms())
+                      if elapsed >= 30:
+                          gc_events.append((key == ident, info.get("generation"), ms(), elapsed))
+              def recording(fn):
+                  def emit(*a, **kw):
+                      logs.append([ms(), str(a)[:200]])
+                      return fn(*a, **kw)
+                  return emit
+              ctor = rt.__init__
+              def init(self, *a, **kw):
+                  ctor(self, *a, **kw)
+                  self.log = recording(self.log)
+                  monitors.append(self)
+              timings = deque(maxlen=25)
+              cls = mod.DownloadHistory
+              original = {}
+              def timed(name, method, static):
+                  def wrap(*args, **kwargs):
+                      entered = ms()
+                      key = args[3] if static else args[4]
+                      event = [entered, name, key]
+                      try:
+                          result = method(*args, **kwargs)
+                          event.append(result if name == "commit_realtime" else bool(result[0]) if static else "ok")
+                          return result
+                      except Exception as exc:
+                          event.append(repr(exc)[:240])
+                          raise
+                      finally:
+                          event.append(ms() - entered)
+                          timings.append(event)
+                  return staticmethod(wrap) if static else wrap
+              for name in ["realtime_push_admission", "commit_realtime"]:
+                  original[name] = cls.__dict__[name]
+                  setattr(cls, name, timed(name, getattr(cls, name), name == "realtime_push_admission"))
+              factory = getattr(mod, "make_app", None)
+              def make_app(*a, **kw):
+                  app = factory(*a, **kw)
+                  app._log = recording(app._log)
+                  app._log_download = recording(app._log_download)
+                  return app
+              async def probe(*a, **kw):
+                  frame = sys._getframe(1)
+                  loop = asyncio.get_running_loop()
+                  step = {"line": frame.f_lineno, "start_ms": ms()}
+                  history.append(step)
+                  scheduled = ms()
+                  def tick():
+                      nonlocal token, scheduled
+                      delta = ms() - scheduled
+                      if delta >= 100:
+                          step["widest_tick_ms"] = max(delta, step.get("widest_tick_ms", 0))
+                      scheduled = ms()
+                      token = loop.call_later(.05, tick)
+                  token = loop.call_later(.05, tick)
+                  try:
+                      return await func(*a, **kw)
+                  except BaseException as e:
+                      step["error"] = repr(e)
+                      step["last_tick_age_ms"] = ms() - scheduled
+                      try:
+                          step["state"] = snapshot(frame.f_locals, watch, monitors)
+                      except Exception as snap_err:
+                          step["snapshot_error"] = repr(snap_err)
+                      raise
+                  finally:
+                      token.cancel()
+                      step["duration_ms"] = ms() - step["start_ms"]
+                      del frame
+              thread = threading.Thread(target=observe, daemon=True)
+              thread.start()
+              gc.callbacks.append(collection)
+              setattr(mod, attr, probe)
+              rt.__init__ = init
+              if factory:
+                  mod.make_app = make_app
+              try:
+                  outcome = yield
+              finally:
+                  stop.set()
+                  gc.callbacks.remove(collection)
+                  setattr(mod, attr, func)
+                  rt.__init__ = ctor
+                  for name, raw in original.items():
+                      setattr(cls, name, raw)
+                  if factory:
+                      mod.make_app = factory
+                  with item.config.pluginmanager.getplugin("capturemanager").global_and_fixture_disabled():
+                      print("RT-OBS " + json.dumps(dict(test=item.name, tree=Path.cwd().name, total_ms=ms(), waits=history,
+                            gc=gc_events, logs=list(logs), db=list(timings)), default=str, ensure_ascii=True), flush=True)
+          '@
+          $focus = @(
+            "tests/test_realtime_deleted_gap.py::test_newer_push_in_flight_requires_its_own_covered_window"
+            "tests/test_realtime_deleted_gap.py::test_late_push_inside_repair_enqueued_even_if_missing_from_history"
+            "tests/test_realtime_lifecycle.py::test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger"
+          )
+          $failed = 0
+          foreach ($mode in @("original", "reverse", "trace", "prefix")) {
+            $trees = if ($mode -in @("reverse", "prefix")) { @("integrated", "before") } else { @("before", "integrated") }
+            foreach ($tree in $trees) {
+              Push-Location $tree
+              Write-Host "RT-START tree=$tree mode=$mode"
+              $env:TGDL_PROBE_PREFIX = "0"
+              if ($mode -in @("original", "reverse")) {
+                python -m pytest -q --tb=short @focus
+              } elseif ($mode -eq "trace") {
+                Set-Content -LiteralPath "rt_diag.py" -Value $plugin -Encoding utf8
+                python -m pytest -q --tb=short -p rt_diag @focus
+              } else {
+                $env:TGDL_PROBE_PREFIX = "1"
+                python -m pytest -q --tb=short -p rt_diag
+              }
+              $rc = $LASTEXITCODE
+              if ($rc -ne 0) { $failed++ }
+              Write-Host "RT-END tree=$tree mode=$mode code=$rc"
+              Pop-Location
+            }
+          }
+          if ($failed -ne 0) { throw "$failed diagnostic invocations failed" }
