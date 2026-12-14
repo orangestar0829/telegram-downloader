@@ -111,6 +111,7 @@ class SlotCoordinator:
     def __init__(self):
         self._lock = threading.RLock()
         self._plan = SlotPlan({}, {}, {}, {})
+        self._configured = False
         self.file_tasks = MonitorFileTasks()
         self.realtime_races = RealtimeRaces()
         self._manual_waiters: dict[str, int] = {}
@@ -127,6 +128,7 @@ class SlotCoordinator:
     def configure(self, plan: SlotPlan):
         with self._lock:
             previous, self._plan = self._plan, plan
+            self._configured = True
             parked = {}
             for account, ceiling in plan.limits.items():
                 reserved = len(plan.streams.get(account, ()))
@@ -222,6 +224,30 @@ class SlotCoordinator:
         with self._lock:
             limit = min(workers, self._plan.limits.get(account_id, workers))
             return max(0, limit - len(self._plan.streams.get(account_id, ())))
+
+    def begin_manual_transport(self, token: object, account_id: str, workers: int, *,
+                               file_key: tuple[int, int]) -> bool:
+        """Linearize a new ordinary transfer against plan edits during staging.
+
+        The permit already counts towards both ceilings. Check it in place;
+        releasing and reacquiring would briefly drop the global file fence.
+        Existing in-flight chunks are not new transfer attempts.
+        """
+        with self._lock:
+            held = self._active.get(token)
+            if (held is None or held.account != account_id or held.key != file_key
+                    or held.scheduled or held.lane is not None or held.extra
+                    or held.borrowed_peer is not None or held.tdln_session is not None
+                    or held.tdln_group is not None or file_key in self._suspended
+                    or (self._configured and account_id not in self._plan.limits)):
+                return False
+            limit = min(workers, self._plan.limits.get(account_id, workers))
+            # Include borrowed ordinary lanes, and also enforce the base cap
+            # when a retired dedicated lane is still draining.
+            ordinary = sum(s.account == account_id and s.lane is None for s in self._active.values())
+            return (self.base_in_use(account_id) <= limit
+                    and ordinary <= self.ordinary_capacity(account_id, limit)
+                    and not any(t is not token and s.key == file_key for t, s in self._active.items()))
 
     def can_borrow_realtime(self, account_id: str, workers: int, peer_id: int) -> bool:
         """A running and still-owned dedicated lane may use ordinary capacity."""

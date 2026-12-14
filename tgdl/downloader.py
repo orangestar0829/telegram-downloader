@@ -1293,6 +1293,7 @@ async def _download_one(
     preview_admission: preview_policy.Admission | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
+    manual_admission: Callable | None = None,
 ) -> Path | None:
     if preview_admission is not None:
         preview_admission.check(message)
@@ -1452,7 +1453,10 @@ async def _download_one(
     async with optional_staging_reservation(
         ssd_parent,
         int(document.size) if use_chunks else 0,
-    ) as cache_lease:
+        **({"wait": False} if manual_admission else {}),
+    ) as cache_lease, (manual_admission(cache_lease) if manual_admission else nullcontext()) as restart:
+        # Opt-in background manual transfers take a lane only after the cache
+        # probe. Re-run admission for every new physical attempt, not each chunk.
         transfer.emit("准备文件")
         if tdln is not None and tdln_batches is not None:
             tdln = await tdln_batches.select(tdln)
@@ -1631,6 +1635,10 @@ async def _download_one(
                         # Delete it BEFORE normal fallback, so SSD staging
                         # never needs space for two full copies of one media.
                         await run_staging_write(chunk_output.unlink, path=chunk_output, missing_ok=True)
+                        if restart is not None:
+                            # Fallback starts a fresh physical file after the
+                            # preallocated stage has been removed.
+                            await restart()
                         saved = await monitored_direct_download(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
                         )
@@ -1733,6 +1741,8 @@ async def _download_one(
                 return final_path
 
             async def publish_ready(source: Path) -> Path | None:
+                if manual_admission and manual_link:
+                    manual_link()  # Honor a hard stop before handing off final publication.
                 if has_claim and verified_size is not None:
                     existing = await read_disk(_existing_media, dest_dir, base, suffix, verified_size)
                     if existing is not None:
@@ -1805,6 +1815,7 @@ async def _download_with_retry(
     progress_source: str | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
+    manual_admission: Callable | None = None,
 ) -> Path | None:
     preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
@@ -1861,6 +1872,7 @@ async def _download_with_retry(
                 **({"realtime_ticket": realtime_ticket} if realtime_ticket is not None else {}),
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
+                **({"manual_admission": manual_admission} if manual_admission else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
                 **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
@@ -1878,6 +1890,9 @@ async def _download_with_retry(
         except Exception as exc:
             # Retrying more files with a denied session or unwritable destination
             # cannot repair this one-off job. Surface the cause to its caller.
+            if manual_admission and isinstance(exc, TGDLInputError):
+                report("已取消", existing_only=True)
+                raise
             if manual_link and (
                 isinstance(exc, (UnauthorizedError, AuthKeyError, AuthKeyNotFound, ForbiddenError,
                                  ChannelPrivateError, UnsafeStagingRoot, ChunkWriteError,

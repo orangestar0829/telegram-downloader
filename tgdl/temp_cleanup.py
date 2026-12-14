@@ -625,6 +625,35 @@ def _remove_released_stage(candidate: Path, *, replay=False) -> bool:
         return False
 
 
+def _bot_stages(download_dir, errors):
+    """Only native stages in the Bot layout, never legacy files or media roots."""
+    if download_dir is None:
+        return
+    base = Path(download_dir)
+    with _scan_at(base, errors):
+        if not (_plain_directory(base) or is_registered_windows_mount(base)):
+            return
+        namespace = base / "妙妙屋"
+        if not _plain_directory(namespace):
+            return
+        for bot in namespace.iterdir():
+            with _scan_at(bot, errors):
+                if not re.fullmatch(r"[1-9][0-9]{0,18}", bot.name) or not _plain_directory(bot):
+                    continue
+                for folder in bot.iterdir():
+                    with _scan_at(folder, errors):
+                        if not (re.fullmatch(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}", folder.name)
+                                and _plain_directory(folder)):
+                            continue
+                        for kind in ("photos", "videos"):
+                            leaf = folder / kind
+                            cache = temporary_root(leaf)
+                            if _plain_directory(leaf) and _plain_directory(cache):
+                                for stage in cache.iterdir():
+                                    if stage.name.startswith(CANDIDATE_PREFIXES) and _plain_directory(stage):
+                                        yield stage
+
+
 def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
                     approved_legacy: set[Path] | None = None,
                     include_old_layout: bool = True) -> CleanupResult:
@@ -633,10 +662,20 @@ def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
     try:
         candidates = list(_candidates(ssd_dir, download_dir, include_old_layout=include_old_layout,
                                       errors=result.failed))
+        bot_stages = set(_bot_stages(download_dir, result.failed))
+        candidates.extend(bot_stages.difference(candidates))
     except OSError as exc:
         result.failed.append(f"扫描目录失败: {exc}")
         return result
     for candidate in candidates:
+        if candidate in bot_stages:
+            # Recheck from the namespace down before reading even the marker.
+            try:
+                if not all(_plain_directory(p) for p in (*reversed(candidate.parents[:5]), candidate)):
+                    continue
+            except OSError as exc:
+                result.failed.append(f"扫描目录失败 {candidate}: {exc}")
+                continue
         marker = candidate / MARKER if candidate.is_dir() else None
         if is_link_or_reparse_point(candidate):
             continue
@@ -644,7 +683,7 @@ def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
                                    (marker.exists() and not marker.is_file())):
             continue
         if marker is None or not marker.is_file():
-            if not include_old_layout:
+            if candidate in bot_stages or not include_old_layout:
                 continue
             try:
                 parts = _legacy_parts(candidate)
