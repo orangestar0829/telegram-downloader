@@ -3094,7 +3094,7 @@ class _App(LinkDownloadUI):
                 job.task = None
 
         try:
-            future = self._run_task(run(), button)
+            future = self._run_task(run(), button, error_owner=job.account if return_result else None)
         except BaseException:
             jobs.pop(button, None)
             raise
@@ -3127,7 +3127,15 @@ class _App(LinkDownloadUI):
         self._miaomiao_dialog = MiaomiaoDialog(
             self.root, account_identity.label(account),
             lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
+            interrupt=self._interrupt_miaomiao_trial,
         )
+
+    def _interrupt_miaomiao_trial(self, cancel):
+        # Only interrupt this request. Cancelling the Future directly would
+        # retire the job before its coroutine finishes cleaning up.
+        job = getattr(self, "_manual_jobs", {}).get(self._miaomiao_button)
+        if job is not None and job.stop is cancel:
+            job.cancel()
 
     def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
                                expected_bot_id, status, cancel):
@@ -3147,6 +3155,7 @@ class _App(LinkDownloadUI):
         job = self._pin_manual_action()
         if job is None or job.client is None:
             return rejected("请先登录当前 Telegram 账号")
+        job.stop = cancel
 
         async def run(client, _settings):
             if cancel.is_set():
@@ -4189,7 +4198,7 @@ class _App(LinkDownloadUI):
         disabled = self._task_running(button) or getattr(self, "_closing", False)
         button.config(state="disabled" if disabled else "normal")
 
-    def _run_task(self, coro, button):
+    def _run_task(self, coro, button, *, error_owner=None):
         if button is not None and self._task_running(button):
             coro.close()
             return
@@ -4214,7 +4223,12 @@ class _App(LinkDownloadUI):
             except concurrent.futures.CancelledError:
                 pass
             except Exception as exc:  # noqa: BLE001
-                self._log(f"\n[错误] {exc}\n")
+                if error_owner is None:
+                    self._log(f"\n[错误] {exc}\n")
+                else:
+                    # The worker has already reset its account context.
+                    message = str(exc) if isinstance(exc, TGDLInputError) else "操作失败，请检查账号和网络连接。"
+                    self._log_account(error_owner, f"[手动操作] {message}")
             finally:
                 if button is not None:
                     def restore():
@@ -4979,7 +4993,11 @@ class _App(LinkDownloadUI):
             affected.append("监控下载")
         if account_id in getattr(self, "_link_jobs", {}):
             affected.append("链接下载")
-        if (any(job.account == account_id for job in getattr(self, "_manual_jobs", {}).values())
+        jobs = getattr(self, "_manual_jobs", {})
+        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        if trial is not None and trial.account == account_id:
+            affected.append("妙妙屋 Bot 试跑")
+        if (any(job is not trial and job.account == account_id for job in jobs.values())
                 or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
                     and self._manual_transfer_busy())):
             affected.append("手动任务（含媒体浏览和解析）")
@@ -5143,13 +5161,25 @@ class _App(LinkDownloadUI):
             runtime.active_count > 0 for runtime in getattr(self, "_extra_runtimes", {}).values()
         )
         link_jobs = getattr(self, "_link_jobs", {})
-        manual_jobs = tuple(getattr(self, "_manual_jobs", {}).values())
-        busy = manual_busy or monitor_busy or extra_busy or bool(link_jobs or manual_jobs)
+        jobs = getattr(self, "_manual_jobs", {})
+        manual_jobs = tuple(jobs.values())
+        trial_active = getattr(self, "_miaomiao_button", None) in jobs
+        downloading = manual_busy or monitor_busy or extra_busy or bool(link_jobs) or any(
+            job.transfer for job in manual_jobs
+        )
+        busy = downloading or bool(manual_jobs)
         decision = True
-        if busy:
+        if trial_active and not downloading:
+            others = "及其他手动操作" if len(manual_jobs) > 1 else ""
+            if not self.messagebox.askyesno(
+                "安全退出", f"退出将停止妙妙屋 Bot 试跑{others}，确定退出吗？", default="no",
+            ):
+                return
+        elif busy:
+            notice = "退出时会停止妙妙屋 Bot 试跑。\n" if trial_active else ""
             decision = self.messagebox.askyesnocancel(
                 "安全退出",
-                "当前有文件正在下载。\n\n"
+                f"当前有文件正在下载。\n{notice}\n"
                 "是：等待已开始的文件完成后退出（不再启动新文件）\n"
                 "否：取消正在下载的文件并退出\n"
                 "取消：继续下载，不退出",
@@ -5188,10 +5218,13 @@ class _App(LinkDownloadUI):
                     self._download_future.cancel()
                 if monitor_busy:
                     self._interrupt_primary_monitor()
-            self._log(
-                "[退出] 等待当前已开始的文件完成后关闭\n"
-                if decision else "[退出] 正在取消下载\n"
-            )
+            if trial_active and not downloading:
+                self._log("[退出] 正在停止妙妙屋 Bot 试跑\n")
+            else:
+                self._log(
+                    "[退出] 等待当前已开始的文件完成后关闭\n"
+                    if decision else "[退出] 正在取消下载\n"
+                )
             if manual_busy:
                 return
         self._finish_close()

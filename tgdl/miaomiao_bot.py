@@ -2,8 +2,8 @@
 
 A command starts a fresh conversation window. Each action consumes one new
 menu (or an edit of the last menu). Never follow links, invent callback data,
-save messages, or send a second click when the result is uncertain. This
-does not override the shared client's own transport retries or flood waits.
+save messages, or resubmit a callback when the result is uncertain. The
+underlying transport may reconnect; this is not an exactly-once guarantee.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import re
 
-from telethon import types as tl
+from telethon import TelegramClient, types as tl
 from telethon.errors import FloodWaitError, FloodPremiumWaitError
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
@@ -42,6 +42,22 @@ _ROW = re.compile(r"(\d+)\s*[.、]\s*[📁📂]\s*(.+?)\s*[（(]\s*(\d+)\s*条\s
 
 class BotError(TGDLInputError):
     """An intentionally short, safe-to-display error without private chat text."""
+
+
+class _CallbackSender:
+    """One Telethon RPC submission, local to one non-idempotent button."""
+
+    def __init__(self, sender, check):
+        self._sender = sender
+        self._check = check
+        self._submitted = False
+
+    def send(self, request, ordered=False):
+        self._check()  # A cached flood wait may have delayed the first send.
+        if self._submitted:
+            raise BotError("按钮请求结果不确定，已停止，未重复点击，请在聊天中核对。")
+        self._submitted = True
+        return self._sender.send(request, ordered=ordered)
 
 
 @dataclass(frozen=True)
@@ -89,6 +105,8 @@ def validate_bot_username(text: str) -> str:
 async def _rpc(action):
     try:
         return await asyncio.wait_for(action, timeout=_RPC_TIMEOUT)
+    except BotError:
+        raise
     except (FloodWaitError, FloodPremiumWaitError) as exc:
         raise BotError(f"Telegram 限流，请至少等待 {exc.seconds} 秒后再试。") from None
     except asyncio.TimeoutError:
@@ -284,27 +302,33 @@ class _Trial:
             raise BotError("菜单已变化，请重新读取目录。")
         data = _callback(current, label)
         self.check()
-        answer = await _rpc(self.client(GetBotCallbackAnswerRequest(
-            peer=self.bot, msg_id=current.id, data=data,
-        )))
+        request = GetBotCallbackAnswerRequest(peer=self.bot, msg_id=current.id, data=data)
+        if isinstance(self.client, TelegramClient):
+            # Telethon 1.46's __call__ delegates to _call, which may resubmit
+            # even after a server timeout. Keep its resolver and flood checks
+            # without changing the shared sender, settings, or other requests.
+            sender = _CallbackSender(self.client._sender, self.check)
+            answer = await _rpc(self.client._call(sender, request))
+        else:
+            answer = await _rpc(self.client(request))
         if not isinstance(answer, tl.messages.BotCallbackAnswer):
             raise BotError("Bot 按钮回执类型无法识别，已停止。")
         if answer.has_url or answer.url:
             raise BotError("Bot 按钮回执包含链接，已停止，不会打开链接。")
         notice = (answer.message or "").strip()
         _check_prompt(notice)
-        if answer.alert or answer.native_ui:
-            # A status-only acknowledgement can accompany a valid new panel.
-            # Never accept an unknown notice, navigate to any returned URL, or
-            # click again until a validated panel from this action has arrived.
-            status = _label(notice).strip(" 。！!…")
+        if notice:
+            # alert/native_ui only affect presentation. A toast needs the
+            # same checks as a dialog, plus a fresh panel in both cases.
+            status = _label(notice).strip(" .。！!…")
             if status not in {
-                "", "文件夹列表", "加载中", "正在加载", "加载成功", "请稍候",
+                "文件夹列表", "加载中", "正在加载", "加载成功", "请稍候",
                 "请稍等", "已加载", "已切换", "已打开文件夹列表",
                 "正在发送", "发送中", "正在发送内容", "正在发送文件",
                 "开始发送", "已发送", "发送完成",
             }:
-                raise BotError("Bot 按钮返回需要核对的提示，已停止。")
+                step = "打开文件夹" if label.isdecimal() else label
+                raise BotError(f"「{step}」返回需要核对的提示，已停止，请查看 Bot 对话。")
         panel = await self.reply(current, collect)
         if _title(panel) not in expected_titles:
             raise BotError("Bot 返回了非预期菜单，已停止，未继续点击。")
@@ -333,16 +357,24 @@ class _Trial:
                 if msg.id <= cursor:
                     raise BotError("收到过期的 Bot 回复，已停止。")
                 cursor = msg.id
+                text = _text(msg)
+                ad = collect is not None and any(k in text.casefold() for k in self.keywords)
                 if isinstance(msg.media, (tl.MessageMediaDocument, tl.MessageMediaPhoto)):
                     if collect is None:
                         raise BotError("目录操作收到意外附件，已停止。")
+                    # A standalone challenge may be an image with a caption.
+                    # Sponsor links and ordinary album captions are not menus.
+                    if msg.grouped_id is None and not ad:
+                        if msg.reply_markup:
+                            raise BotError("批次中出现需要核对的交互附件，已停止。")
+                        if re.search(r"请|需要|必须|点击|输入|完成|后继续|captcha|password", text, re.I):
+                            _check_prompt(text)
                     messages[msg.id] = msg
                     continue
-                text = _text(msg)
                 _check_prompt(text)
                 if _title(msg) in (_BATCH_END, _FOLDER_END):
                     panels.append(msg)
-                elif collect is not None and any(k in text.casefold() for k in self.keywords):
+                elif ad:
                     messages[msg.id] = msg  # A text ad can have its own inline links.
                 elif msg.reply_markup:
                     panels.append(msg)
@@ -432,11 +464,19 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
             trial.report(f"正在试跑：0/{folder.count} 条")
             rows, previous = [], 0
             for batch in range(_MAX_BATCHES):
+                before = len(rows)
                 detail = await trial.click(
                     detail, _NEXT_BATCH if batch else _VIEW,
                     expected_titles=(_BATCH_END, _FOLDER_END), collect=rows,
                 )
-                previous, complete = _batch_progress(detail, previous, folder.count)
+                sent, complete = _batch_progress(detail, previous, folder.count)
+                # Raw messages (including text and ads) are an upper bound
+                # on the content we saw, not a count of eligible attachments.
+                observed = len(rows) - before
+                if observed < sent - previous:
+                    raise BotError(f"本批 Bot 报告发送 {sent - previous} 条，仅看到 {observed} 条，"
+                                   "无法确认完整性，已停止。")
+                previous = sent
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
                 if complete:
                     return _manifest(bot.id, folder, rows, words, previous)

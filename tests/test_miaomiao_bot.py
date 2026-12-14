@@ -1,12 +1,17 @@
-"""Offline protocol tests; only synthetic Telegram TL objects, no session or media I/O."""
+"""Offline protocol tests; synthetic TL objects, no real account or media I/O."""
 import asyncio
 from datetime import datetime, timezone
+import time
+from types import SimpleNamespace
 
 import pytest
-from telethon import types as tl
+from telethon import errors, types as tl
+from telethon.client import users
+from telethon.sessions import MemorySession
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
 from tgdl import miaomiao_bot as engine
+from tgdl.client import DiagnosticTelegramClient
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 BOT = 777
@@ -116,8 +121,15 @@ class Client:
         return [self.rows[mid] for mid in sorted(self.rows, reverse=True) if mid > min_id][:limit]
 
 
-def scan(client, **kwargs):
-    return asyncio.run(engine.scan_folders(client, HANDLE, (FOLDER,), expected_bot_id=BOT, **kwargs))
+def scan(client, *, folder=FOLDER, **kwargs):
+    return asyncio.run(engine.scan_folders(client, HANDLE, (folder,), expected_bot_id=BOT, **kwargs))
+
+
+def single_batch(count, *messages, end_id=52):
+    folder = engine.Folder(1, FOLDER.name, count, 1)
+    c = Client([page(rows=[(1, folder.name, count)])], [detail(count=count)],
+               [*messages, terminal(end_id, count)])
+    return c, folder
 
 
 def catalog(client):
@@ -136,6 +148,17 @@ def test_catalog_handles_edits_and_new_pages_without_opening_any_of_44_folders()
     assert result.folders[-1] == engine.Folder(44, "示例 44", 2, 5)
     assert c.actions == ["/start", (11, b"list-A"), (11, b"page-2"), (11, b"page-3"),
                          (12, b"page-4"), (12, b"page-5")]
+
+
+def test_local_numbers_restart_on_each_page_with_benign_plain_toast():
+    pages = [[page(index=i, total=44, pages=5,
+                   rows=[(n, f"目录{i}-{n}", 1) for n in range(1, 11 if i < 5 else 5)])]
+             for i in range(1, 6)]
+    folder = catalog(Client(*pages)).folders[-1]
+    c = Client(*pages, [detail(name=folder.name, count=1)], [photo(12), terminal(total=1)])
+    c.answer = tl.messages.BotCallbackAnswer(0, message="正在加载...")
+    assert scan(c, folder=folder).completed == (engine.Folder(4, "目录5-4", 1, 5),)
+    assert c.actions[-2:] == [(11, b"choice-5-4"), (11, b"show-data")]
 
 
 def test_single_folder_trial_26_then_35_ignores_ad_albums_and_stops_at_terminal():
@@ -158,12 +181,12 @@ def test_single_folder_trial_26_then_35_ignores_ad_albums_and_stops_at_terminal(
 
 
 def test_second_page_selection_edited_batch_panels_and_custom_filter():
-    chosen = engine.Folder(2, "示例 (A)", 35, 2)
+    chosen = engine.Folder(2, "示例 (A)", 6, 2)
     c = Client([page(total=2, pages=2, rows=[(1, "其他", 5)])],
-               [page(11, 2, 2, 2, [(2, chosen.name, 35)])], [detail()],
-               [video(12, group=7), photo(13, "赞助"), partial(11)],
+               [page(11, 2, 2, 2, [(2, chosen.name, 6)])], [detail(count=6)],
+               [video(12, group=7), photo(13, "赞助"), partial(11, 2, 6)],
                [video(14, "Promo", group=7), video(15, "promo"), video(16, media_id=12),
-                video(17, media_id=12), terminal(11)])
+                video(17, media_id=12), terminal(11, 6)])
     result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), (" pROMo ",), expected_bot_id=BOT))
     assert [i.message_id for i in result.items] == [13, 16]
     assert result.items[0].size == 100 and result.items[0].kind == "photo"
@@ -174,9 +197,9 @@ def test_second_page_selection_edited_batch_panels_and_custom_filter():
 def test_unreadable_size_is_unknown_protected_or_ephemeral_media_not_preserved():
     short = video(13)
     short.media.ttl_seconds = 10
-    c = Client([page()], [detail()], [video(12, size=0), short, video(14, noforwards=True),
-               msg(15, "链接预览", media=tl.MessageMediaWebPage(tl.WebPageEmpty(1))), terminal()])
-    result = scan(c)
+    c, folder = single_batch(4, video(12, size=0), short, video(14, noforwards=True),
+                             msg(15, "链接预览", media=tl.MessageMediaWebPage(tl.WebPageEmpty(1))))
+    result = scan(c, folder=folder)
     assert [i.message_id for i in result.items] == [12] and result.items[0].size is None
 
 
@@ -257,6 +280,83 @@ def test_uncertain_callback_result_never_reclicked_and_errors_are_redacted(resul
     assert c.actions == ["/start", (11, b"list-A")]
 
 
+def test_telethon_timeout_never_resubmits_trial_callback_but_other_calls_still_retry(monkeypatch):
+    class Sender:
+        def __init__(self):
+            self.requests = []
+
+        def send(self, request, ordered=False):
+            self.requests.append(request)
+            result = asyncio.get_running_loop().create_future()
+            if len(self.requests) == 1:
+                result.set_exception(errors.TimedOutError(request, "OFFLINE_TEST_TIMEOUT"))
+            else:
+                result.set_result(tl.messages.BotCallbackAnswer(0))
+            return result
+
+    async def no_delay(_seconds):
+        pass
+
+    monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_delay))
+
+    async def run():
+        chat = Client()
+        chat.user.access_hash = 111
+        chat.rows[11] = chat.welcome
+        client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
+        client.get_messages = chat.get_messages
+        client._sender = sender = Sender()
+        retries = client._request_retries
+        trial = engine._Trial(client, chat.user, None, None)
+        trial.high = 11
+        with pytest.raises(engine.BotError, match="未重复点击"):
+            await trial.click(chat.welcome, "文件夹列表", expected_titles=("文件夹列表",))
+        assert len(sender.requests) == 1 and sender.requests[0].data == b"list-A"
+        assert client._sender is sender and client._request_retries == retries
+        other = Sender()
+        await client._call(other, GetBotCallbackAnswerRequest(chat.user, 17, data=b"other"))
+        assert len(other.requests) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_flood_waits_survive_and_cancellation_during_cached_wait_stops_send(monkeypatch, cached):
+    waits, submissions = [], []
+
+    async def record_delay(seconds):
+        waits.append(seconds)
+
+    def send(request, ordered=False):
+        submissions.append(request)
+        future = asyncio.get_running_loop().create_future()
+        future.set_exception(errors.FloodWaitError(request, capture=10))
+        return future
+
+    monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=record_delay))
+
+    async def run():
+        chat = Client()
+        chat.user.access_hash = 111
+        chat.rows[11] = chat.welcome
+        client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
+        client.get_messages = chat.get_messages
+        client._sender = SimpleNamespace(send=send)
+        key = GetBotCallbackAnswerRequest.CONSTRUCTOR_ID
+        if cached:
+            client._flood_waited_requests[key] = time.time() + 10
+        trial = engine._Trial(client, chat.user, None, lambda: cached and bool(waits))
+        trial.high = 11
+        with pytest.raises(engine.BotError, match="已停止妙妙屋试跑" if cached else "未重复点击"):
+            await trial.click(chat.welcome, "文件夹列表", expected_titles=("文件夹列表",))
+        assert len(waits) == 1 and 3 < waits[0] <= 10
+        assert len(submissions) == (0 if cached else 1)
+        if not cached:
+            assert client._flood_waited_requests[key] > time.time()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("answer", [
     tl.messages.BotCallbackAnswer(0, alert=True),
     tl.messages.BotCallbackAnswer(0, native_ui=True),
@@ -279,17 +379,19 @@ def test_catalog_status_does_not_substitute_for_fresh_valid_folder_list():
     assert c.actions == ["/start", (11, b"list-A")]
 
 
-def test_opening_folder_still_stops_on_unknown_alert_text():
+@pytest.mark.parametrize("flags", [{}, {"alert": True}, {"native_ui": True}])
+def test_opening_folder_stops_on_unknown_notice_regardless_of_presentation(flags):
     class FolderAlertClient(Client):
         async def __call__(self, request):
             self.answer = (tl.messages.BotCallbackAnswer(0)
                            if request.data == b"list-A"
-                           else tl.messages.BotCallbackAnswer(0, alert=True, message="请人工处理"))
+                           else tl.messages.BotCallbackAnswer(0, message="请人工处理", **flags))
             return await super().__call__(request)
 
     c = FolderAlertClient([page()], [detail()])
-    with pytest.raises(engine.BotError, match="需要核对"):
+    with pytest.raises(engine.BotError, match="打开文件夹.*需要核对") as error:
         scan(c)
+    assert "请人工处理" not in str(error.value)
     assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1")]
 
 
@@ -304,7 +406,8 @@ def test_status_flags_are_supported_when_each_trial_panel_is_valid(two_batches):
             [*[photo(i) for i in range(41, 50)], terminal()],
         ])
     else:
-        steps.append([*[video(i) for i in range(12, 25)], terminal(25, count)])
+        steps.append([*[photo(i) for i in range(12, 21)], *[video(i) for i in range(21, 25)],
+                      terminal(25, count)])
     c = Client(*steps)
     c.answer = tl.messages.BotCallbackAnswer(0, native_ui=True, alert=True)
     result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), expected_bot_id=BOT))
@@ -366,7 +469,8 @@ def test_catalog_rejects_nonadvancing_page_and_refuses_changed_selection():
 @pytest.mark.parametrize("panel", [partial(50, 26), partial(50, 25), partial(50, 27, 50),
                                    partial(50, 35), terminal(50, 34), msg(50, "✅ 文件夹内容发送完成")])
 def test_nonadvancing_or_conflicting_batch_progress_stops_without_a_second_next(panel):
-    c = Client([page()], [detail()], [video(12), partial()], [video(41), panel])
+    c = Client([page()], [detail()], [*[video(i) for i in range(12, 38)], partial()],
+               [video(41), panel])
     with pytest.raises(engine.BotError):
         scan(c)
     assert c.actions.count((40, b"next-data")) == 1
@@ -381,6 +485,44 @@ def test_sponsor_alone_is_not_completion(monkeypatch):
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
 
 
+@pytest.mark.parametrize("panel", [partial(), terminal()])
+def test_short_window_neither_advances_nor_returns_a_complete_manifest(panel):
+    c = Client([page()], [detail()], [photo(12, "赞助"), panel])
+    with pytest.raises(engine.BotError, match="仅看到 1 条"):
+        scan(c)
+    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
+
+
+def test_extra_first_batch_messages_cannot_hide_a_missing_last_batch_message():
+    c = Client([page()], [detail()], [*[video(i) for i in range(12, 39)], partial()],
+               [*[video(i) for i in range(41, 49)], terminal()])
+    with pytest.raises(engine.BotError, match="报告发送 9 条，仅看到 8 条"):
+        scan(c)
+    assert c.actions.count((40, b"next-data")) == 1
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_standalone_challenge_caption_or_interactive_attachment_blocks_next_batch(interactive):
+    challenge = photo(12, "请先验证，再点击下一组" if not interactive else "请选择")
+    if interactive:
+        challenge.reply_markup = msg(99, "", button("继续", b"unexpected")).reply_markup
+    c = Client([page()], [detail()], [challenge, *[video(i) for i in range(13, 38)], partial()])
+    with pytest.raises(engine.BotError, match="验证|交互附件"):
+        scan(c)
+    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
+
+
+def test_sponsor_image_link_and_ordinary_caption_are_not_a_challenge():
+    ad = photo(13, "赞助：点击购买")
+    ad.reply_markup = msg(99, "", tl.KeyboardInlineButton(
+        "详情", tl.InlineButtonTypeUrl("https://example.invalid"))).reply_markup
+    c, folder = single_batch(1, video(12, "支付系统原理"), ad)
+    result = scan(c, folder=folder)
+    assert [item.message_id for item in result.items] == [12]
+    assert result.filtered == result.filtered_groups == 1
+    assert len(c.actions) == 4
+
+
 def test_cancel_before_a_click():
     c = Client([page()], [detail()], [video(12), partial()])
     with pytest.raises(engine.BotError, match="已停止"):
@@ -390,20 +532,20 @@ def test_cancel_before_a_click():
 
 def test_text_sponsor_button_not_opened_or_mistaken_for_control():
     ad = msg(13, "赞助", tl.KeyboardInlineButton("了解", tl.InlineButtonTypeUrl("https://example.invalid")))
-    c = Client([page()], [detail()], [video(12), ad, terminal()])
-    result = scan(c)
+    c, folder = single_batch(1, video(12), ad)
+    result = scan(c, folder=folder)
     assert result.filtered_groups == 1 and result.filtered == 0
     assert [i.message_id for i in result.items] == [12]
     assert len(c.actions) == 4
 
 
 def test_edited_terminal_rechecks_late_album_member_before_counting():
-    c = Client([page()], [detail()], [photo(12, group=1), terminal(11)])
+    c, folder = single_batch(2, photo(12, group=1), end_id=11)
     def late_caption(client, ids, limit):
         if ids == 11 and len(client.actions) == 4:
             client.rows[13] = photo(13, "赞助", group=1)
     c.before_read = late_caption
-    result = scan(c)
+    result = scan(c, folder=folder)
     assert not result.items and result.filtered == 2
 
 

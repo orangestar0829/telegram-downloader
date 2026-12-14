@@ -31,8 +31,9 @@ def _summary(manifest: Manifest) -> str:
 class MiaomiaoDialog:
     """A trial can send Bot commands, but never starts or schedules a download."""
 
-    def __init__(self, parent: tk.Misc, account_label: str, submit):
+    def __init__(self, parent: tk.Misc, account_label: str, submit, *, interrupt=None):
         self._submit = submit
+        self._interrupt = interrupt
         self._catalog = None
         self.busy = False
         self._cancel = threading.Event()
@@ -232,9 +233,16 @@ class MiaomiaoDialog:
             self._status.configure(text=message, style="Warn.TLabel")
         self._controls()
 
+    def _request_stop(self):
+        if self._cancel.is_set():
+            return
+        self._cancel.set()
+        if self.busy and self._interrupt is not None:
+            self._interrupt(self._cancel)
+
     def cancel(self):
         if self.busy:
-            self._cancel.set()
+            self._request_stop()
             self._stop.configure(state="disabled")
             self._status.configure(text="正在停止…")
 
@@ -247,7 +255,7 @@ class MiaomiaoDialog:
 
     def _destroyed(self, event):
         if event.widget is self.window:
-            self._cancel.set()
+            self._request_stop()
             for var, trace in self._traces:
                 var.trace_remove("write", trace)
             if self._timer is not None:

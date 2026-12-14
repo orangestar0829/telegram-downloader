@@ -33,6 +33,7 @@ def dialog():
     d._catalog = None
     d.busy = d._closing = False
     d._cancel = Event()
+    d._interrupt = Mock()
     d._bot.get.return_value = " @example_bot "
     d._words.get.return_value = "赞助， 广告,赞助"
     d._folder.current.return_value = -1
@@ -101,6 +102,8 @@ def test_worker_progress_and_cancellation_do_not_touch_tk_or_reopen_results(dial
     dialog._status.configure.assert_called_with(text="目录 2/5")
     dialog.close() if close else dialog.cancel()
     assert options["cancel"].is_set()
+    dialog.cancel()
+    dialog._interrupt.assert_called_once_with(options["cancel"])
     future.set_result(CATALOG)
     poll(*args)
     assert not dialog.busy and dialog._catalog is None
