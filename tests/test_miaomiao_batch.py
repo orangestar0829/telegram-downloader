@@ -387,3 +387,82 @@ def test_incomplete_or_obsolete_album_snapshot_never_becomes_downloadable(tmp_pa
         db.execute("UPDATE traversal SET body=?, digest=?", (body, digest))
     with pytest.raises(engine.BotError, match="不可用"):
         restore(tmp_path, selected=(FIRST,))
+
+
+class PartialNoticeChat(Chat):
+    """The screenshot does not contain the toast; use a benign synthetic one."""
+
+    async def __call__(self, request):
+        self.answer = tl.messages.BotCallbackAnswer(
+            0, message="内容正在投递" if request.data == b"show-data" else None,
+        )
+        return await super().__call__(request)
+
+
+def test_unknown_toast_with_exact_26_plus_9_can_continue_once_and_checkpoint(tmp_path):
+    from tests.test_miaomiao_bot import button
+
+    chat = PartialNoticeChat(SECOND, OTHER)
+    panel = chat.script[3][-1]
+    panel.reply_markup.rows[0].buttons.insert(-1, button("☆ 收藏", b"favorite"))
+    # The first 26 already include a sponsor album; it must not end the folder.
+    notes = []
+    res = run(chat, tmp_path, selected=(SECOND, OTHER), progress=notes.append)
+    assert not res.error and res.manifest.completed == (SECOND, OTHER)
+    assert [part.received for part in res.folders] == [35, 1]
+    assert len(res.folders[0].items) == 31 and res.folders[0].filtered == 4
+    assert any("26/35" in s for s in notes)
+    assert [x for x in chat.actions if x in {
+        (128, b"next-data"), (128, b"jump"), (128, b"favorite"), (128, b"list-C")
+    }] == [(128, b"next-data")]
+    assert chat.starts == 2
+
+
+@pytest.mark.parametrize("failure", ["missing_jump", "range", "count", "password", "url",
+                                     "duplicate", "new_action", "extra_panel_text", "in_place",
+                                     "interleaved"])
+def test_unknown_toast_stops_if_partial_proof_is_not_exact(tmp_path, failure):
+    from tests.test_miaomiao_bot import button
+
+    chat = PartialNoticeChat(SECOND, OTHER)
+    panel = chat.script[3][-1]
+    rows = panel.reply_markup.rows
+    if failure == "missing_jump":
+        rows[0].buttons.pop(1)
+    elif failure == "range":
+        rows[0].buttons[1].text = "📍 2-26/35 跳转"
+    elif failure == "count":
+        chat.script[3].pop(0)
+    elif failure == "password":
+        rows[0].buttons[0].type.requires_password = True
+    elif failure == "url":
+        rows[0].buttons[0].type = tl.InlineButtonTypeUrl("https://example.invalid/")
+    elif failure == "duplicate":
+        rows[0].buttons.append(button("点击查看下一组", b"alt-data"))
+    elif failure == "new_action":
+        rows[0].buttons.append(button("其他操作", b"unexpected"))
+    elif failure == "extra_panel_text":
+        panel.message += "\n附加未知状态"
+    elif failure == "in_place":
+        panel.id = 101
+
+    calls = []
+    def progress(value):
+        calls.append(value)
+        if failure == "interleaved" and "已发送：26/35" in value:
+            # The panel is no longer the latest successful action.
+            chat.rows[129] = msg(129, "有人在聊天中操作", out=True)
+
+    result = run(chat, tmp_path, selected=(SECOND, OTHER), progress=progress)
+    assert result.error and not result.manifest.completed
+    assert chat.starts == 1 and chat.actions[-1] == (101, b"show-data")
+    if failure == "interleaved":
+        assert "聊天内容已变化" in result.error
+        assert result.partial_received == 26
+
+
+def test_single_folder_keeps_existing_stop_on_unknown_intermediate_toast():
+    chat = PartialNoticeChat(SECOND)
+    with pytest.raises(engine.BotError, match="未点击下一组"):
+        asyncio.run(engine.scan_folders(chat, HANDLE, (SECOND,), expected_bot_id=BOT))
+    assert chat.actions[-1] == (101, b"show-data")

@@ -241,15 +241,17 @@ def _one_count(msg, pattern: str) -> int:
     return int(numbers[0])
 
 
-def _check_jump(menu, previous, sent, total):
+def _check_jump(menu, previous, sent, total, *, required=False):
     # Never press Jump. If present, its range is independent evidence of
     # which messages this batch belongs to, not just a decorative label.
     if not isinstance(menu.reply_markup, tl.ReplyInlineMarkup):
+        if required:
+            raise BotError("未找到本批跳转范围，未点击下一组。")
         return
     spans = [tuple(map(int, match.groups()))
              for row in menu.reply_markup.rows for b in row.buttons
              for match in _JUMP.finditer(unicodedata.normalize("NFKC", b.text))]
-    if spans and spans != [(previous + 1, sent, total)]:
+    if (spans or required) and spans != [(previous + 1, sent, total)]:
         raise BotError("跳转范围与本批发送进度不一致，已停止。")
 
 
@@ -270,6 +272,26 @@ def _batch_progress(menu, previous: int, total: int) -> tuple[int, bool]:
                 _check_jump(menu, previous, sent, total)
                 return sent, False
     raise BotError("发送进度未推进或与目录不符，已停止，未重复点击。")
+
+
+def _verified_unknown_next(panel, *, action_menu_id, previous, sent, total):
+    """Validate the known partial panel independently of an unknown toast."""
+    lines = [line.strip() for line in unicodedata.normalize("NFKC", _text(panel)).splitlines()
+             if line.strip()]
+    if (panel.id <= action_menu_id or _title(panel) != _BATCH_END or len(lines) != 3
+            or not re.fullmatch(r"已发送\s*:\s*\d+\s*/\s*\d+\s*条消息", lines[1])
+            or not re.fullmatch(r"点击下方按钮查看下一组文件\s*↓?", lines[2])):
+        raise BotError("本批回执未识别，未核实下一组面板格式，未点击下一组。")
+    if (sent, False) != _batch_progress(panel, previous, total):
+        raise BotError("本批回执未识别，下一组进度不匹配，已停止。")
+    _check_jump(panel, previous, sent, total, required=True)
+    for row in panel.reply_markup.rows:
+        for button in row.buttons:
+            label = _label(unicodedata.normalize("NFKC", button.text))
+            if (label not in {_NEXT_BATCH, "文件夹详情", "☆ 收藏", "收藏", _FOLDER_LIST}
+                    and not _JUMP.fullmatch(label.removeprefix("📍").strip())):
+                raise BotError("本批出现预期之外的按钮，未点击下一组。")
+    _callback(panel, _NEXT_BATCH)  # Unique, ordinary callback only.
 
 
 def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
@@ -334,6 +356,7 @@ class _Trial:
         self.keywords = keywords
         self.high = 0
         self.read_only = False
+        self.verified_next = None
         self.received = 0
 
     def check(self):
@@ -377,8 +400,12 @@ class _Trial:
         return current
 
     async def click(self, menu, label, *, expected_titles, collect=None):
-        if self.read_only:
+        allow_next = self.read_only and self.verified_next is not None
+        if self.read_only and (not allow_next or label != _NEXT_BATCH or collect is None
+                               or self.verified_next != _menu_identity(menu)):
             raise BotError("上次按钮回执未识别，已停止，未继续点击。")
+        if allow_next:
+            self.verified_next = None
         # A fully cached read need not suspend. Deliver pending task cancellation
         # before checking the menu, never after submitting the next callback.
         await asyncio.sleep(0)
@@ -386,6 +413,10 @@ class _Trial:
         data = _callback(current, label)
         self.check()
         request = GetBotCallbackAnswerRequest(peer=self.bot, msg_id=current.id, data=data)
+        if allow_next:
+            # Only the freshly rechecked next callback consumes this proof.
+            # Its own response may put us back into read-only mode.
+            self.read_only = False
         if isinstance(self.client, TelegramClient):
             # Telethon 1.46's __call__ delegates to _call, which may resubmit
             # even after a server timeout. Keep its resolver and flood checks
@@ -569,6 +600,7 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
             rows, previous = [], 0
             for batch in range(_MAX_BATCHES):
                 before = len(rows)
+                action_menu_id = detail.id
                 detail = await trial.click(
                     detail, _NEXT_BATCH if batch else _VIEW,
                     expected_titles=(_BATCH_END, _FOLDER_END), collect=rows,
@@ -583,8 +615,12 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
                                    f"核实到 {observed} 条媒体（含广告），已停止。")
                 if trial.read_only:
                     if not complete:
-                        raise BotError("本批回执未识别，尚未收到文件夹结束提示，未点击下一组。")
-                    if _NOTICE_REVIEW.search(unicodedata.normalize("NFKC", _text(detail))):
+                        if catalog is None:
+                            raise BotError("本批回执未识别，尚未收到文件夹结束提示，未点击下一组。")
+                        _verified_unknown_next(detail, action_menu_id=action_menu_id,
+                                               previous=previous, sent=sent, total=folder.count)
+                        trial.verified_next = _menu_identity(detail)
+                    elif _NOTICE_REVIEW.search(unicodedata.normalize("NFKC", _text(detail))):
                         raise BotError("文件夹结束提示包含需要核对的信息，已停止。")
                 trial.received = previous = sent
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
