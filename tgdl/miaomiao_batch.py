@@ -225,7 +225,7 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
             progress(f"文件夹 {position}/{len(result.selected)} · {text}")
 
     words = tuple(k.casefold() for k in result.keywords)
-    previous = None
+    previous_terminal = None
     start = len(result.folders)
     for position, folder in enumerate(result.selected[start:], start + 1):
         trial = None
@@ -237,20 +237,18 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
             check()
             bot = await resolve_bot(client, bot_username, expected_bot_id)
             check()
-            if previous is not None:
-                last_trial, last_terminal = previous
-                await last_trial.confirm_menu(last_terminal)
             trial = _Trial(client, bot, report, cancelled, words)
             trial.high = result.high
-            part, terminal = await _scan_folder(trial, folder, catalog)
+            part, terminal = await _scan_folder(trial, folder, catalog,
+                                                previous_terminal=previous_terminal)
             await asyncio.to_thread(_save, path, result, part, trial.high)
             result = _append(result, part, trial.high)
             if on_checkpoint:
                 on_checkpoint(result)
-            if trial.read_only and position < len(result.selected):
+            if terminal is None and position < len(result.selected):
                 return replace(result, error="本目录已核实，但按钮回执未识别，未继续下一目录。",
                                failed=result.selected[position])
-            previous = trial, terminal
+            previous_terminal = terminal
         except BotError as exc:
             received = trial.received if trial else 0
             detail = f"已核实 {received}/{folder.count} 条，" if received else ""

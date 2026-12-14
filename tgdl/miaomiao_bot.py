@@ -187,6 +187,12 @@ def _passive_ad_links(msg, ad):
     return bool(buttons) and all(isinstance(b.type, tl.InlineButtonTypeUrl) for b in buttons)
 
 
+def _ordinary_callback(button) -> bool:
+    return (isinstance(button, tl.KeyboardInlineButton)
+            and isinstance(button.type, tl.InlineButtonTypeCallback)
+            and not button.type.requires_password and bool(button.type.data))
+
+
 def _callback(msg, label: str) -> bytes:
     if not isinstance(msg.reply_markup, tl.ReplyInlineMarkup):
         raise BotError("未找到当前菜单的内联按钮，已停止。")
@@ -194,9 +200,7 @@ def _callback(msg, label: str) -> bytes:
     if len(matches) != 1:
         raise BotError("菜单按钮缺失或不唯一，已停止。")
     button = matches[0]
-    if (not isinstance(button, tl.KeyboardInlineButton)
-            or not isinstance(button.type, tl.InlineButtonTypeCallback)
-            or button.type.requires_password or not button.type.data):
+    if not _ordinary_callback(button):
         raise BotError("按钮不是普通回调，已停止，不会打开链接或进行验证。")
     return button.type.data
 
@@ -294,6 +298,44 @@ def _verified_unknown_next(panel, *, action_menu_id, previous, sent, total):
     _callback(panel, _NEXT_BATCH)  # Unique, ordinary callback only.
 
 
+def _plain_terminal(panel) -> bool:
+    # A preview or hidden URL can change without changing the text or keys.
+    return (isinstance(panel.media, (type(None), tl.MessageMediaEmpty))
+            and not any(isinstance(e, (tl.MessageEntityUrl, tl.MessageEntityTextUrl))
+                        for e in panel.entities or ()))
+
+
+def _can_restart_after_unknown(panel, *, action_menu_id, previous, total) -> bool:
+    """Stronger than a checkpoint: prove a fresh final page, never click it."""
+    lines = [line.strip() for line in unicodedata.normalize("NFKC", _text(panel)).splitlines()
+             if line.strip()]
+    if (panel.id <= action_menu_id or _title(panel) != _FOLDER_END or len(lines) != 2
+            or not re.fullmatch(r"共发送\s*\d+\s*条消息", lines[1])
+            or not isinstance(panel.reply_markup, tl.ReplyInlineMarkup) or not _plain_terminal(panel)):
+        return False
+    # _batch_progress already checked the reported total and any visible
+    # range. Here the exact final range and a unique list button are required.
+    seen = set()
+    for row in panel.reply_markup.rows:
+        for button in row.buttons:
+            if not _ordinary_callback(button):
+                return False
+            label = _label(unicodedata.normalize("NFKC", button.text))
+            if label.removeprefix("🗃").strip() == _FOLDER_LIST:
+                label = _FOLDER_LIST
+            elif label in {"☆ 收藏", "收藏"}:
+                label = "收藏"
+            elif label != "文件夹详情":
+                span = _JUMP.fullmatch(label.removeprefix("📍").strip())
+                if not span or tuple(map(int, span.groups())) != (previous + 1, total, total):
+                    return False
+                label = "跳转"
+            if label in seen:
+                return False
+            seen.add(label)
+    return {"跳转", _FOLDER_LIST} <= seen
+
+
 def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
     media = message.media
     if (message.noforwards or not isinstance(media, (tl.MessageMediaDocument, tl.MessageMediaPhoto))
@@ -375,26 +417,26 @@ class _Trial:
         if isinstance(msg.media, (tl.MessageMediaInvoice, tl.MessageMediaPaidMedia)):
             raise BotError("Bot 请求付费，已停止。")
 
-    async def _current(self, old, *, waiting=False):
-        msg = await _rpc(self.client.get_messages(self.bot, ids=old.id))
+    async def _current(self, message_id, *, waiting=False):
+        msg = await _rpc(self.client.get_messages(self.bot, ids=message_id))
         if msg is None and waiting:  # Bot may replace a deleted menu with a fresh one.
             return None
         self._verify(msg)
-        if msg.id != old.id:
+        if msg.id != message_id:
             raise BotError("原菜单已失效，请重新读取目录。")
         return msg
 
-    async def confirm_menu(self, menu):
+    async def confirm_menu(self, identity):
         """Recheck both the latest chat position and the exact keyboard."""
         self.check()
         latest = await _rpc(self.client.get_messages(self.bot, limit=1))
         if not latest or latest[0].id != self.high:
             raise BotError("聊天内容已变化，请重新读取目录。")
         self._verify(latest[0])
-        current = latest[0] if menu.id == self.high else await self._current(menu)
+        current = latest[0] if identity[0] == self.high else await self._current(identity[0])
         self._verify(current)
         _check_panel(current)
-        if _menu_identity(current) != _menu_identity(menu):
+        if _menu_identity(current) != identity:
             raise BotError("菜单已变化，请重新读取目录。")
         self.check()
         return current
@@ -409,7 +451,7 @@ class _Trial:
         # A fully cached read need not suspend. Deliver pending task cancellation
         # before checking the menu, never after submitting the next callback.
         await asyncio.sleep(0)
-        current = await self.confirm_menu(menu)
+        current = await self.confirm_menu(_menu_identity(menu))
         data = _callback(current, label)
         self.check()
         request = GetBotCallbackAnswerRequest(peer=self.bot, msg_id=current.id, data=data)
@@ -500,7 +542,7 @@ class _Trial:
                 elif collect is not None:
                     messages[msg.id] = msg
             if not panels and old is not None:
-                edited = await self._current(old, waiting=True)
+                edited = await self._current(old.id, waiting=True)
                 if edited and _menu_identity(edited) != _menu_identity(old) and (
                         edited.reply_markup or _title(edited) in (_BATCH_END, _FOLDER_END)):
                     panels.append(edited)
@@ -527,10 +569,17 @@ class _Trial:
             self.check()
             return panel
 
-    async def pages(self, catalog: Catalog | None = None):
+    async def pages(self, catalog: Catalog | None = None, *, previous_terminal=None):
         self.report("正在读取妙妙屋文件夹列表…")
         await asyncio.sleep(0)
         self.check()
+        if previous_terminal is not None:
+            # After checkpoint I/O and account/Bot revalidation, compare to
+            # the frozen end panel immediately before the next fresh command.
+            identity, require_plain = previous_terminal
+            current = await self.confirm_menu(identity)
+            if require_plain and not _plain_terminal(current):
+                raise BotError("文件夹结束提示已变化，未继续下一目录。")
         command = await _rpc(self.client.send_message(self.bot, "/start"))
         if (not isinstance(command, tl.Message) or not command.out or command.chat_id != self.bot.id
                 or command.id <= self.high):
@@ -585,9 +634,10 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
     return manifest
 
 
-async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = None):
+async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = None, *,
+                       previous_terminal=None):
     """Only a complete, reconciled folder can advance the next conversation."""
-    async for menu, folders in trial.pages(catalog):
+    async for menu, folders in trial.pages(catalog, previous_terminal=previous_terminal):
         if folders[0].page == folder.page:
             if folder not in folders:
                 break
@@ -622,9 +672,14 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
                         trial.verified_next = _menu_identity(detail)
                     elif _NOTICE_REVIEW.search(unicodedata.normalize("NFKC", _text(detail))):
                         raise BotError("文件夹结束提示包含需要核对的信息，已停止。")
+                terminal = None
+                if complete and catalog is not None and (
+                        not trial.read_only or _can_restart_after_unknown(
+                            detail, action_menu_id=action_menu_id, previous=previous, total=folder.count)):
+                    terminal = _menu_identity(detail), trial.read_only
                 trial.received = previous = sent
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
                 if complete:
-                    return _manifest(trial.bot.id, folder, rows, trial.keywords, previous), detail
+                    return _manifest(trial.bot.id, folder, rows, trial.keywords, previous), terminal
             raise BotError("试跑批次数已达安全上限，已停止。")
     raise BotError("所选目录已变化，请重新读取。")

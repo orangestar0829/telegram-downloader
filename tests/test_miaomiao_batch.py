@@ -11,7 +11,7 @@ import pytest
 from telethon import types as tl, errors
 
 from tests.test_miaomiao_bot import (
-    BOT, HANDLE, Client, detail, msg, page, partial, photo, terminal, video, welcome,
+    BOT, HANDLE, Client, button, detail, msg, page, partial, photo, terminal, video, welcome,
 )
 from tgdl import miaomiao_batch as batch, miaomiao_bot as engine
 
@@ -211,16 +211,134 @@ def test_no_retry_or_next_folder_on_uncertainty(tmp_path, failure):
         assert "45" in result.error
 
 
-def test_unrecognized_final_notice_can_finish_current_folder_but_does_not_send_again(tmp_path):
-    class Notice(Chat):
-        async def __call__(self, request):
-            if request.data == b"show-data":
-                self.answer = tl.messages.BotCallbackAnswer(0, message="内容正在投递")
-            return await super().__call__(request)
-    chat = Notice(FIRST, SECOND)
-    result = run(chat, tmp_path)
+class TerminalNoticeChat(Chat):
+    """Simulate an unfamiliar status even on the final callback, not just on View."""
+
+    async def __call__(self, request):
+        notice = "内容正在投递" if request.data in (b"show-data", b"next-data") else None
+        self.answer = tl.messages.BotCallbackAnswer(0, message=notice)
+        return await super().__call__(request)
+
+
+def test_single_batch_unknown_notice_can_restart_from_exact_terminal(tmp_path):
+    chat = TerminalNoticeChat(FIRST, OTHER)
+    result = run(chat, tmp_path, selected=(FIRST, OTHER))
+    assert not result.error and result.manifest.completed == (FIRST, OTHER)
+    assert chat.starts == 2
+
+
+def test_unrecognized_final_notice_without_jump_range_only_saves_prefix(tmp_path):
+    chat = TerminalNoticeChat(FIRST, OTHER)
+    chat.script[2][-1].reply_markup.rows[0].buttons.pop(0)  # No jump range.
+    result = run(chat, tmp_path, selected=(FIRST, OTHER))
     assert result.manifest.completed == (FIRST,) and "回执" in result.error
-    assert chat.starts == 1
+    assert chat.starts == 1 and restore(tmp_path, selected=(FIRST, OTHER)).manifest.completed == (FIRST,)
+
+
+def terminal_chat():
+    chat = TerminalNoticeChat(SECOND, OTHER)
+    # Mirror 26 + 9 raw messages: two sponsor albums of nine, 17 kept.
+    chat.script[3][17:26] = [photo(i, "赞助" if i == 127 else "", group=7) for i in range(119, 128)]
+    chat.script[4][:9] = [photo(i, "赞助" if i == 137 else "", group=8) for i in range(129, 138)]
+    end = chat.script[4][-1]
+    jump, details, folder_list = end.reply_markup.rows[0].buttons
+    folder_list.text = "🗃️ 文件夹列表"
+    end.reply_markup.rows = [
+        tl.KeyboardInlineButtonRow([jump]),
+        tl.KeyboardInlineButtonRow([details, button("☆ 收藏", b"favorite")]),
+        tl.KeyboardInlineButtonRow([folder_list]),
+    ]
+    return chat
+
+
+def test_exact_terminal_checkpoints_before_fresh_start_and_never_replays_or_downloads(tmp_path):
+    chat = terminal_chat()
+    selected = (SECOND, OTHER)
+    snapshots = []
+
+    def checkpoint(result):
+        saved = restore(tmp_path, selected=selected)
+        assert saved.manifest.completed == result.manifest.completed
+        snapshots.append((chat.starts, saved.manifest.completed))
+
+    result = run(chat, tmp_path, selected=selected, on_checkpoint=checkpoint)
+    assert not result.error and snapshots == [(1, (SECOND,)), (2, selected)]
+    first = result.folders[0]
+    assert (first.received, first.filtered_groups, first.filtered, len(first.items)) == (35, 2, 18, 17)
+    assert chat.actions == [
+        "/start", (101, b"list-A"), (101, b"page-2"), (101, b"choice-2-1"),
+        (101, b"show-data"), (128, b"next-data"),
+        "/start", (201, b"list-A"), (201, b"page-2"), (201, b"choice-2-2"), (201, b"show-data"),
+    ]
+    assert len(list(tmp_path.iterdir())) == 1  # Only the traversal checkpoint.
+
+
+@pytest.mark.parametrize("change", ["extra_line", "new_action", "duplicate", "url", "password",
+                                    "in_place", "wrong_range", "missing_media"])
+def test_uncertain_terminal_never_starts_next_folder(tmp_path, change):
+    chat = terminal_chat()
+    end = chat.script[4][-1]
+    rows = end.reply_markup.rows
+    if change == "extra_line":
+        end.message += "\n其他状态"
+    elif change == "new_action":
+        rows[1].buttons.append(button("其他操作", b"other"))
+    elif change == "duplicate":
+        rows[2].buttons.append(button("文件夹列表", b"other-list"))
+    elif change == "url":
+        rows[2].buttons[0].type = tl.InlineButtonTypeUrl("https://example.invalid/")
+    elif change == "password":
+        rows[2].buttons[0].type.requires_password = True
+    elif change == "in_place":
+        end.id = 128
+    elif change == "wrong_range":
+        rows[0].buttons[0].text = "📍 26-35/35 跳转"
+    elif change == "missing_media":
+        chat.script[4].pop(0)
+    result = run(chat, tmp_path, selected=(SECOND, OTHER))
+    assert result.error and chat.starts == 1 and chat.actions[-1] == (128, b"next-data")
+    if change in ("wrong_range", "missing_media"):
+        assert not result.folders and restore(tmp_path, selected=(SECOND, OTHER)) is None
+
+
+@pytest.mark.parametrize("change", ["cancel", "edited", "edited_link", "preview",
+                                    "message", "late_message", "catalog"])
+def test_unknown_terminal_rechecks_before_next_selection_and_keeps_recoverable_prefix(tmp_path, change):
+    chat = terminal_chat()
+    selected = (SECOND, OTHER)
+    stop = []
+
+    def interrupt(_):
+        if change == "cancel":
+            stop.append(True)
+        elif change == "edited":
+            chat.rows[138].reply_markup.rows[2].buttons[0].type.data = b"changed"
+        elif change == "edited_link":
+            chat.rows[138].entities = [tl.MessageEntityTextUrl(2, 4, "https://example.invalid/")]
+        elif change == "preview":
+            chat.rows[138].media = tl.MessageMediaWebPage(tl.WebPageEmpty(1))
+        elif change == "message":
+            chat.rows[139] = msg(139, "人工操作", out=True)
+        elif change == "catalog":
+            chat.script[1] = [page(201, 2, 3, 2, [(1, SECOND.name, 35), (2, OTHER.name, 2)])]
+
+    def progress(status):
+        if change == "late_message" and status.startswith("文件夹 2/2 · 正在读取"):
+            chat.rows[139] = msg(139, "人工操作", out=True)
+
+    result = run(chat, tmp_path, selected=selected, on_checkpoint=interrupt, progress=progress,
+                 cancelled=lambda: bool(stop))
+    assert result.error and result.manifest.completed == (SECOND,)
+    if change == "catalog":
+        assert chat.starts == 2 and chat.actions[-1] == (201, b"page-2")
+    else:
+        assert chat.starts == 1 and chat.actions[-1] == (128, b"next-data")
+    saved = restore(tmp_path, selected=selected)
+    assert saved.manifest.completed == (SECOND,)
+    resumed = Chat(OTHER, start=500)
+    assert not run(resumed, tmp_path, selected=selected, completed=saved).error
+    assert resumed.actions == ["/start", (501, b"list-A"), (501, b"page-2"),
+                               (501, b"choice-2-2"), (501, b"show-data")]
 
 
 @pytest.mark.parametrize("change", ["user", "bot", "message", "cancel"])
@@ -400,8 +518,6 @@ class PartialNoticeChat(Chat):
 
 
 def test_unknown_toast_with_exact_26_plus_9_can_continue_once_and_checkpoint(tmp_path):
-    from tests.test_miaomiao_bot import button
-
     chat = PartialNoticeChat(SECOND, OTHER)
     panel = chat.script[3][-1]
     panel.reply_markup.rows[0].buttons.insert(-1, button("☆ 收藏", b"favorite"))
@@ -422,8 +538,6 @@ def test_unknown_toast_with_exact_26_plus_9_can_continue_once_and_checkpoint(tmp
                                      "duplicate", "new_action", "extra_panel_text", "in_place",
                                      "interleaved"])
 def test_unknown_toast_stops_if_partial_proof_is_not_exact(tmp_path, failure):
-    from tests.test_miaomiao_bot import button
-
     chat = PartialNoticeChat(SECOND, OTHER)
     panel = chat.script[3][-1]
     rows = panel.reply_markup.rows
