@@ -3116,6 +3116,7 @@ class _App(LinkDownloadUI):
 
     def _open_miaomiao_trial(self):
         from tgdl.miaomiao_ui import MiaomiaoDialog
+        from tgdl.miaomiao_bridge import submit_batch
 
         if getattr(self, "_closing", False):
             return
@@ -3128,6 +3129,7 @@ class _App(LinkDownloadUI):
             self.root, account_identity.label(account),
             lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
             interrupt=self._interrupt_miaomiao_trial,
+            batch_submit=lambda action, **options: submit_batch(self, account, action, **options),
         )
 
     def _interrupt_miaomiao_trial(self, cancel):
@@ -3138,7 +3140,8 @@ class _App(LinkDownloadUI):
             job.cancel()
 
     def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
-                               expected_bot_id, status, cancel):
+                               expected_bot_id, status, cancel, generation=0, scope=None):
+        from tgdl.miaomiao_bridge import CatalogScope, LoginPin, telegram_id
         from tgdl.miaomiao_bot import list_folders, scan_folders
 
         def rejected(message):
@@ -3161,7 +3164,23 @@ class _App(LinkDownloadUI):
             if cancel.is_set():
                 raise asyncio.CancelledError
             if action == "folders":
-                return await list_folders(client, bot, progress=status, cancelled=cancel.is_set)
+                user = await telegram_id(client)
+                if cancel.is_set() or not job.current(self):
+                    raise asyncio.CancelledError
+                login = LoginPin.capture(self, job, user)
+                catalog = await list_folders(
+                    client, bot, progress=status, cancelled=lambda: cancel.is_set() or not login.current())
+                result = CatalogScope(catalog, account, user, bot, generation, Path(_settings.download_dir),
+                                      login, account_identity.label(account))
+                result.require_current()
+                return result
+            if scope is not None:
+                scope.require_current()
+            if scope is not None and (
+                    scope.account_id != account or scope.bot_username != bot
+                    or scope.catalog.bot_id != expected_bot_id or folders[0] not in scope.catalog.folders
+                    or scope.telegram_id != await telegram_id(client) or not job.current(self)):
+                raise TGDLInputError("账号或目录已改变，请重新读取文件夹。")
             return await scan_folders(
                 client, bot, folders, keywords, expected_bot_id=expected_bot_id,
                 progress=status, cancelled=cancel.is_set,
@@ -3591,6 +3610,14 @@ class _App(LinkDownloadUI):
             self.messagebox.showwarning("无法切换账号", str(exc))
             return
         self._view_account_id = account_id
+        # A quick switch away and back must still fence a running Bot scan.
+        # Already approved file transfers keep their original manual owner.
+        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_miaomiao_button", None))
+        if job and getattr(job, "bot_label", None) and not job.transfer and job.account != account_id:
+            job.cancel()
+        dialog = getattr(self, "_miaomiao_dialog", None)
+        if dialog is not None and dialog.window.winfo_exists():
+            dialog._check_login()
         self._refresh_main_account_choices()
         setup = getattr(self, "_setup_frame", None)
         if setup is not None:
@@ -4996,10 +5023,10 @@ class _App(LinkDownloadUI):
         jobs = getattr(self, "_manual_jobs", {})
         trial = jobs.get(getattr(self, "_miaomiao_button", None))
         if trial is not None and trial.account == account_id:
-            affected.append("妙妙屋 Bot 试跑")
+            affected.append(getattr(trial, "bot_label", "妙妙屋 Bot 试跑"))
         if (any(job is not trial and job.account == account_id for job in jobs.values())
                 or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
-                    and self._manual_transfer_busy())):
+                    and self._manual_transfer_busy() and not (trial and trial.transfer))):
             affected.append("手动任务（含媒体浏览和解析）")
         if not affected:
             self.messagebox.showinfo("取消本账号下载", f"账号「{name}」当前没有可取消的任务。", parent=self.root)
@@ -5163,7 +5190,9 @@ class _App(LinkDownloadUI):
         link_jobs = getattr(self, "_link_jobs", {})
         jobs = getattr(self, "_manual_jobs", {})
         manual_jobs = tuple(jobs.values())
-        trial_active = getattr(self, "_miaomiao_button", None) in jobs
+        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        trial_active = trial is not None and not trial.transfer
+        trial_label = getattr(trial, "bot_label", "妙妙屋 Bot 试跑")
         downloading = manual_busy or monitor_busy or extra_busy or bool(link_jobs) or any(
             job.transfer for job in manual_jobs
         )
@@ -5172,11 +5201,11 @@ class _App(LinkDownloadUI):
         if trial_active and not downloading:
             others = "及其他手动操作" if len(manual_jobs) > 1 else ""
             if not self.messagebox.askyesno(
-                "安全退出", f"退出将停止妙妙屋 Bot 试跑{others}，确定退出吗？", default="no",
+                "安全退出", f"退出将停止{trial_label}{others}，确定退出吗？", default="no",
             ):
                 return
         elif busy:
-            notice = "退出时会停止妙妙屋 Bot 试跑。\n" if trial_active else ""
+            notice = f"退出时会停止{trial_label}。\n" if trial_active else ""
             decision = self.messagebox.askyesnocancel(
                 "安全退出",
                 f"当前有文件正在下载。\n{notice}\n"
@@ -5219,7 +5248,7 @@ class _App(LinkDownloadUI):
                 if monitor_busy:
                     self._interrupt_primary_monitor()
             if trial_active and not downloading:
-                self._log("[退出] 正在停止妙妙屋 Bot 试跑\n")
+                self._log(f"[退出] 正在停止{trial_label}\n")
             else:
                 self._log(
                     "[退出] 等待当前已开始的文件完成后关闭\n"

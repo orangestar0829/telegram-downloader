@@ -171,3 +171,217 @@ def test_mixed_exit_warns_about_trial_but_preserves_download_choices(decision):
     assert app._closing == trial.interrupted.is_set() == transfer.stop.is_set() == (decision is not None)
     assert transfer.interrupted.is_set() == (decision is False)
     app._finish_close.assert_not_called()
+
+
+def test_bound_catalog_serial_scan_restore_and_confirmed_account_transfer(tmp_path, monkeypatch):
+    from tests.test_manual_account_actions import manual_app
+    from tgdl import miaomiao_bot, miaomiao_batch, miaomiao_queue
+    from tgdl.miaomiao_bot import Catalog, Folder, Item, Manifest
+    from tgdl.miaomiao_bridge import BatchRequest, submit_batch
+
+    app, owner, runtime, pump, _ = manual_app(tmp_path)
+    runtime.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=321)))
+    app._slots = object()
+    app._miaomiao_button = Mock()
+    folder = Folder(1, "海", 1, 1)
+    catalog = Catalog(70, (folder,))
+    item = Item(folder, 100, None, 1024, "photo", "a.jpg", 888)
+    manifest = Manifest(70, (item,), 0, (folder,), 1)
+    result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 321, 8,
+                                        (folder,), ("赞助",), "hash")
+    monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=catalog))
+    scan = AsyncMock(return_value=result)
+    restore = Mock(return_value=result)
+    download = AsyncMock(return_value=miaomiao_queue.DownloadReport(1, 0, 0, 0))
+    monkeypatch.setattr(miaomiao_batch, "scan_selected", scan)
+    monkeypatch.setattr(miaomiao_batch, "restore_batch", restore)
+    monkeypatch.setattr(miaomiao_queue, "download_confirmed", download)
+    monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: tmp_path)
+
+    async def scenario():
+        listed = app._submit_miaomiao_trial(
+            owner.id, "folders", **options(folders=(), expected_bot_id=None, generation=8))
+        await app.loop.drain()
+        pump()
+        scope = listed.result()
+        assert (scope.account_id, scope.telegram_id, scope.generation) == (owner.id, 321, 8)
+        assert scope.output_dir == tmp_path / "b-download"
+        req = BatchRequest(scope, (folder,), ("赞助",))
+
+        def run(action, **kwargs):
+            return submit_batch(app, owner.id, action, request=req, status=Mock(),
+                                cancel=threading.Event(), **kwargs)
+
+        for action in ("restore", "scan"):
+            future = run(action)
+            assert not app._manual_jobs[app._miaomiao_button].transfer
+            await app.loop.drain()
+            pump()
+            assert future.result() is result
+            assert not app._manual_jobs and not app._manual_transfer_busy()
+            download.assert_not_awaited()
+        assert scan.await_count == restore.call_count == 1
+        for invocation in (scan.await_args, restore.call_args):
+            assert invocation.kwargs["catalog"] is catalog
+            assert invocation.kwargs["checkpoint_dir"] == tmp_path / "miaomiao"
+            assert invocation.kwargs["telegram_id"] == 321
+            assert invocation.kwargs["account_id"] == owner.id
+        with pytest.raises(ValueError, match="清单已改变"):
+            run("download", completed=result)
+
+        ticket = req.ticket(result, (item,))
+        future = run("download", completed=result, ticket=ticket)
+        assert app._manual_jobs[app._miaomiao_button].transfer and app._manual_transfer_busy()
+        await app.loop.drain()
+        pump()
+        assert future.result().downloaded == 1 and not app._manual_jobs
+        assert download.await_args.args[0] is runtime.client and download.await_args.args[2] is ticket
+        assert download.await_args.kwargs["slots"] is app._slots
+        runtime.client.get_me.return_value = SimpleNamespace(id=322)
+        stale = run("download", completed=result, ticket=ticket)
+        await app.loop.drain()
+        pump()
+        with pytest.raises(ValueError, match="账号连接"):
+            stale.result()
+        download.assert_awaited_once()
+        app._switch_main_account("default")
+        with pytest.raises(ValueError, match="账号已切换"):
+            run("download", completed=result, ticket=ticket)
+        assert not app._manual_jobs
+
+    asyncio.run(scenario())
+
+
+def test_batch_transfer_exit_does_not_describe_itself_as_trial():
+    app, job = exit_app()
+    job.transfer = True
+    job.bot_label = "妙妙屋 Bot 下载"
+    app._download_future = Future()
+    app.messagebox.askyesno.return_value = False
+    app._confirm_cancel_current_download()
+    prompt = app.messagebox.askyesno.call_args.args[1]
+    assert "妙妙屋 Bot 下载" in prompt and "试跑" not in prompt and "手动任务" not in prompt
+    app.messagebox.askyesnocancel.return_value = None
+    app._on_close()
+    prompt = app.messagebox.askyesnocancel.call_args.args[1]
+    assert "等待已开始的文件" in prompt and "试跑" not in prompt
+    assert not job.interrupted.is_set()
+
+
+@pytest.mark.parametrize("changed", ["client", "runtime", "session", "telegram_id", "during_read", "primary"])
+def test_new_login_in_same_slot_cannot_restore_old_user_offline(tmp_path, monkeypatch, changed):
+    from tests.test_manual_account_actions import manual_app
+    from tgdl import miaomiao_bot, miaomiao_batch
+    from tgdl.miaomiao_bot import Catalog, Folder
+    from tgdl.miaomiao_bridge import BatchRequest, LoginChanged, submit_batch
+
+    app, owner, runtime, pump, _ = manual_app(tmp_path)
+    app._miaomiao_button = Mock()
+    account = "default" if changed == "primary" else owner.id
+    host = app if changed == "primary" else runtime
+    if changed == "primary":
+        app._switch_main_account("default")
+    client = host.client = SimpleNamespace(
+        get_me=AsyncMock(return_value=SimpleNamespace(id=123)), _self_id=123, session=object())
+    replacement = SimpleNamespace(
+        get_me=AsyncMock(return_value=SimpleNamespace(id=456)), _self_id=456, session=object())
+    catalog = Catalog(70, (Folder(1, "test", 1, 1),))
+    monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=catalog))
+    restore = Mock(return_value="disk-only")
+    monkeypatch.setattr(miaomiao_batch, "restore_batch", restore)
+    monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: tmp_path)
+
+    async def scenario():
+        future = app._submit_miaomiao_trial(account, "folders", **options(
+            folders=(), expected_bot_id=None, generation=99))
+        await app.loop.drain()
+        pump()
+        scope = future.result()
+        req = BatchRequest(scope, catalog.folders, ("赞助",))
+
+        def read():
+            return submit_batch(app, account, "restore", request=req, status=Mock(), cancel=threading.Event())
+
+        client.get_me.reset_mock()
+        current = read()
+        await app.loop.drain()
+        pump()
+        assert current.result() == "disk-only"
+        restore.assert_called_once()
+        restore.reset_mock()
+        if changed == "during_read":
+            restore.side_effect = lambda **_: setattr(host, "client", replacement)
+            stale = read()
+            await app.loop.drain()
+            pump()
+            with pytest.raises(LoginChanged, match="重新读取文件夹"):
+                stale.result()
+            restore.assert_called_once()
+        else:
+            if changed == "runtime":
+                app._extra_runtimes[owner.id] = SimpleNamespace(**vars(runtime))
+            elif changed == "session":
+                client.session = object()
+            elif changed == "telegram_id":
+                client._self_id = 456
+            else:
+                host.client = replacement
+            with pytest.raises(LoginChanged, match="重新读取文件夹"):
+                read()
+            restore.assert_not_called()
+        client.get_me.assert_not_awaited()
+        replacement.get_me.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_transfer_graceful_runtime_drain_is_distinct_from_interrupt(tmp_path, monkeypatch):
+    from tests.test_manual_account_actions import manual_app
+    from tgdl import miaomiao_bot, miaomiao_batch, miaomiao_queue
+    from tgdl.miaomiao_bot import Catalog, Folder, Item, Manifest
+    from tgdl.miaomiao_bridge import BatchRequest, submit_batch
+
+    app, owner, runtime, pump, _ = manual_app(tmp_path)
+    app._slots = object()
+    app._miaomiao_button = Mock()
+    runtime.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=123)))
+    folder = Folder(1, "folder", 1, 1)
+    item = Item(folder, 10, None, 100, "video", "a.mp4", 111)
+    manifest = Manifest(70, (item,), 0, (folder,), 1)
+    result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 123, 5, (folder,), ("赞助",), "hash")
+    monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=Catalog(70, (folder,))))
+
+    async def check(client, settings, ticket, *, cancelled, interrupted, **kwargs):
+        assert not interrupted() and not cancelled()
+        job = app._manual_jobs[app._miaomiao_button]
+        job.stop.set()
+        assert cancelled() and not interrupted()
+        runtime._manual_drain_requested = True
+        runtime.stop_event.set()
+        runtime.status = "正在停止"
+        assert not job.current(app) and cancelled() and not interrupted()
+        runtime.client = object()
+        assert interrupted()  # same slot, but the connection is gone
+        runtime.client = client
+        runtime._manual_drain_requested = False
+        assert interrupted()
+        runtime._manual_drain_requested = True
+        job.interrupted.set()
+        assert interrupted()
+        return "confirmed"
+
+    monkeypatch.setattr(miaomiao_queue, "download_confirmed", check)
+
+    async def scenario():
+        future = app._submit_miaomiao_trial(owner.id, "folders", **options(
+            folders=(), expected_bot_id=None, generation=5))
+        await app.loop.drain()
+        pump()
+        req = BatchRequest(future.result(), (folder,), ("赞助",))
+        submitted = submit_batch(app, owner.id, "download", request=req, completed=result,
+                                 ticket=req.ticket(result, (item,)), cancel=threading.Event(), status=Mock())
+        await app.loop.drain()
+        pump()
+        assert submitted.result() == "confirmed"
+
+    asyncio.run(scenario())
