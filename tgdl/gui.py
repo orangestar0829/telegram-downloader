@@ -96,6 +96,9 @@ from tgdl.parser import parse_channel
 
 
 _ADD_ACCOUNT_CHOICE = "＋ 添加账号…"
+_MONITOR_IDLE = dict(text="启动监控", state="normal", style="Accent.TButton")
+_MONITOR_RUNNING = dict(text="停止监控", state="normal", style="TButton")
+_MONITOR_DRAINING = dict(text="正在停止监控…", state="disabled", style="TButton")
 _TERMINAL_PROGRESS = frozenset((
     "完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "等待重新调度", "tdln 无法下载",
 ))
@@ -1046,6 +1049,20 @@ class _App(LinkDownloadUI):
         elif log is self.log:
             self._open_log_window()
 
+    def _build_monitor_toggle(self, actions):
+        # Reserve the largest themed size before mapping the row. This also
+        # covers the longer disabled label without guessing a DPI or font.
+        button = self.ttk.Button(actions, command=self._monitor_start_stop, **_MONITOR_IDLE)
+        probes = [self.ttk.Button(actions, **state) for state in (_MONITOR_RUNNING, _MONITOR_DRAINING)]
+        try:
+            actions.columnconfigure(1, minsize=max(w.winfo_reqwidth() for w in (button, *probes)))
+            actions.rowconfigure(0, minsize=max(w.winfo_reqheight() for w in (button, *probes)))
+        finally:
+            for probe in probes:
+                probe.destroy()
+        button.grid(row=0, column=1, sticky="nsew")
+        return button
+
     def _build_monitor_tab(self, parent=None):
         tk, ttk = self.tk, self.ttk
         p = self._px
@@ -1064,10 +1081,9 @@ class _App(LinkDownloadUI):
 
         actions = ttk.Frame(frame)
         actions.pack(side="top", fill="x", pady=(0, p(8)))
-        ttk.Label(actions, text="当前账号", style="Muted.TLabel").pack(side="left", padx=(0, p(8)))
-        self.monitor_button = ttk.Button(actions, text="启动监控", style="Accent.TButton",
-                                         command=self._monitor_start_stop)
-        self.monitor_button.pack(side="left")
+        actions.columnconfigure(3, weight=1)
+        ttk.Label(actions, text="当前账号", style="Muted.TLabel").grid(row=0, column=0, padx=(0, p(8)))
+        self.monitor_button = self._build_monitor_toggle(actions)
         more = ttk.Menubutton(actions, text="更多操作")
         theme = ui_theme.theme_of(actions)
         if theme and theme.icons:
@@ -1075,8 +1091,9 @@ class _App(LinkDownloadUI):
         menu = tk.Menu(more, tearoff=False)
         menu.add_command(label="取消本账号下载…", command=self._confirm_cancel_current_download)
         more.configure(menu=menu)
-        more.pack(side="left", padx=(p(8), 0))
-        ttk.Button(actions, text="重试列表…", command=self._open_stopped_downloads).pack(side="right")
+        more.grid(row=0, column=2, padx=(p(8), 0))
+        ttk.Button(actions, text="重试列表…", command=self._open_stopped_downloads).grid(
+            row=0, column=3, sticky="e")
 
         notes = ttk.Label(
             frame, style="Muted.TLabel",
@@ -1803,11 +1820,9 @@ class _App(LinkDownloadUI):
             else bool(getattr(runtime, "monitoring_draining", False))
         )
         if draining:
-            button.configure(text="正在停止监控…", state="disabled", style="TButton")
+            button.configure(**_MONITOR_DRAINING)
         else:
-            running = self._visible_monitor_running()
-            button.configure(text="停止监控" if running else "启动监控", state="normal",
-                             style="TButton" if running else "Accent.TButton")
+            button.configure(**(_MONITOR_RUNNING if self._visible_monitor_running() else _MONITOR_IDLE))
 
     def _request_primary_download_stop(self) -> None:
         self._monitor_download_stop.set()
