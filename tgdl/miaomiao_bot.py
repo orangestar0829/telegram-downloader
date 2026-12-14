@@ -271,7 +271,7 @@ class _Trial:
             raise BotError("原菜单已失效，请重新读取目录。")
         return msg
 
-    async def click(self, menu, label, *, collect=None):
+    async def click(self, menu, label, *, expected_titles, collect=None):
         """Recheck both the latest chat position and the exact keyboard before clicking."""
         self.check()
         latest = await _rpc(self.client.get_messages(self.bot, limit=1))
@@ -294,16 +294,21 @@ class _Trial:
         notice = (answer.message or "").strip()
         _check_prompt(notice)
         if answer.alert or answer.native_ui:
-            # Display flags alone do not prove that a plain callback requires
-            # user input. During catalog navigation only, a blank/known status
-            # may accompany a newly sent/edited, strictly validated list page.
+            # A status-only acknowledgement can accompany a valid new panel.
+            # Never accept an unknown notice, navigate to any returned URL, or
+            # click again until a validated panel from this action has arrived.
             status = _label(notice).strip(" 。！!…")
-            if label not in (_FOLDER_LIST, _NEXT_PAGE) or status not in {
+            if status not in {
                 "", "文件夹列表", "加载中", "正在加载", "加载成功", "请稍候",
                 "请稍等", "已加载", "已切换", "已打开文件夹列表",
+                "正在发送", "发送中", "正在发送内容", "正在发送文件",
+                "开始发送", "已发送", "发送完成",
             }:
                 raise BotError("Bot 按钮返回需要核对的提示，已停止。")
-        return await self.reply(current, collect)
+        panel = await self.reply(current, collect)
+        if _title(panel) not in expected_titles:
+            raise BotError("Bot 返回了非预期菜单，已停止，未继续点击。")
+        return panel
 
     async def reply(self, old=None, collect=None):
         try:
@@ -378,12 +383,12 @@ class _Trial:
         welcome = await self.reply()
         if _title(welcome) != "欢迎使用网盘机器人" or "资源统计" not in _text(welcome):
             raise BotError("未识别到妙妙屋欢迎菜单，已停止。")
-        menu = await self.click(welcome, _FOLDER_LIST)
+        menu = await self.click(welcome, _FOLDER_LIST, expected_titles=(_FOLDER_LIST,))
         total, pages, folders = _parse_page(menu, 1)
         seen = 0
         for page in range(1, pages + 1):
             if page > 1:
-                menu = await self.click(menu, _NEXT_PAGE)
+                menu = await self.click(menu, _NEXT_PAGE, expected_titles=(_FOLDER_LIST,))
                 new_total, new_pages, folders = _parse_page(menu, page)
                 if (new_total, new_pages) != (total, pages):
                     raise BotError("目录页数或总数已变化，请重新读取。")
@@ -420,14 +425,17 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
         if folders[0].page == folder.page:
             if folder not in folders:
                 break
-            detail = await trial.click(menu, str(folder.number))
+            detail = await trial.click(menu, str(folder.number), expected_titles=(folder.name,))
             if (_title(detail) != folder.name or "内容统计" not in _text(detail)
                     or _one_count(detail, r"消息数\s*[:：]\s*(\d+)\s*条") != folder.count):
                 raise BotError("目录详情与选择不符，请重新读取。")
             trial.report(f"正在试跑：0/{folder.count} 条")
             rows, previous = [], 0
             for batch in range(_MAX_BATCHES):
-                detail = await trial.click(detail, _NEXT_BATCH if batch else _VIEW, collect=rows)
+                detail = await trial.click(
+                    detail, _NEXT_BATCH if batch else _VIEW,
+                    expected_titles=(_BATCH_END, _FOLDER_END), collect=rows,
+                )
                 previous, complete = _batch_progress(detail, previous, folder.count)
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
                 if complete:

@@ -274,19 +274,59 @@ def test_catalog_reads_fresh_pages_after_harmless_callback_display_flags(answer)
 def test_catalog_status_does_not_substitute_for_fresh_valid_folder_list():
     c = Client([msg(12, "其他菜单", button("下一页", b"ignored"))])
     c.answer = tl.messages.BotCallbackAnswer(0, alert=True)
-    with pytest.raises(engine.BotError, match="无法识别文件夹列表"):
+    with pytest.raises(engine.BotError, match="非预期菜单|无法识别文件夹列表"):
         catalog(c)
     assert c.actions == ["/start", (11, b"list-A")]
 
 
-def test_catalog_flag_compatibility_does_not_apply_to_opening_folder():
+def test_opening_folder_still_stops_on_unknown_alert_text():
     class FolderAlertClient(Client):
         async def __call__(self, request):
-            self.answer = tl.messages.BotCallbackAnswer(0, alert=request.data != b"list-A")
+            self.answer = (tl.messages.BotCallbackAnswer(0)
+                           if request.data == b"list-A"
+                           else tl.messages.BotCallbackAnswer(0, alert=True, message="请人工处理"))
             return await super().__call__(request)
 
     c = FolderAlertClient([page()], [detail()])
     with pytest.raises(engine.BotError, match="需要核对"):
+        scan(c)
+    assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1")]
+
+
+@pytest.mark.parametrize("two_batches", [False, True])
+def test_status_flags_are_supported_when_each_trial_panel_is_valid(two_batches):
+    count = 35 if two_batches else 13
+    chosen = engine.Folder(2, "目录试跑", count, 1)
+    steps = [[page(rows=[(2, chosen.name, count)])], [detail(name=chosen.name, count=count)]]
+    if two_batches:
+        steps.extend([
+            [*[video(i) for i in range(12, 38)], partial()],
+            [*[photo(i) for i in range(41, 50)], terminal()],
+        ])
+    else:
+        steps.append([*[video(i) for i in range(12, 25)], terminal(25, count)])
+    c = Client(*steps)
+    c.answer = tl.messages.BotCallbackAnswer(0, native_ui=True, alert=True)
+    result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), expected_bot_id=BOT))
+    assert result.completed == (chosen,) and result.received == count
+    assert len(result.items) == count
+    expected = [b"list-A", b"choice-1-2", b"show-data"] + ([b"next-data"] if two_batches else [])
+    assert [action[1] for action in c.actions[1:]] == expected
+
+
+@pytest.mark.parametrize("answer", [
+    tl.messages.BotCallbackAnswer(0, alert=True, message="请支付银币"),
+    tl.messages.BotCallbackAnswer(0, native_ui=True, has_url=True),
+    tl.messages.BotCallbackAnswer(0, native_ui=True, url="https://example.invalid"),
+])
+def test_dangerous_callback_stops_even_with_valid_details(answer):
+    class FolderAlertClient(Client):
+        async def __call__(self, request):
+            self.answer = tl.messages.BotCallbackAnswer(0) if request.data == b"list-A" else answer
+            return await super().__call__(request)
+
+    c = FolderAlertClient([page()], [detail()])
+    with pytest.raises(engine.BotError):
         scan(c)
     assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1")]
 
