@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Callable
 import concurrent.futures
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import os
 import queue
 import stat
@@ -100,6 +100,15 @@ _DIALOG_KIND_LABELS = {"channel": "频道", "supergroup": "超级群", "group": 
 _TERMINAL_PROGRESS = frozenset((
     "完成", "失败", "限流等待", "已取消", "已跳过", "等待刷新引用", "等待重新调度", "tdln 无法下载",
 ))
+
+
+@dataclass(frozen=True, eq=False)
+class _AccountDeletion:
+    """One confirmation owns one exact runtime generation, even across Tk callbacks."""
+    runtime: object | None
+    future: concurrent.futures.Future | None
+    client: object | None
+
 
 class _SavedSessionMissing(TGDLInputError):
     """The stored session file no longer exists."""
@@ -245,7 +254,11 @@ class _App(LinkDownloadUI):
             account_identity.register(registered.id, registered.name)
         self._extra_runtimes = {}
         self._extra_futures = {}
+        self._deleting_accounts: dict[str, _AccountDeletion] = {}
+        self._account_cleanup_pending: set[str] = set()
+        self._removed_account_ids: set[str] = set()
         self._login_dialog = None
+        self._login_account_id = None
         self._default_login_future = None
         self._default_login_task = None
         self._view_account_id = "default"
@@ -1826,6 +1839,8 @@ class _App(LinkDownloadUI):
         if getattr(self, "_closing", False):
             return
         account_id = self._selected_view_account()
+        if account_id in getattr(self, "_deleting_accounts", ()):
+            return
         if account_id in getattr(self, "_tdln_restart_pending", ()):
             self.messagebox.showinfo("请先重启下载器", "当前账号的下载内核或保护设置已保存，重启后再启动监控。")
             return
@@ -3031,8 +3046,14 @@ class _App(LinkDownloadUI):
             row, column = divmod(index, columns)
             widget.grid(row=row, column=column, padx=p(4), pady=p(4), sticky="n")
 
+    def _start_link_download(self):
+        if not self._account_deleting(self._selected_view_account()):
+            super()._start_link_download()
+
     def _pin_manual_action(self):
         account = self._selected_view_account()
+        if self._account_deleting(account):
+            return None
         if account == DEFAULT_ACCOUNT:
             return ManualAction(account, getattr(self, "client", None), None, getattr(self, "settings", None))
         runtime = self._extra_runtimes.get(account)
@@ -3049,7 +3070,8 @@ class _App(LinkDownloadUI):
         return ManualAction(account, runtime.client, runtime, settings)
 
     def _submit_manual(self, job, button, work, *, transfer=False):
-        if getattr(self, "_closing", False) or self._task_running(button):
+        if (getattr(self, "_closing", False) or self._account_deleting(job.account)
+                or self._task_running(button)):
             return
         if transfer and self._manual_transfer_busy():
             return
@@ -3287,6 +3309,8 @@ class _App(LinkDownloadUI):
             current.win.lift()
             return
         account = self._selected_view_account()
+        if self._account_deleting(account):
+            return
         path = self._account_registry.env_path(account)
         try:
             saved = read_env_values(path)
@@ -3432,25 +3456,61 @@ class _App(LinkDownloadUI):
         self._refresh_main_account_choices()
         self._refresh_log_accounts()
 
-    def _account_delete_blocker(self, account_id: str) -> str | None:
-        """Why an account cannot be deleted right now; None when it can."""
-        if account_id in getattr(self, "_deleting_accounts", set()):
+    def _account_deleting(self, account_id: str) -> bool:
+        return account_id in getattr(self, "_deleting_accounts", ())
+
+    @staticmethod
+    def _disconnect_unconfirmed(runtime, future) -> bool:
+        """A cancelled thread-safe Future can settle before asyncio cleanup."""
+        if future is None or not future.done():
+            return False
+        try:
+            future.result()
+        except (Exception, asyncio.CancelledError):
+            return True
+        return (getattr(runtime, "client", None) is not None
+                or getattr(runtime, "_run_task", None) is not None
+                or getattr(runtime, "_download_task", None) is not None)
+
+    def _account_delete_blocker(
+        self, account_id: str, *, expected: _AccountDeletion | None = None, stopping: bool = False,
+    ) -> str | None:
+        """Check both Tk reservations and actual runtime ownership, including at commit."""
+        if self._account_deleting(account_id) and self._deleting_accounts[account_id] is not expected:
             return "这个账号正在删除，请稍候。"
-        if getattr(self, "_login_dialog", None) is not None:
+        owner = getattr(self, "_login_account_id", None)
+        if owner == account_id or (owner is None and getattr(self, "_login_dialog", None) is not None):
             return "请先关闭登录窗口。"
-        if getattr(self, "_tdln_setup_dialog", None) is not None:
+        setup = getattr(self, "_tdln_setup_dialog", None)
+        if setup is not None and getattr(setup, "account", account_id) == account_id:
             return "请先关闭 tdln 内核设置窗口。"
-        if account_id in getattr(self, "_link_jobs", {}):
-            return "这个账号还有按链接下载的任务。请等它完成或先取消。"
-        if any(job.account == account_id for job in getattr(self, "_manual_jobs", {}).values()):
-            return "这个账号还有手动下载、浏览媒体或解析任务。请等它完成或先取消。"
+        if account_id in getattr(self, "_account_dialog_fetches", ()):
+            return "这个账号正在加载频道列表，请稍后再试。"
         runtime = self._extra_runtimes.get(account_id)
         future = self._extra_futures.get(account_id)
-        if runtime is not None and future is not None and not future.done():
-            if runtime.monitoring or runtime.monitoring_draining or runtime.active_count > 0:
-                return "这个账号还在监控或下载。请先停止监控，等文件下完再删除。"
-            if not str(runtime.status).startswith("已连接"):
-                return "这个账号正在连接，请稍后再试。"
+        if (account_id in getattr(self, "_link_jobs", {})
+                or getattr(runtime, "link_task", None) is not None):
+            return "这个账号还有按链接下载的任务。请等它完成或先取消。"
+        if (any(job.account == account_id for job in getattr(self, "_manual_jobs", {}).values())
+                or getattr(runtime, "manual_actions", None)
+                or (getattr(self, "_download_owner", None) == account_id
+                    and (self._manual_transfer_busy() or getattr(self, "_download_task", None) is not None))):
+            return "这个账号还有手动下载、浏览媒体或解析任务。请等它完成或先取消。"
+        client = getattr(runtime, "client", None)
+        if ((runtime is None) != (future is None)
+                or getattr(getattr(runtime, "account", None), "id", account_id) != account_id
+                or (expected is not None and (runtime is not expected.runtime or future is not expected.future
+                    or (client is not None and client is not expected.client)))):
+            return "账号连接已变更，请重新确认。"
+        if runtime is None:
+            return None
+        if (runtime.monitoring or runtime.monitoring_draining or runtime.active_count > 0
+                or getattr(runtime, "running_count", 0) > 0):
+            return "这个账号还在监控或下载。请先停止监控，等文件下完再删除。"
+        if self._disconnect_unconfirmed(runtime, future):
+            return "无法确认账号已安全断开，请重启下载器后再试。"
+        if not stopping and not future.done() and not str(runtime.status).startswith("已连接"):
+            return "这个账号正在连接，请稍后再试。"
         return None
 
     def _confirm_delete_account(self, account_id: str, win) -> None:
@@ -3463,6 +3523,8 @@ class _App(LinkDownloadUI):
         if blocker := self._account_delete_blocker(account_id):
             self.messagebox.showinfo("暂时不能删除", blocker, parent=win)
             return
+        runtime = self._extra_runtimes.get(account_id)
+        attempt = _AccountDeletion(runtime, self._extra_futures.get(account_id), getattr(runtime, "client", None))
         name = account_identity.label(account_id)
         try:
             logged_in = self._saved_session_file(account_id).is_file()
@@ -3480,46 +3542,76 @@ class _App(LinkDownloadUI):
         # Tk kept handling events while the prompt was open; check again.
         if self._closing or self._selected_view_account() != account_id:
             return
-        if blocker := self._account_delete_blocker(account_id):
+        if blocker := self._account_delete_blocker(account_id, expected=attempt):
             self.messagebox.showinfo("暂时不能删除", blocker, parent=win)
             return
         if not hasattr(self, "_deleting_accounts"):
-            self._deleting_accounts = set()
-        self._deleting_accounts.add(account_id)
-        win.destroy()
-        self._switch_main_account(DEFAULT_ACCOUNT)
-        runtime = self._extra_runtimes.get(account_id)
-        future = self._extra_futures.get(account_id)
-        if runtime is not None and future is not None and not future.done():
-            # Disconnect first: Windows cannot delete a session file that is still open.
-            self._log(f"[账号] 正在断开「{name}」，断开后删除\n")
-            runtime.stop()
-            self._finish_account_delete_when_stopped(account_id, future, time.monotonic() + 30)
+            self._deleting_accounts = {}
+        self._deleting_accounts[account_id] = attempt
+        try:
+            win.destroy()
+            self._switch_main_account(DEFAULT_ACCOUNT)
+        except Exception:
+            self._abort_account_delete(account_id, "未能切换到原账号，请稍后再试。")
             return
-        self._finish_account_delete(account_id)
+        self._continue_account_delete(account_id, attempt, time.monotonic() + 30, begin=True)
 
-    def _finish_account_delete_when_stopped(self, account_id: str, future, deadline: float) -> None:
+    def _abort_account_delete(self, account_id: str, reason: str) -> None:
+        self._deleting_accounts.pop(account_id, None)
         if self._closing:
             return
-        if future.done():
-            self._finish_account_delete(account_id)
-        elif time.monotonic() < deadline:
-            self.root.after(200, self._finish_account_delete_when_stopped, account_id, future, deadline)
-        else:
-            self._deleting_accounts.discard(account_id)
-            name = account_identity.label(account_id)
-            self._log(f"[账号] 「{name}」没能及时断开，这次没有删除，请稍后再试\n")
-            self.messagebox.showwarning(
-                "没有删除", f"账号「{name}」还没断开，这次没有删除。请稍后再试。", parent=self.root)
-
-    def _finish_account_delete(self, account_id: str) -> None:
         name = account_identity.label(account_id)
-        try:
-            leftover = self._account_registry.remove(account_id)
-        except (ValueError, OSError) as exc:
-            self._deleting_accounts.discard(account_id)
-            self.messagebox.showerror("删除失败", f"账号「{name}」没有删除：{exc}", parent=self.root)
+        self._log(f"[账号] 未删除「{name}」：{reason}\n")
+        self.messagebox.showwarning("没有删除", f"账号「{name}」没有删除：{reason}", parent=self.root)
+
+    def _continue_account_delete(
+        self, account_id: str, attempt: _AccountDeletion, deadline: float, *, begin: bool = False,
+    ) -> None:
+        # A delayed timer from an earlier attempt must never finish or unlock a later one.
+        if self._deleting_accounts.get(account_id) is not attempt:
             return
+        if self._closing or self._selected_view_account() == account_id:
+            self._abort_account_delete(account_id, "请先切换到其他账号。")
+            return
+        if time.monotonic() >= deadline:
+            self._abort_account_delete(account_id, "没能及时断开，请稍后再试。")
+            return
+        # Sample before the final checks: if the Future completes during them,
+        # poll once more instead of mistaking done() for a successful result().
+        waiting = attempt.future is not None and not attempt.future.done()
+        if blocker := self._account_delete_blocker(account_id, expected=attempt, stopping=not begin):
+            self._abort_account_delete(account_id, blocker)
+            return
+        if waiting:
+            try:
+                if begin:
+                    name = account_identity.label(account_id)
+                    self._log(f"[账号] 正在断开「{name}」，断开后删除\n")
+                    attempt.runtime.stop()
+                self.root.after(200, self._continue_account_delete, account_id, attempt, deadline)
+            except Exception:
+                self._abort_account_delete(account_id, "无法确认账号已安全断开，请稍后再试。")
+            return
+
+        # Tk owns runtime registration. Do not yield between checking the exact
+        # generation above and removing its files. Never reconnect automatically
+        # after a partial cleanup (including a failed registry write).
+        try:
+            if self._account_registry.remove(account_id) is not None:
+                raise OSError("未能完成账号清理")
+        except (ValueError, OSError):
+            if not hasattr(self, "_account_cleanup_pending"):
+                self._account_cleanup_pending = set()
+            self._account_cleanup_pending.add(account_id)
+            getattr(self, "_account_dialog_cache", {}).pop(account_id, None)
+            self._abort_account_delete(account_id, "本地资料可能只清理了一部分，账号仍在列表中。请解除文件占用或检查权限后重试。")
+            return
+
+        self._deleting_accounts.pop(account_id)
+        getattr(self, "_account_cleanup_pending", set()).discard(account_id)
+        if not hasattr(self, "_removed_account_ids"):
+            self._removed_account_ids = set()
+        self._removed_account_ids.add(account_id)
         self._extra_runtimes.pop(account_id, None)
         self._extra_futures.pop(account_id, None)
         getattr(self, "_account_dialog_cache", {}).pop(account_id, None)
@@ -3534,17 +3626,13 @@ class _App(LinkDownloadUI):
         states = getattr(self, "_monitor_progress_states", {})
         for key in [key for key in states if key.startswith(prefix)]:
             states.pop(key, None)
-        self._deleting_accounts.discard(account_id)
         self._refresh_main_account_choices()
         self._refresh_log_accounts()
         try:
             self._refresh_slot_plan()
         except (OSError, ValueError) as exc:
             self._log(f"[实时监控] 名额配置无效：{exc}\n")
-        if leftover is None:
-            self._log(f"[账号] 已删除账号「{name}」\n")
-        else:
-            self._log(f"[账号] 已删除账号「{name}」，但它的文件夹没能删干净，可以手动删除：{leftover}\n")
+        self._log(f"[账号] 已删除账号「{account_identity.label(account_id)}」\n")
 
     def _selected_view_account(self) -> str:
         return getattr(self, "_view_account_id", "default")
@@ -3626,6 +3714,10 @@ class _App(LinkDownloadUI):
                 self._add_main_account()
                 return
             account_id = self._main_account_choices.get(selection)
+        if account_id is not None and self._account_deleting(account_id):
+            # The combobox changes its label before invoking our handler.
+            self._refresh_main_account_choices()
+            return
         if account_id is None or account_id == self._selected_view_account():
             return
         if account_id not in {a.id for a in self._account_registry.accounts()}:
@@ -3717,6 +3809,8 @@ class _App(LinkDownloadUI):
     def _load_secondary_dialogs(self, account_id: str, *, force: bool = False) -> None:
         """Fetch only for the account's actual client; reuse cached dialogs."""
         from tgdl.account_view import dialog_rows
+        if self._account_deleting(account_id):
+            return
         cache = getattr(self, "_account_dialog_cache", None)
         if cache is None:
             cache = {}
@@ -3733,23 +3827,33 @@ class _App(LinkDownloadUI):
         runtime = self._extra_runtimes.get(account_id)
         if runtime is None or runtime.client is None or not runtime.status.startswith("已连接"):
             return
+        client = runtime.client
         pending.add(account_id)
 
         async def fetch():
             context_token = current_account_id.set(account_id)
             try:
-                return await list_media_dialogs(runtime.client)
+                return await list_media_dialogs(client)
             finally:
                 current_account_id.reset(context_token)
 
-        future = self.loop.submit(fetch())
+        coro = fetch()
+        try:
+            future = self.loop.submit(coro)
+        except Exception:
+            pending.discard(account_id)
+            coro.close()
+            raise
         def finished(done):
             try:
                 items, error = done.result(), None
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 items, error = None, exc
             def apply():
                 pending.discard(account_id)
+                if (self._account_deleting(account_id) or self._extra_runtimes.get(account_id) is not runtime
+                        or runtime.client is not client):
+                    return
                 if items is not None:
                     cache[account_id] = items
                     if self._selected_view_account() == account_id:
@@ -3879,6 +3983,11 @@ class _App(LinkDownloadUI):
         try:
             while True:
                 event = self.progress_queue.get_nowait()
+                # A callback queued just before disconnect must not be attributed
+                # to the default account after the secondary runtime is retired.
+                owner = event[0].removeprefix("__monitor_state__:").partition(":")[0]
+                if owner in getattr(self, "_removed_account_ids", ()):
+                    continue
                 if event[0].startswith("__monitor_state__:"):
                     prefix = event[0][len("__monitor_state__:"):] + ":"
                     if event[4] == "结束":
@@ -4428,7 +4537,9 @@ class _App(LinkDownloadUI):
 
     def _restore_saved_session(self, account_id: str) -> bool:
         """Reuse only the selected account's existing authorization; never show an auth dialog."""
-        if getattr(self, "_closing", False):
+        if (getattr(self, "_closing", False) or self._account_deleting(account_id)
+                or account_id in getattr(self, "_account_cleanup_pending", ())
+                or account_id == getattr(self, "_login_account_id", None)):
             return False
         if account_id == DEFAULT_ACCOUNT:
             if getattr(self, "client", None) is not None:
@@ -4442,6 +4553,8 @@ class _App(LinkDownloadUI):
             pending = getattr(self, "_extra_futures", {}).get(account_id)
         if pending is not None and not pending.done():
             return True
+        if account_id != DEFAULT_ACCOUNT and self._disconnect_unconfirmed(runtime, pending):
+            return False
         try:
             if not self._saved_session_file(account_id).is_file():
                 return False
@@ -4485,6 +4598,7 @@ class _App(LinkDownloadUI):
 
         def connected():
             if (not self._closing and self._extra_runtimes.get(account_id) is runtime
+                    and not self._account_deleting(account_id)
                     and self._selected_view_account() == account_id):
                 self._load_secondary_dialogs(account_id)
 
@@ -4508,12 +4622,14 @@ class _App(LinkDownloadUI):
         """Open the same pinned login dialog for a selected account."""
         from tgdl.multi_runtime import AccountMonitorRuntime
 
-        if self._closing:
+        if self._closing or self._account_deleting(account_id):
             return
         existing = self._login_dialog
         if existing is not None:
             existing.win.lift()
             return
+        if getattr(self, "_login_account_id", None) is not None:
+            return  # A dialog constructor is processing nested Tk events.
 
         account = next((item for item in self._account_registry.accounts() if item.id == account_id), None)
         if account is None:
@@ -4523,15 +4639,18 @@ class _App(LinkDownloadUI):
             return
         if account_id != "default":
             runtime = self._extra_runtimes.get(account_id)
+            pending = self._extra_futures.get(account_id)
             if (runtime is not None and runtime.client is not None
                     and runtime.status.startswith("已连接")):
                 self._load_secondary_dialogs(account_id, force=True)
                 return
-            pending = self._extra_futures.get(account_id)
         else:
             pending = self._default_login_future
         if pending is not None and not pending.done():
             self.messagebox.showinfo("登录 Telegram", "该账号正在连接或清理上一次连接，请稍候。")
+            return
+        if account_id != DEFAULT_ACCOUNT and self._disconnect_unconfirmed(runtime, pending):
+            self.messagebox.showwarning("登录 Telegram", "无法确认账号已安全断开，请重启下载器后再试。")
             return
 
         path = self._account_registry.env_path(account_id)
@@ -4554,17 +4673,26 @@ class _App(LinkDownloadUI):
         def closed(dialog) -> None:
             if self._login_dialog is dialog:
                 self._login_dialog = None
+                self._login_account_id = None
 
-        dialog = TelegramLoginDialog(
-            self, account_identity.label(account_id),
-            on_close=closed, remember_phone=remember,
-        )
+        self._login_account_id = account_id
+        try:
+            dialog = TelegramLoginDialog(
+                self, account_identity.label(account_id),
+                on_close=closed, remember_phone=remember,
+            )
+        except Exception:
+            self._login_account_id = None
+            raise
         self._login_dialog = dialog
 
         def connected() -> None:
             if self._login_dialog is dialog:
                 dialog.done()
-            if not self._closing and account_id != "default":
+            if (not self._closing and account_id != "default" and not self._account_deleting(account_id)
+                    and self._extra_runtimes.get(account_id) is runtime and runtime.client is not None
+                    and not runtime.stop_event.is_set()):
+                getattr(self, "_account_cleanup_pending", set()).discard(account_id)
                 self._load_secondary_dialogs(account_id)
 
         if account_id == "default":
@@ -4621,6 +4749,8 @@ class _App(LinkDownloadUI):
 
     def on_list(self) -> None:
         account_id = self._selected_view_account()
+        if self._account_deleting(account_id):
+            return
         if account_id != "default":
             runtime = self._extra_runtimes.get(account_id)
             if runtime is None or runtime.client is None or not runtime.status.startswith("已连接"):
