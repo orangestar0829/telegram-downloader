@@ -1,0 +1,122 @@
+diff --git a/tests/test_tdln_session_admission.py b/tests/test_tdln_session_admission.py
+index 5641ef6b219506dda9ccac6525a3c461b9cd1fe7..3434643277cf41dc0748a1e656693f4d7d7ce377 100644
+--- a/tests/test_tdln_session_admission.py
++++ b/tests/test_tdln_session_admission.py
+@@ -142,9 +142,46 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+             gates, pauses = {}, {}
+             polled_after_release = asyncio.Event()
+             real_candidates = TdlnChannelTurns.candidates
++            if third:  # Windows A/B: instrument only secondary-0-True.
++                from time import perf_counter
++
++                t0 = perf_counter()
++                events = []
++
++                def mark(*details):
++                    events.append((round(perf_counter() - t0, 4), *details))
++
++                monkeypatch.setattr(owner, "on_log", lambda _, line: mark("log", line))
++                monkeypatch.setattr(owner, "on_progress_state", lambda *args: mark("state", *args))
++                real_choose = module.choose_monitor_download
++                real_claim = DownloadHistory.try_claim
++                real_folder = module.monitor_download_folder
++
++                def choose(*args, **kw):
++                    selected = real_choose(*args, **kw)
++                    mark("selected", selected[1].message_id if selected else None)
++                    return selected
++
++                def claim(history, account_id, peer_id, message_id, **kw):
++                    token = real_claim(history, account_id, peer_id, message_id, **kw)
++                    mark("claim", peer_id, message_id, token is not None)
++                    return token
++
++                async def folder(root, title, entity, **kw):
++                    mark("folder-enter", title, asyncio.current_task().get_name())
++                    path = await real_folder(root, title, entity, **kw)
++                    mark("folder-ready", title, asyncio.current_task().get_name())
++                    return path
++
++                monkeypatch.setattr(module, "choose_monitor_download", choose)
++                monkeypatch.setattr(DownloadHistory, "try_claim", claim)
++                monkeypatch.setattr(module, "monitor_download_folder", folder)
+ 
+             def observe(turns, channels, slots, group, session, history, paused, **kw):
+                 result = real_candidates(turns, channels, slots, group, session, history, paused, **kw)
++                if third:
++                    mark("poll", sorted(slots.tdln_group_keys(group)),
++                         [row["target"] for row, _ in channels], [job.message_id for _, job in result])
+                 if len(slots.tdln_group_keys(group)) == 1 and any(
+                     item["target"] == "@bj" for item, _ in channels
+                 ):
+@@ -158,6 +195,8 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+                 pause = pauses[msg.id] = monitor_flow.pause
+                 pause.register()
+                 gates[msg.id] = asyncio.Event()
++                if third:
++                    mark("mock-start", msg.id, asyncio.current_task().get_name())
+                 started.put_nowait(msg.id)
+                 try:
+                     await gates[msg.id].wait()
+@@ -169,6 +208,8 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+                     return target
+                 finally:
+                     pause.unregister()
++                    if third:
++                        mark("mock-exit", msg.id)
+ 
+             monkeypatch.setattr(module, "_download_with_retry", transfer)
+             worker = launch()
+@@ -177,7 +218,11 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+                 if third:
+                     owner.peer_by_target["@low"] = 400
+             try:
++                if third:
++                    mark("waiting-old-1")
+                 one = await asyncio.wait_for(started.get(), 4)
++                if third:
++                    mark("waiting-old-2", one)
+                 two = await asyncio.wait_for(started.get(), 4)
+                 assert one in (1, 2, 3, 4) and two != one
+                 ledger.enqueue_media([bj])
+@@ -186,14 +231,18 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+                                          + [replace(bj, peer_id=400, target="@low", title="low", message_id=20)])
+                     gates[one].set()
+                     gates[two].set()
++                    mark("released-old; waiting-b1")
+                     b1 = await asyncio.wait_for(started.get(), 4)
++                    mark("received-b1; waiting-b2", b1)
+                     b2 = await asyncio.wait_for(started.get(), 4)
+                     assert b1 in (10, 11, 12, 13) and b2 in (10, 11, 12, 13)
+                     gates[b1].set()
+                     gates[b2].set()
++                    mark("released-bj; waiting-low", b1, b2)
+                     # Both high peers still have queued work. Exclude only the
+                     # outgoing one and let the secondary weighted chooser run.
+                     assert await asyncio.wait_for(started.get(), 4) == 20
++                    mark("received-low")
+                     return
+                 if rival_priority < 0:
+                     # A lower-rank peer need not force a higher-rank batch to
+@@ -225,7 +274,21 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
+                 assert started.empty()
+                 gates[two].set()
+                 assert await asyncio.wait_for(started.get(), 4) == 10
++            except Exception as exc:
++                if third:
++                    mark("failure", type(exc).__name__, "queue", started.qsize())
++                    if worker.done():
++                        mark("worker", "cancelled" if worker.cancelled() else repr(worker.exception()))
++                    for task in asyncio.all_tasks() - {asyncio.current_task()}:
++                        coro, stack = task.get_coro(), []
++                        while (frame := getattr(coro, "cr_frame", None)) is not None:
++                            stack.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
++                            coro = coro.cr_await
++                        mark("pending", task.get_name(), "worker" if task is worker else "child", stack)
++                raise
+             finally:
++                if third:
++                    print(f"tdln-ab: {events!a}", flush=True)
+                 worker.cancel()
+                 await asyncio.gather(worker, return_exceptions=True)
+ 

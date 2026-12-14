@@ -1,0 +1,107 @@
+name: PR 17 Windows targeted A-B
+on:
+  push:
+    branches: ["diag/pr17-windows-ab-1c97747"]
+    paths: [".github/workflows/pr17-windows-ab.yml"]
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: baseline
+          ref: 7aa2682f738bb34e763b770fd933c2590b49759d
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: candidate
+          ref: 1c97747fab8ed31bb3c48b5ec8272cd9e638e783
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Validate commits and inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git -C baseline rev-parse HEAD) -ne '7aa2682f738bb34e763b770fd933c2590b49759d') { throw "Unexpected baseline" }
+          if ((git -C candidate rev-parse HEAD) -ne '1c97747fab8ed31bb3c48b5ec8272cd9e638e783') { throw "Unexpected candidate" }
+          foreach ($file in @('tests/test_tdln_session_admission.py', 'tests/test_multi_runtime.py', 'packaging/requirements-windows-bootstrap.lock', 'packaging/requirements-windows.lock')) {
+            if ((Get-FileHash "baseline/$file").Hash -ne (Get-FileHash "candidate/$file").Hash) { throw "Unexpected difference: $file" }
+          }
+      - name: Install pinned Windows dependencies
+        shell: pwsh
+        working-directory: candidate
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Run interleaved exact offline cases on one runner
+        shell: pwsh
+        env:
+          PYTHONUNBUFFERED: "1"
+          PY_COLORS: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = (Get-Location).Path
+          $logdir = Join-Path $root 'evidence'
+          New-Item -ItemType Directory $logdir | Out-Null
+          $tdln = 'tests/test_tdln_session_admission.py::test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch[secondary-0-True]'
+          $monitor = 'tests/test_multi_runtime.py::test_connected_secondary_monitor_stops_drains_and_cancels_without_logout'
+          $all = [System.Collections.Generic.List[string]]::new()
+          function Invoke-Probe([string] $tag, [string] $tree, [string[]] $nodes) {
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            Push-Location $tree
+            try {
+              & python -m pytest -vv -rP --color=no --durations=2 -o faulthandler_timeout=30 @nodes 2>&1 |
+                Tee-Object -FilePath (Join-Path $logdir "$tag.log") | Out-Host
+              $ec = $LASTEXITCODE
+              if ($ec -notin @(0,1)) { throw "Unexpected pytest status $ec for $tag" }
+              $line = "$tag exit=$ec seconds=$([math]::Round($t.Elapsed.TotalSeconds,2))"
+              $all.Add($line)
+              Write-Host $line
+              Add-Content -LiteralPath (Join-Path $logdir 'summary.txt') -Value $line
+            } finally {
+              Pop-Location
+            }
+          }
+          foreach ($tree in @('baseline','candidate')) {
+            Invoke-Probe "clean-$tree-tdln" $tree @($tdln)
+            Invoke-Probe "clean-$tree-monitor" $tree @($monitor)
+          }
+          Invoke-Probe 'clean-baseline-paired' 'baseline' @($monitor,$tdln)
+          Invoke-Probe 'clean-candidate-paired' 'candidate' @($monitor,$tdln)
+          foreach ($tree in @('baseline','candidate')) {
+            foreach ($name in @('tdln','monitor')) {
+              $patch = Join-Path $root "control/.github/diagnostics/pr17-windows-ab/$name.patch"
+              & git -C $tree apply --check --ignore-whitespace $patch
+              if ($LASTEXITCODE -ne 0) { throw "Check failed: $tree $name" }
+              & git -C $tree apply --ignore-whitespace $patch
+              if ($LASTEXITCODE -ne 0) { throw "Apply failed: $tree $name" }
+            }
+          }
+          Invoke-Probe 'diag-candidate-paired' 'candidate' @($tdln,$monitor)
+          Invoke-Probe 'diag-baseline-paired' 'baseline' @($tdln,$monitor)
+          Invoke-Probe 'diag-baseline-reversed' 'baseline' @($monitor,$tdln)
+          Invoke-Probe 'diag-candidate-reversed' 'candidate' @($monitor,$tdln)
+          if ($all.Count -ne 10) { throw 'Missing probe rows' }
+          if ($all | Where-Object { $_ -match ' exit=1 ' }) { throw 'One or more probes failed; see per-probe evidence' }
+      - name: Upload offline diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr17-windows-ab-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

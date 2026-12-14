@@ -1,0 +1,79 @@
+diff --git a/tests/test_multi_runtime.py b/tests/test_multi_runtime.py
+--- a/tests/test_multi_runtime.py
++++ b/tests/test_multi_runtime.py
+@@ -233,12 +233,24 @@
+             while runtime.active_count:
+                 await asyncio.sleep(0.01)
+ 
++        clock = asyncio.get_running_loop().time
++        started = clock()
++        timeline = []
++
++        def phase(name):
++            timeline.append((name, clock() - started))
++
++        def report():
++            return " ".join(f"{name}@{elapsed:.3f}s" for name, elapsed in timeline)
++
+         try:
++            phase("idle")
+             await asyncio.sleep(0)
+             assert not history.active_claims()
+             assert not first_started.is_set()
+             assert runtime.start_monitoring()
+             runtime.peer_by_target["@shared"] = 123
++            phase("first_started")
+             await asyncio.wait_for(first_started.wait(), timeout=2)
+ 
+             runtime.stop_monitoring()
+@@ -246,6 +258,7 @@
+             assert not runtime.stop_event.is_set()
+             assert not runtime.start_monitoring()
+             first_can_finish.set()
++            phase("first_drained")
+             await asyncio.wait_for(drained(), timeout=2)
+             assert history.contains(123, 1)
+             assert history.pending_count() == 1
+@@ -255,18 +268,41 @@
+             runtime.set_download_paths(destination, tmp_path / "new-staging")
+             assert runtime.start_monitoring()
+             runtime.peer_by_target["@shared"] = 123
++            phase("second_started")
+             await asyncio.wait_for(second_started.wait(), timeout=2)
+             runtime.cancel_transfers()
++            phase("second_cancelled")
+             await asyncio.wait_for(second_cancelled.wait(), timeout=2)
++            phase("second_drained")
+             await asyncio.wait_for(drained(), timeout=2)
+             assert not runtime.monitoring
+             assert not runtime.stop_event.is_set()
+             assert runtime.client is connected_client
+             assert history.pending_count() == 1
+             assert not history.active_claims()
+-        finally:
++            phase("worker_exit")
+             runtime.stop(cancel=True)
+             await asyncio.wait_for(worker, timeout=2)
++        except BaseException as exc:
++            name, since = timeline[-1]
++            note = (
++                f"monitor failed at {name} after {clock() - started - since:.3f}s; "
++                f"active={runtime.active_count} worker_done={worker.done()} "
++                f"worker_cancelled={worker.cancelled()} phases={report()}"
++            )
++            if hasattr(exc, "add_note"):
++                exc.add_note(note)
++            else:  # Python 3.10
++                print(note)
++            # This test owns the worker directly, outside runtime.run(). A mock
++            # may still be waiting for a gate the failed scenario can never open.
++            if not worker.done():
++                runtime.stop(cancel=True)
++                worker.cancel()
++            await asyncio.gather(worker, return_exceptions=True)
++            raise
++        phase("done")
++        print(f"monitor phases={report()}")
+ 
+     try:
+         asyncio.run(scenario())
