@@ -1806,7 +1806,7 @@ class _App(LinkDownloadUI):
             button.configure(text="正在停止监控…", state="disabled", style="TButton")
         else:
             running = self._visible_monitor_running()
-            button.configure(text="停止监控（下载不中断）" if running else "启动监控", state="normal",
+            button.configure(text="停止监控" if running else "启动监控", state="normal",
                              style="TButton" if running else "Accent.TButton")
 
     def _request_primary_download_stop(self) -> None:

@@ -146,7 +146,7 @@ def test_cancel_is_in_more_menu_and_retry_requires_separate_requeue_click(deskto
     app._refresh_monitor_button()
     app.root.update()
     buttons = {b.cget("text"): b for b in app.monitor_button.master.winfo_children()}
-    assert "停止监控（下载不中断）" in buttons and "取消本账号下载…" not in buttons
+    assert "停止监控" in buttons and "取消本账号下载…" not in buttons
     more = buttons["更多操作"]
     menu = more.nametowidget(str(more.cget("menu")))
     assert menu.entrycget(0, "label") == "取消本账号下载…"
