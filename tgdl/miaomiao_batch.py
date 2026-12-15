@@ -14,7 +14,7 @@ import unicodedata
 from tgdl.disk_probe import finish_file_write
 from tgdl.miaomiao_bot import (
     BotError, Catalog, Folder, Item, Manifest, _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
-    _Trial, _retained_manifest, _rpc, _scan_folder, resolve_bot, validate_bot_username,
+    _ScanStop, _Trial, _retained_manifest, _rpc, _scan_folder, resolve_bot, validate_bot_username,
 )
 
 
@@ -184,7 +184,8 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
                         keywords: Sequence[str] = ("赞助",), *, expected_bot_id: int,
                         catalog: Catalog, account_id: str, telegram_id: int, generation: int,
                         checkpoint_dir: Path, progress=None, cancelled=None,
-                        completed: BatchResult | None = None, on_checkpoint=None) -> BatchResult:
+                        completed: BatchResult | None = None, on_checkpoint=None,
+                        diagnostic=None) -> BatchResult:
     """Scan only an explicit selection. Resume a whole suffix, never a pending click.
 
     The caller exclusively owns this Bot conversation, pins the GUI generation
@@ -226,6 +227,25 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
         if progress:
             progress(f"文件夹 {position}/{len(result.selected)} · {text}")
 
+    def note(event="批次通过", *, error=None):
+        # Only local labels and counters belong in the account's daily log.
+        # Never forward status text, raw exceptions, folder names or messages.
+        if diagnostic is None:
+            return
+        phase = trial.phase if trial else "核对账号"
+        sent = trial.received if trial else 0
+        batch = f" 批次={trial.batch_number}" if trial and trial.batch_number else ""
+        reason = ""
+        if isinstance(error, _ScanStop):
+            reason = f" 来源={error.source} 类别={error.category}"
+        elif error is not None:
+            reason = " 来源=扫描流程 类别=其他检查"
+        try:
+            diagnostic(f"[Bot] {event} 目录={position}/{len(result.selected)}{batch}"
+                       f" 阶段={phase} 已核实={sent}/{folder.count}{reason}")
+        except Exception:
+            pass  # Diagnostics must not interfere with a scan or checkpoint.
+
     words = tuple(k.casefold() for k in result.keywords)
     previous_terminal = None
     start = len(result.folders)
@@ -241,17 +261,22 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
             check()
             trial = _Trial(client, bot, report, cancelled, words)
             trial.high = result.high
+            note("开始扫描")
             part, terminal = await _scan_folder(trial, folder, catalog,
-                                                previous_terminal=previous_terminal)
+                                                previous_terminal=previous_terminal, on_batch=note)
+            trial.phase = "保存进度"
             await finish_file_write(_save, path, result, part, trial.high)
             result = _append(result, part, trial.high)
+            note(f"目录已核实 过滤媒体={part.filtered} 保留={len(part.items)}")
             if on_checkpoint:
                 on_checkpoint(result)
             if terminal is None and position < len(result.selected):
+                note("停止 来源=按钮回执 类别=未识别")
                 return replace(result, error="本目录已核实，但按钮回执未识别，未继续下一目录。",
                                failed=result.selected[position])
             previous_terminal = terminal
         except BotError as exc:
+            note("停止", error=exc)
             received = trial.received if trial else 0
             detail = f"已核实 {received}/{folder.count} 条，" if received else ""
             return replace(result, failed=folder, partial_received=received,

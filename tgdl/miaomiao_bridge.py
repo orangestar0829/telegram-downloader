@@ -207,6 +207,7 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
         return await scan_selected(
             client, **options, expected_bot_id=scope.catalog.bot_id, progress=status,
             cancelled=stopped, completed=completed, on_checkpoint=on_checkpoint,
+            diagnostic=lambda text: app._log_account(account, text),
         )
 
     future = app._submit_manual(job, app._miaomiao_button, run, transfer=transfer, return_result=True)

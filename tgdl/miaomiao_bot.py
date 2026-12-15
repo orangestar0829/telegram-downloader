@@ -64,6 +64,14 @@ class BotError(TGDLInputError):
     """An intentionally short, safe-to-display error without private chat text."""
 
 
+class _ScanStop(BotError):
+    """Keep the user-facing explanation separate from fixed diagnostic labels."""
+
+    def __init__(self, message, *, source, category):
+        self.source, self.category = source, category
+        super().__init__(message)
+
+
 class _CallbackSender:
     """One Telethon RPC submission, local to one non-idempotent button."""
 
@@ -166,7 +174,7 @@ def _title(msg) -> str:
     return _label(_text(msg).partition("\n")[0])
 
 
-def _check_prompt(text: str, *, caption=False):
+def _check_prompt(text: str, *, caption=False, source="媒体说明"):
     # The welcome message includes an informational balance, not a charge.
     text = re.sub(r"(?m)^\s*💰?\s*您的银币余额\s*[:：]\s*\d+\s*$", "", text)
     text = unicodedata.normalize("NFKC", text)
@@ -174,9 +182,21 @@ def _check_prompt(text: str, *, caption=False):
     # Captions can describe a subject ("支付系统原理") rather than ask
     # for an action. A price, instruction or challenge is still a hard stop
     # even on an album member or a message matching an ad keyword.
-    if ((_PROMPT.search(text) or _PROMPT.search(compact))
-            and (not caption or _ACTION_CUE.search(text) or _ACTION_CUE.search(compact))):
-        raise BotError("Bot 提示付费、验证或其他人工操作，已停止。")
+    hit = _PROMPT.search(text) or _PROMPT.search(compact)
+    if hit and (not caption or _ACTION_CUE.search(text) or _ACTION_CUE.search(compact)):
+        word = hit.group().casefold()
+        if word in {"验证", "密码", "人机", "口令", "安全检查", "安全检测", "身份核验", "授权",
+                    "captcha", "password", "passcode", "verification", "verify"}:
+            category = "验证或授权"
+        elif word.startswith(("关注", "加入", "订阅", "请", "必须", "需要", "确认")):
+            category = "人工操作"
+        else:
+            category = "支付或币值"
+        raise _ScanStop("Bot 提示付费、验证或其他人工操作，已停止。", source=source, category=category)
+
+
+def _sponsor_label(text):
+    return "赞助" in text or "广告" in text
 
 
 def _passive_ad_links(msg, ad):
@@ -184,7 +204,40 @@ def _passive_ad_links(msg, ad):
     if not ad or msg.grouped_id is not None or not isinstance(msg.reply_markup, tl.ReplyInlineMarkup):
         return False
     buttons = [b for row in msg.reply_markup.rows for b in row.buttons]
-    return bool(buttons) and all(isinstance(b.type, tl.InlineButtonTypeUrl) for b in buttons)
+    if not buttons or not all(isinstance(b.type, tl.InlineButtonTypeUrl) for b in buttons):
+        return False
+    for button in buttons:
+        _check_prompt(button.text, source="广告按钮")
+    return True
+
+
+_REWARD_LINE = re.compile(
+    r"(?:赞助)?奖励[:：]?(?:[+]?[0-9]+(?:银币|金币|星币)|(?:银币|金币|星币)[+][0-9]+)[。！!]?"
+)
+
+
+def _sponsor_notice(msg) -> str | None:
+    """Ignore informational reward amounts only within the known passive ad.
+
+    This is a projection for prompt checks, not a menu or a completion signal.
+    Keep the original messages for counting, filtering and change detection.
+    """
+    text = _text(msg)
+    if (not text.startswith("【妙妙屋】") or msg.fwd_from or msg.via_bot_id or msg.noforwards
+            or not isinstance(msg.media, (type(None), tl.MessageMediaEmpty, tl.MessageMediaWebPage,
+                                          tl.MessageMediaPhoto, tl.MessageMediaDocument))
+            or (msg.reply_markup and not _passive_ad_links(msg, True))):
+        return None
+    lines = text.splitlines()
+    compact = ["".join(unicodedata.normalize("NFKC", line).split()) for line in lines]
+    if (len(lines) < 3 or compact[0] != "【妙妙屋】赞助奖励更新"
+            or compact[-1] not in {"【赞助奖励获取请点击此处】", "👉【赞助奖励获取请点击此处】👈"}):
+        return None
+    # Unknown body lines retain the full prompt check, including all prices.
+    if any(line not in {"", "【点击跳转】"} and not _REWARD_LINE.fullmatch(line)
+           for line in compact[1:-1]):
+        return text
+    return "\n".join((lines[0], lines[-1]))
 
 
 def _ordinary_callback(button) -> bool:
@@ -213,7 +266,7 @@ def _check_panel(panel):
     if (panel.fwd_from or panel.via_bot_id or panel.grouped_id is not None or panel.noforwards
             or not isinstance(panel.media, (type(None), tl.MessageMediaEmpty, tl.MessageMediaWebPage))):
         raise BotError("菜单来源或类型不符合预期，已停止。")
-    _check_prompt(_text(panel))
+    _check_prompt(_text(panel), source="菜单正文")
 
 
 def _parse_page(menu, expected_page: int) -> tuple[int, int, list[Folder]]:
@@ -359,7 +412,9 @@ def _group(msg):
 
 def _ad_groups(messages, keywords):
     # An album's only caption may be on its last member, even in a later batch.
-    return {_group(m) for m in messages if any(k in _text(m).casefold() for k in keywords)}
+    return {_group(m) for m in messages
+            if _sponsor_notice(m) is not None or _passive_ad_links(m, _sponsor_label(_text(m)))
+            or any(k in _text(m).casefold() for k in keywords)}
 
 
 def _retained_manifest(bot_id, folder, retained, filtered, received, groups):
@@ -400,6 +455,8 @@ class _Trial:
         self.read_only = False
         self.verified_next = None
         self.received = 0
+        self.phase = "读取目录"
+        self.batch_number = 0
 
     def check(self):
         if self.cancelled and self.cancelled():
@@ -415,7 +472,7 @@ class _Trial:
                 or msg.peer_id.user_id != self.bot.id or msg.sender_id != self.bot.id or msg.out):
             raise BotError("Bot 私聊出现其他操作或消息来源不符，已停止。")
         if isinstance(msg.media, (tl.MessageMediaInvoice, tl.MessageMediaPaidMedia)):
-            raise BotError("Bot 请求付费，已停止。")
+            raise _ScanStop("Bot 请求付费，已停止。", source="消息附件", category="付费媒体或账单")
 
     async def _current(self, message_id, *, waiting=False):
         msg = await _rpc(self.client.get_messages(self.bot, ids=message_id))
@@ -472,7 +529,7 @@ class _Trial:
         if answer.has_url or answer.url:
             raise BotError("Bot 按钮回执包含链接，已停止，不会打开链接。")
         notice = unicodedata.normalize("NFKC", answer.message or "").strip()
-        _check_prompt(notice)
+        _check_prompt(notice, source="按钮回执")
         if notice:
             # alert/native_ui only affect presentation. A toast needs the
             # same checks as a dialog, plus a fresh panel in both cases.
@@ -521,21 +578,33 @@ class _Trial:
                     raise BotError("收到过期的 Bot 回复，已停止。")
                 cursor = msg.id
                 text = _text(msg)
-                ad = collect is not None and any(k in text.casefold() for k in self.keywords)
+                # Download filters never select a menu, suppress a challenge
+                # or authorize a callback. Only the Bot's own format matters.
+                ad = collect is not None and (
+                    _sponsor_label(text) or any(k in text.casefold() for k in self.keywords))
+                notice = _sponsor_notice(msg) if ad else None
                 if isinstance(msg.media, (tl.MessageMediaDocument, tl.MessageMediaPhoto)):
                     if collect is None:
                         raise BotError("目录操作收到意外附件，已停止。")
-                    _check_prompt(text, caption=True)
+                    _check_prompt(notice or text, caption=True, source="广告媒体说明" if ad else "媒体说明")
                     if msg.reply_markup and not _passive_ad_links(msg, ad):
-                        raise BotError("批次中出现需要核对的交互附件，已停止。")
+                        raise _ScanStop("批次中出现需要核对的交互附件，已停止。",
+                                        source="媒体附件", category="交互按钮")
                     messages[msg.id] = msg
                     continue
-                _check_prompt(text)
-                if _title(msg) in (_BATCH_END, _FOLDER_END):
+                is_progress = _title(msg) in (_BATCH_END, _FOLDER_END)
+                if is_progress or (msg.reply_markup and not ad):
+                    _check_prompt(text, source="菜单正文")
+                elif ad:
+                    _check_prompt(notice or text, source="广告正文")
+                else:
+                    _check_prompt(text, source="普通正文")
+                if is_progress:
                     panels.append(msg)
                 elif ad:
                     if msg.reply_markup and not _passive_ad_links(msg, ad):
-                        raise BotError("赞助消息中出现需要核对的交互按钮，已停止。")
+                        raise _ScanStop("赞助消息中出现需要核对的交互按钮，已停止。",
+                                        source="广告消息", category="交互按钮")
                     messages[msg.id] = msg  # A text ad can have its own inline links.
                 elif msg.reply_markup:
                     panels.append(msg)
@@ -635,12 +704,13 @@ async def scan_folders(client, bot_username: str, selected: Sequence[Folder],
 
 
 async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = None, *,
-                       previous_terminal=None):
+                       previous_terminal=None, on_batch=None):
     """Only a complete, reconciled folder can advance the next conversation."""
     async for menu, folders in trial.pages(catalog, previous_terminal=previous_terminal):
         if folders[0].page == folder.page:
             if folder not in folders:
                 break
+            trial.phase = "打开目录"
             detail = await trial.click(menu, str(folder.number), expected_titles=(folder.name,))
             if (_title(detail) != folder.name or "内容统计" not in _text(detail)
                     or _one_count(detail, r"消息数\s*[:：]\s*(\d+)\s*条") != folder.count):
@@ -649,20 +719,24 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
             trial.report(f"{action}：0/{folder.count} 条")
             rows, previous = [], 0
             for batch in range(_MAX_BATCHES):
+                trial.phase = "下一组" if batch else "查看内容"
+                trial.batch_number = batch + 1
                 before = len(rows)
                 action_menu_id = detail.id
                 detail = await trial.click(
                     detail, _NEXT_BATCH if batch else _VIEW,
                     expected_titles=(_BATCH_END, _FOLDER_END), collect=rows,
                 )
+                trial.phase = "核实批次"
                 sent, complete = _batch_progress(detail, previous, folder.count)
                 # This bot counts sponsor *media*, not sponsor links or status
                 # text. Count each fresh media message once before filtering
                 # albums or deduplicating repeated files for the manifest.
                 observed = len({m.id for m in rows[before:] if item_from_message(folder, m)})
                 if observed != sent - previous:
-                    raise BotError(f"收到的媒体数量与 Bot 自报不一致：本批报告发送 {sent - previous} 条，"
-                                   f"核实到 {observed} 条媒体（含广告），已停止。")
+                    raise _ScanStop(f"收到的媒体数量与 Bot 自报不一致：本批报告发送 {sent - previous} 条，"
+                                    f"核实到 {observed} 条媒体（含广告），已停止。",
+                                    source="批次进度", category="媒体数量不符")
                 if trial.read_only:
                     if not complete:
                         if catalog is None:
@@ -678,6 +752,8 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
                             detail, action_menu_id=action_menu_id, previous=previous, total=folder.count)):
                     terminal = _menu_identity(detail), trial.read_only
                 trial.received = previous = sent
+                if on_batch:
+                    on_batch()
                 trial.report(f"Bot 已发送：{previous}/{folder.count} 条")
                 if complete:
                     return _manifest(trial.bot.id, folder, rows, trial.keywords, previous), terminal
