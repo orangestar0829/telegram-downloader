@@ -9,7 +9,7 @@ import pytest
 
 from tests.test_realtime_channel_pause import video
 from tests.test_realtime_lifecycle import (
-    ACCOUNT, GROUP, PEER, TARGET, OfflineTelegram, eventually, make_app, payload, stop_monitor,
+    ACCOUNT, GROUP, PEER, TARGET, OfflineTelegram, eventually, fresh_admission, make_app, payload, stop_monitor,
 )
 from tgdl import chunked, downloader, gui, monitor_flow
 from tgdl.history import DownloadHistory, PendingMedia
@@ -134,11 +134,13 @@ def test_change_mode_with_video_in_flight(tmp_path, monkeypatch, at):
                 await eventually(lambda: PEER in app._realtime_ready)
                 client.server[2] = video(2)
                 client.server[2].media.document.id = 2
-                if at == "durable_queue":
-                    history.commit_realtime(ACCOUNT, PEER, "mode-test", 2, [job(2)], observed={2})
-                else:
-                    await client.push(2)
-                await asyncio.wait_for(reached.wait(), 3)
+                fresh = at not in ("before_ingest", "durable_queue")
+                with fresh_admission(monkeypatch, app._realtime_ready, 2, enabled=fresh):
+                    if at == "durable_queue":
+                        history.commit_realtime(ACCOUNT, PEER, "mode-test", 2, [job(2)], observed={2})
+                    else:
+                        await client.push(2)
+                    await asyncio.wait_for(reached.wait(), 3)
                 if at == "before_ingest":
                     assert await asyncio.to_thread(ingest.wait, 3)
                     assert history.realtime_cursor(ACCOUNT, PEER, "mode-test") == 1

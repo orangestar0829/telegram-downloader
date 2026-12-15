@@ -2,6 +2,7 @@
 import asyncio
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,6 +148,63 @@ async def eventually(condition, seconds=4):
     await asyncio.wait_for(wait_until_true(), timeout=seconds)
 
 
+@contextmanager
+def fresh_admission(monkeypatch, ready, *ids, enabled=True):
+    """Order just the intended real push reads before their competing writer.
+
+    These cases require a fresh transfer. A timeout reading SQLite correctly
+    transfers ownership to the durable queue, a separate case tested below.
+    """
+    if not enabled:
+        yield
+        return
+
+    from tgdl import realtime_runtime
+
+    service = ready.service
+    key = service.history.path, service.account_id, PEER
+    commit = service._commit
+    read = realtime_runtime.read_ledger
+    expected = set(ids)
+    outstanding = set(ids)
+    approved, observed_ids = set(), set()
+    reads_done = asyncio.Event()
+
+    async def observe(operation, *args):
+        if (operation is not DownloadHistory.realtime_push_admission or
+                args[:3] != key or args[3] not in expected):
+            return await read(operation, *args)
+        mid = args[3]
+        try:
+            result = await read(operation, *args)
+            if result[0]:
+                approved.add(mid)
+            return result
+        finally:
+            outstanding.discard(mid)
+            if not outstanding:
+                reads_done.set()  # Real failures must still reach the durable queue.
+
+    async def ordered_commit(sub, completed, items, *, observed=None):
+        if sub.config.peer == PEER and observed and expected.intersection(observed):
+            observed_ids.update(observed)
+            await reads_done.wait()  # Before dispatching a writer or taking any lock.
+        return await commit(sub, completed, items, observed=observed)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(realtime_runtime, "read_ledger", observe)
+        scope.setattr(service, "_commit", ordered_commit)
+        try:
+            yield
+            assert approved == expected
+            assert observed_ids == expected
+        except asyncio.TimeoutError:
+            print("fresh admission timeout:", expected, "approved:", approved, "observed:", observed_ids)
+            raise
+        finally:
+            reads_done.set()  # The caller's original timeout bounds this scope.
+
+
 async def stop_monitor(app, worker):
     app._monitor_active = False
     app._monitor_scan_stop.set()
@@ -182,18 +240,8 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
         save_channels([live], monitor_path)
         epoch = live["realtime_epoch"]
         server = {mid: post(mid) for mid in (1, 49, 50, 51, 52)}
-        admitted = asyncio.Event()
-        observed_ids = set()
         logs = []
-
-        class CutoverTelegram(OfflineTelegram):
-            async def download_media(self, message, **kwargs):
-                path = await super().download_media(message, **kwargs)
-                if {51, 53}.issubset(self.downloads):
-                    admitted.set()
-                return path
-
-        first = CutoverTelegram(server, hold_catchup=True)
+        first = OfflineTelegram(server, hold_catchup=True)
         app = make_app(tmp_path, first, load_channels(monitor_path))
         app._log = logs.append
         worker = asyncio.create_task(app._monitor_download_worker(1, 0, 1))
@@ -201,30 +249,17 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             await asyncio.wait_for(first.catchup_entered.wait(), timeout=3)
             assert first.history_windows == [(50, 53)]
             assert len(first.handlers) == 1
-            # Only this monitor's first push batch: let both real admission
-            # reads finish before its writer can lock SQLite. A busy read
-            # correctly falls back to the durable queue, which cannot run
-            # while this test deliberately holds catch-up open.
-            service = app._realtime_ready.service
-            commit = service._commit
-
-            async def ordered_commit(sub, completed, items, *, observed=None):
-                if sub.config.peer == PEER and observed and observed <= {51, 53}:
-                    observed_ids.update(observed)
-                    await admitted.wait()  # Before dispatching any blocking writer.
-                return await commit(sub, completed, items, observed=observed)
-
-            monkeypatch.setattr(service, "_commit", ordered_commit)
             # Duplicate 51 in both history and new-message, a newer live 53
             # beyond this history window, and a duplicate live delivery.
             server[53] = post(53)
-            await first.push(51)
-            await first.push(53)
-            await first.push(53)
             try:
-                await eventually(lambda: history.contains(PEER, 51) and history.contains(PEER, 53))
+                with fresh_admission(monkeypatch, app._realtime_ready, 51, 53):
+                    await first.push(51)
+                    await first.push(53)
+                    await first.push(53)
+                    await eventually(lambda: history.contains(PEER, 51) and history.contains(PEER, 53))
             except asyncio.TimeoutError:
-                print("fresh cutover timeout:", observed_ids, "admitted:", admitted.is_set(),
+                print("fresh cutover timeout:",
                       "downloads:", first.downloads, "lookups:", first.lookups,
                       "windows:", first.history_windows, "worker done:", worker.done(),
                       "logs:", logs[-5:])
@@ -236,7 +271,6 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
                 except sqlite3.Error as exc:
                     print("ledger snapshot unavailable:", exc)
                 raise
-            assert observed_ids == {51, 53} and admitted.is_set()
             # Extra lanes run in parallel; preflight I/O may finish in either order.
             assert sorted(first.downloads) == [51, 53]
             assert not first.lookups, "fresh push must not reread the message by ID"
@@ -250,7 +284,6 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             checkpoint = history.realtime_cursor(ACCOUNT, PEER, epoch)
             assert checkpoint in (52, 53)
         finally:
-            admitted.set()  # Also release a waiting flusher on timeout or cancellation.
             first.release_catchup.set()
             await stop_monitor(app, worker)
 
@@ -267,9 +300,10 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             # Once caught up, a new post starts via push, with no additional
             # history request or whole-channel replay.
             server[56] = post(56)
-            await second.push(56)
-            await second.push(56)
-            await eventually(lambda: history.contains(PEER, 56))
+            with fresh_admission(monkeypatch, restarted._realtime_ready, 56):
+                await second.push(56)
+                await second.push(56)
+                await eventually(lambda: history.contains(PEER, 56))
             assert second.downloads == [54, 55, 56]
             assert second.lookups == [54, 55]
             assert second.tail_reads == 1
@@ -303,8 +337,6 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
 
 
 def test_busy_fresh_admission_defers_to_the_durable_queue(tmp_path, monkeypatch):
-    from contextlib import closing
-
     from tgdl.realtime import RealtimeMonitor
 
     path = tmp_path / "tgdl_download_history.sqlite3"
@@ -493,8 +525,9 @@ def test_fresh_expired_reference_falls_back_to_durable_lookup(tmp_path, monkeypa
         try:
             await eventually(lambda: PEER in app._realtime_ready)
             client.server[2] = post(2)
-            await client.push(2)
-            await eventually(lambda: ledger.contains(PEER, 2))
+            with fresh_admission(monkeypatch, app._realtime_ready, 2):
+                await client.push(2)
+                await eventually(lambda: ledger.contains(PEER, 2))
             assert client.failures == 1
             assert client.lookups == [2]
             assert client.downloads == [2]
