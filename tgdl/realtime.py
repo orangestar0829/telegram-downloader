@@ -9,14 +9,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import islice
 
-from telethon import events, utils
+from telethon import TelegramClient, events, utils
 from telethon.errors import (
-    ChannelInvalidError, ChannelPrivateError, FloodPremiumWaitError, FloodWaitError,
-    InviteHashExpiredError, InviteHashInvalidError, UsernameInvalidError,
+    AuthKeyError, AuthKeyNotFound, ChannelInvalidError, ChannelPrivateError,
+    FloodPremiumWaitError, FloodWaitError, ForbiddenError, InviteHashExpiredError,
+    InviteHashInvalidError, RPCError, UnauthorizedError, UsernameInvalidError,
     UsernameNotOccupiedError,
 )
 from telethon.tl.functions.messages import CheckChatInviteRequest
-from telethon.tl.types import Channel, ChatInviteAlready, PeerChannel
+from telethon.tl.types import Channel, ChatInviteAlready, Message, MessageService, PeerChannel
 
 from tgdl.downloader import INVITE_RE, monitor_media
 from tgdl.errors import ChannelAccessError
@@ -24,6 +25,9 @@ from tgdl.history import DownloadHistory, PendingMedia
 
 _CATCH_UP_BATCH = 32
 _GAP_SETTLE_SECONDS = 60
+_QUIET_TAIL_SECONDS = 300.0  # Per subscription; double on empty up to 20 minutes.
+_QUIET_TAIL_INTERVAL = 60.0  # Per account, not per channel.
+_QUIET_TAIL_TIMEOUT = 15.0
 _MAX_PUSH_BUFFER = 256
 _PUSH_BATCH_SIZE = 32
 MAX_FRESH_PUSHES = 64
@@ -34,6 +38,47 @@ _UNAVAILABLE = (
 )
 _RESOLVE_ERRORS = _UNAVAILABLE + (ValueError, KeyError)
 _AUTH_ERRORS = _UNAVAILABLE + (ChannelAccessError,)
+_SESSION_ERRORS = (UnauthorizedError, AuthKeyError, AuthKeyNotFound)
+_TAIL_DENIED = _AUTH_ERRORS + _SESSION_ERRORS + (ForbiddenError,)
+
+
+class _StopTailRetry(Exception):
+    """Preserve a raw error across Telethon's retry/migrate machinery."""
+
+
+class _TailHistory:
+    """One local iterator/sender adapter. Never change shared client options."""
+
+    iter_messages = TelegramClient.iter_messages
+
+    def __init__(self, client, current):
+        self.client, self.current = client, current
+        self._self_id, self._mb_entity_cache = client._self_id, client._mb_entity_cache
+        self.submitted = False
+
+    async def get_input_entity(self, entity):
+        return utils.get_input_peer(entity)  # No fallback to a network resolution.
+
+    async def __call__(self, request):
+        try:
+            return await self.client._call(self, request)
+        except _StopTailRetry as exc:
+            raise exc.__cause__ from None
+
+    async def send(self, request, ordered=False):
+        if self.submitted or not self.current():
+            # A short cached wait can finish inside _call. This cancels
+            # only the one-shot probe task, never the account's listener.
+            raise asyncio.CancelledError
+        self.submitted = True
+        try:
+            return await self.client._sender.send(request, ordered=ordered)
+        except (FloodWaitError, FloodPremiumWaitError):
+            raise  # Keep Telethon's shared flood cache, but never submit twice.
+        except RPCError as exc:
+            # Telethon 1.46 can retry server errors or switch the account's
+            # DC on migration *inside* _call. Neither belongs to this probe.
+            raise _StopTailRetry from exc
 
 
 def _require_joined(entity) -> Channel:
@@ -127,6 +172,15 @@ class _Subscription:
     flush_task: asyncio.Task | None = None
     change: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    quiet_due: float = float("inf")
+    quiet_misses: int = 0
+    quiet_sparse: tuple[int, int] | None = None
+
+    def arm_tail(self, *, empty: bool = False) -> None:
+        self.quiet_sparse = None
+        self.quiet_misses = min(2, self.quiet_misses + 1) if empty else 0
+        self.quiet_due = (asyncio.get_running_loop().time()
+                          + _QUIET_TAIL_SECONDS * 2**self.quiet_misses)
 
     def redelivered(self, mid: int) -> bool:
         return mid in self.offered and self.offered[mid] != self.generation
@@ -134,6 +188,7 @@ class _Subscription:
     def invalidate(self) -> None:
         self.ready = False
         self.entity = None
+        self.quiet_sparse = None
         self.deferred.clear()
         self.generation += 1
         self.change.set()
@@ -174,6 +229,10 @@ class RealtimeMonitor:
         self._disconnected = False
         self._loss_task: asyncio.Task | None = None
         self._disconnect_signal = None
+        self._refreshing = 0
+        self._quiet_after = 0.0
+        self._quiet_read: asyncio.Task | None = None
+        self._quiet_preempted = False
         self._handler = self._on_message
         self._reconnect_handler = self._on_reconnect
 
@@ -312,6 +371,7 @@ class RealtimeMonitor:
                 and not self._disconnected and self.is_current(sub.item))
 
     def _on_reconnect(self) -> None:
+        self._preempt_tail()
         for sub in self._peers.values():
             sub.invalidate()  # Recheck membership and restrictions.
 
@@ -339,26 +399,38 @@ class RealtimeMonitor:
                     and sub.entity is entity)
 
     async def _commit(self, sub: _Subscription, completed: int, items: list[PendingMedia], *,
-                      observed: set[int] | None = None) -> bool:
+                      observed: set[int] | None = None, still_valid=None) -> bool:
         if not self._current(sub):
             return False
         cfg, generation = sub.config, sub.generation
         args = self.account_id, cfg.peer, cfg.epoch, completed, items
-        if self.on_push is None:
-            count, cursor = self.history.commit_realtime(*args, observed=observed)
-        else:
-            options = {} if self.write_guard is None else {
+        options = {}
+        if still_valid is not None:
+            options = {"guard": self.write_guard, "current": still_valid}
+        elif self.on_push is not None and self.write_guard is not None:
+            options = {
                 "guard": self.write_guard,
                 "current": lambda: self._current(sub) and sub.generation == generation,
             }
+        if self.on_push is None:
+            count, cursor = self.history.commit_realtime(*args, observed=observed, **options)
+        else:
             writer = asyncio.create_task(asyncio.to_thread(
                 self.history.commit_realtime, *args, observed=observed, **options,
             ))
             try:
                 count, cursor = await asyncio.shield(writer)
             except asyncio.CancelledError:
-                # The supervisor waits for us before closing this connection.
-                await asyncio.gather(writer, return_exceptions=True)
+                # A terminal loss and then listener removal can both cancel
+                # us. Cancelling to_thread cannot stop its SQLite operation.
+                # Join it despite repeated cancels before the owner closes
+                # the connection, then propagate the original cancellation.
+                joined = asyncio.gather(writer, return_exceptions=True)
+                while not joined.done():
+                    try:
+                        await asyncio.shield(joined)
+                    except asyncio.CancelledError:
+                        continue
                 raise
         if not self._current(sub) or sub.generation != generation or cursor is None:
             return False
@@ -466,6 +538,8 @@ class RealtimeMonitor:
         past_cursor = sub.cursor is not None and message_id <= sub.cursor
         if past_cursor and not sub.redelivered(message_id):
             return
+        self._preempt_tail()
+        sub.arm_tail()
         already_gap = sub.cursor is not None and sub.highest_event > sub.cursor
         sub.highest_event = max(sub.highest_event, message_id)
         # If a burst outruns the buffer, keep the highest observed ID and
@@ -561,6 +635,14 @@ class RealtimeMonitor:
             await checkpoint(upper)
 
     async def _refresh(self, sub: _Subscription, generation: int, *, repair_through: int = 0) -> None:
+        self._preempt_tail()
+        self._refreshing += 1
+        try:
+            await self._catch_up(sub, generation, repair_through)
+        finally:
+            self._refreshing -= 1
+
+    async def _catch_up(self, sub: _Subscription, generation: int, repair_through: int) -> None:
         cfg = sub.config
         entity = await resolve_realtime_peer(self.client, cfg.target, expected_peer_id=cfg.peer)
         if not self._current(sub) or generation != sub.generation:
@@ -634,9 +716,166 @@ class RealtimeMonitor:
         # the hole. Later pushes above the snapshot get a separate window.
         await self._read_window(sub, entity, max(upper, repair_through), generation)
         if self._current(sub) and generation == sub.generation:
+            sub.arm_tail()
             sub.ready = True
             if self.on_queued is not None:
                 self.on_queued()  # Catch-up commits may have woken a not-yet-ready worker.
+
+    def _preempt_tail(self) -> None:
+        # Cancel only our optional read, never the subscriber or a SQLite writer.
+        if self._quiet_read is not None and not self._quiet_preempted:
+            self._quiet_preempted = True
+            self._quiet_read.cancel()
+
+    def _quiet_connected(self) -> bool:
+        # Telethon 1.46 may report connected during automatic reconnect. Check
+        # cached state only; do not probe auth, dial, or change client retries.
+        sender = getattr(self.client, "_sender", None)
+        reconnect = getattr(sender, "_reconnect_task", None)
+        connection = getattr(sender, "_connection", None)
+        loops = (getattr(sender, name) for name in ("_send_loop_handle", "_recv_loop_handle")
+                 if hasattr(sender, name))
+        return (self._registered and not self._draining and not self._closed
+                and self.accepting() and not self._disconnected
+                # Telethon may publish the replacement transport before the
+                # account owner has completed its identity check and rehook.
+                and not getattr(self.client, "monitor_recovery_unverified", lambda: False)()
+                and (self._disconnect_signal is None or not self._disconnect_signal.done())
+                and getattr(self.client, "is_connected", lambda: True)()
+                and not getattr(sender, "_reconnecting", False)
+                and (reconnect is None or reconnect.done())
+                and (connection is not None or not hasattr(sender, "_connection"))
+                and getattr(connection, "_connected", True)
+                and not any(task is None or (hasattr(task, "done") and task.done()) for task in loops))
+
+    def _quiet_blocked(self) -> bool:
+        waits = getattr(self.client, "_flood_waited_requests", {})
+        return (getattr(self.client, "_authorized", None) is False
+                or max(waits.values(), default=0) > time.time())
+
+    def _quiet_ready(self, sub: _Subscription) -> bool:
+        return bool(sub.ready and sub.cursor is not None and 0 <= sub.cursor < 2**31 - 1
+                    and sub.config.types
+                    and sub.entity is not None and sub.entity.id == sub.config.peer
+                    and not sub.entity.min and not sub.entity.left
+                    and (not isinstance(self.client, TelegramClient) or sub.entity.access_hash is not None)
+                    and not sub.pushes and sub.flush_task is None
+                    and sub.highest_event <= sub.cursor and self._current(sub))
+
+    def _quiet_turn(self, sub: _Subscription) -> bool:
+        if (self._quiet_read is not None or self._refreshing
+                or not self._quiet_connected() or self._quiet_blocked()):
+            return False
+        # A parked buffer awaiting permission has no active work and must
+        # not starve other joined channels indefinitely.
+        if any(s.flush_task is not None or (s.ready and self._current(s)
+               and (s.pushes or (s.cursor is not None and s.highest_event > s.cursor)))
+               for s in self._peers.values()):
+            return False
+        # Oldest deadline first, independent of config order or timer jitter.
+        return sub is min((s for s in self._peers.values() if self._quiet_ready(s)),
+                          key=lambda s: s.quiet_due, default=None)
+
+    async def _probe_tail(self, sub: _Subscription, generation: int) -> None:
+        loop = asyncio.get_running_loop()
+        entity, lower, validation = sub.entity, sub.cursor, sub.validation
+        account, client = self.account_id, self.client
+        sender = getattr(self.client, "_sender", None)
+        transport = getattr(sender, "_send_loop_handle", None)
+        receiver = getattr(sender, "_recv_loop_handle", None)
+        connection = getattr(sender, "_connection", None)
+        deadline = loop.time() + _QUIET_TAIL_TIMEOUT
+        self._quiet_preempted = False
+        self._quiet_after = loop.time() + _QUIET_TAIL_INTERVAL
+        sub.quiet_due = loop.time() + _QUIET_TAIL_SECONDS
+
+        def same_binding() -> bool:
+            # A racing push invalidates a speculative result, NOT a server
+            # wait or permission denial received for this same binding.
+            return (self.account_id == account and self.client is client
+                    and sub.generation == generation and sub.validation is validation
+                    and sub.entity is entity and self._current(sub) and self._quiet_connected()
+                    and getattr(self.client, "_sender", None) is sender
+                    and getattr(sender, "_connection", None) is connection
+                    and getattr(sender, "_recv_loop_handle", None) is receiver
+                    and getattr(sender, "_send_loop_handle", None) is transport)
+
+        def current() -> bool:
+            # Also checked under the transaction guard after any disk/slot wait.
+            return (not self._quiet_preempted and sub.cursor == lower and same_binding()
+                    and not self._quiet_blocked() and self._quiet_ready(sub))
+
+        async def first_unseen():
+            if current() and loop.time() < deadline:
+                # Ascending from the verified cursor, NOT the newest ID. A
+                # larger limit could silently issue more pages in Telethon.
+                reader = _TailHistory(client, current) if isinstance(client, TelegramClient) else client
+                self._quiet_after = loop.time() + _QUIET_TAIL_INTERVAL
+                async for message in reader.iter_messages(entity, reverse=True, min_id=lower, limit=1):
+                    return message
+            return None
+
+        task = self._quiet_read = self._track(first_unseen())
+        try:
+            done, _ = await asyncio.wait((task,), timeout=_QUIET_TAIL_TIMEOUT)
+            if not done:
+                task.cancel()
+                # A cancellation handler can still surface a server wait.
+                await asyncio.gather(task, return_exceptions=True)
+            if task.cancelled():
+                return
+            message = task.result()
+            if not done or loop.time() >= deadline or not current():
+                return
+            if message is None:
+                sub.arm_tail(empty=True)
+                return
+            peer = getattr(message, "peer_id", None)
+            if (not isinstance(message, (Message, MessageService)) or message.date is None
+                    or not isinstance(peer, PeerChannel) or peer.channel_id != sub.config.peer
+                    or type(message.id) is not int or not 0 < message.id < 2**31):
+                return
+            if message.id <= lower:
+                sub.arm_tail(empty=True)
+                return
+            # A sparse response may briefly hide a delayed lower push. Enqueue
+            # this exact observation immediately but prove the gap only if an
+            # independent later probe finds the same first ID from the same
+            # cursor. No synthetic push, unbounded scan or saved message body.
+            sparse = (lower, message.id)
+            tentative = message.id > lower + 1 and sub.quiet_sparse != sparse
+            sub.arm_tail()
+            media = self._message_media(sub, message)
+            items = [self._pending(sub, message.id, media)] if media is not None else []
+            committed = await self._commit(
+                sub, message.id, items, observed={message.id} if tentative else None,
+                still_valid=lambda: self._quiet_read is task and current(),
+            )
+            if committed and tentative and current():
+                sub.quiet_sparse = sparse
+        except (FloodWaitError, FloodPremiumWaitError) as exc:
+            if same_binding():
+                self._quiet_after = max(self._quiet_after, loop.time() + exc.seconds)
+                self.log(f"[实时补查] {type(exc).__name__}，本账号暂停补查 {exc.seconds} 秒")
+        except _TAIL_DENIED as exc:
+            if same_binding():
+                if isinstance(exc, _SESSION_ERRORS):
+                    self._quiet_after = max(self._quiet_after, loop.time() + 300)
+                sub.invalidate()
+                raise ChannelAccessError("实时补查访问被拒绝，需重新检查权限。") from exc
+        except Exception as exc:
+            # A best-effort probe cannot demote a working listener, create a
+            # retry storm, or mark a message as unreadable.
+            self.log(f"[实时补查] {sub.config.peer}：{type(exc).__name__}")
+        finally:
+            try:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                elif not task.cancelled():
+                    task.exception()  # Owner cancelled on the same turn.
+            finally:
+                self._quiet_read = None
 
     async def _run(self, sub: _Subscription) -> None:
         applied_generation = -1
@@ -657,8 +896,8 @@ class RealtimeMonitor:
                 sub.change.clear()
                 if sub.cursor is not None and sub.highest_event > sub.cursor:
                     # Rare ID holes may represent service messages/deletes or
-                    # an out-of-order push. Coalesce and repair only upon a
-                    # witnessed hole, without a fixed Telegram history poll.
+                    # an out-of-order push. Witnessed holes take precedence
+                    # over an optional check for a missed terminal event.
                     if gap_deadline is None:
                         gap_deadline = loop.time() + _GAP_SETTLE_SECONDS
                     try:
@@ -670,15 +909,28 @@ class RealtimeMonitor:
                             await self._refresh(sub, generation, repair_through=sub.highest_event)
                     continue
                 gap_deadline = None
-                await sub.change.wait()
+                due = max(sub.quiet_due, self._quiet_after)
+                if due <= loop.time():
+                    if self._quiet_turn(sub):
+                        await self._probe_tail(sub, generation)
+                        continue
+                    due = loop.time() + _QUIET_TAIL_INTERVAL
+                wake = loop.call_at(due, sub.change.set)
+                try:
+                    await sub.change.wait()
+                finally:
+                    wake.cancel()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 sub.ready = False
                 sub.entity = None
                 applied_generation = -1
+                if isinstance(exc, _SESSION_ERRORS):
+                    self._quiet_after = max(self._quiet_after, loop.time() + 300)
                 if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
                     delay = max(retry, float(exc.seconds))
+                    self._quiet_after = max(self._quiet_after, loop.time() + delay)
                 elif isinstance(exc, _AUTH_ERRORS):
                     delay = max(retry, 300.0)
                 elif self._sqlite_busy(exc):
