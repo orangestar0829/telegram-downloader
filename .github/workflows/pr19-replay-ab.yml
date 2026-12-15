@@ -1,0 +1,141 @@
+name: PR 19 Windows replay comparison
+on:
+  push:
+    branches: ["diag/pr19-replay-ab-fd4baad9"]
+    paths: [".github/workflows/pr19-replay-ab.yml"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: "1d46f2107f4e2749e2e4ccf6c231688c6e9cba63"
+          path: before
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: "193abe84a99d79a2634a9a5ebecdca51aee3a1f6"
+          path: after
+      - name: Verify baseline and candidate
+        shell: pwsh
+        run: |
+          function Verify($dir, $commit, $expected) {
+            $head = git -C $dir rev-parse HEAD
+            $tree = git -C $dir rev-parse 'HEAD^{tree}'
+            if ($head -ne $commit -or $tree -ne $expected) { throw "Wrong source in $dir" }
+            Write-Host "Verified $head tree $tree"
+          }
+          Verify before '1d46f2107f4e2749e2e4ccf6c231688c6e9cba63' '9d47c8180f96bfc4d37e7fb7c799467f489f77d2'
+          Verify after '193abe84a99d79a2634a9a5ebecdca51aee3a1f6' 'fd4baad9d8606da8cdda5608a308e73c55d3a1eb'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+      - name: Install pinned Windows dependencies
+        id: deps
+        working-directory: after
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Same-runner replay probes and shared regressions
+        shell: pwsh
+        run: |
+          # Observer only: no patched fixtures, code or test deadlines.
+          $diag = Join-Path $env:RUNNER_TEMP 'pr19-observer'
+          New-Item -Type Directory -Path $diag | Out-Null
+          @'
+          import sqlite3
+          from contextlib import closing
+          import pytest
+
+          @pytest.hookimpl(tryfirst=True)
+          def pytest_runtest_makereport(item, call):
+              if call.when != "call" or "test_reconnect_replays_committed" not in item.name:
+                  return
+              root = item.funcargs["tmp_path"]
+              file = root / "tgdl_download_history.sqlite3"
+              counts = {}
+              if file.is_file():
+                  try:
+                      with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+                          for table in ("downloaded_media", "download_claims", "pending_media",
+                                        "realtime_publication", "account_unreadable_media",
+                                        "account_attempt_backoff", "media_timeout_retry"):
+                              counts[table] = db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+                          counts["cursor"] = db.execute("SELECT max(completed_id) FROM realtime_cursor").fetchone()[0]
+                  except sqlite3.Error as exc:
+                      counts["db_error"] = type(exc).__name__
+              if call.excinfo is not None:
+                  tb = call.excinfo.value.__traceback__
+                  while tb:
+                      client = tb.tb_frame.f_locals.get("client")
+                      if client is not None:
+                          for name in ("downloads", "lookups"):
+                              records = getattr(client, name, None)
+                              if isinstance(records, list):
+                                  counts[name] = len(records)
+                      tb = tb.tb_next
+              counts["saved_jpg"] = sum(1 for p in root.rglob("*.jpg") if ".tgdl-cache" not in p.parts)
+              print("REPLAY_STATE", item.name, round(call.duration, 3), counts, flush=True)
+          '@ | Set-Content -LiteralPath (Join-Path $diag 'pr19_replay_observer.py') -Encoding utf8
+          $env:PYTHONPATH = $diag
+          $node = 'tests/test_realtime_cursor_replay.py::test_reconnect_replays_committed_but_unfinished_push_only_under_claim[default-verified]'
+          $failed = 0
+          foreach ($trial in 1..5) {
+            $order = if ($trial % 2) { 'before','after' } else { 'after','before' }
+            foreach ($dir in $order) {
+              Write-Host "PROBE $trial $dir"
+              Push-Location $dir
+              python -m pytest -q -s --tb=short -p pr19_replay_observer $node --junitxml="$diag/probe-$trial-$dir.xml"
+              if ($LASTEXITCODE -ne 0) { $failed++ }
+              Pop-Location
+            }
+          }
+          foreach ($dir in 'before','after') {
+            Write-Host "MATRIX $dir"
+            Push-Location $dir
+            python -m pytest -q -s --tb=short --durations=10 -p pr19_replay_observer tests/test_realtime_reconnect_dispatch.py tests/test_realtime_cursor_replay.py tests/test_realtime_push_dispatch.py --junitxml="$diag/matrix-$dir.xml"
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+            Pop-Location
+          }
+          $files = @(Get-ChildItem -Path $diag -Filter '*.xml')
+          if ($files.Count -ne 12) { throw 'Missing probe reports' }
+          foreach ($file in $files) {
+            [xml]$report = Get-Content -Raw $file.FullName
+            $expected = if ($file.Name.StartsWith('matrix-')) { 26 } else { 1 }
+            if ($report.SelectNodes('//testcase').Count -ne $expected -or $report.SelectNodes('//testcase[skipped]').Count -ne 0) {
+              throw "Unexpected probe count or skip: $($file.Name)"
+            }
+          }
+          if ($failed) { throw "Failed probe invocations: $failed" }
+      - name: Transport, reconnect and dispatch regressions
+        if: "!cancelled() && steps.deps.outcome == 'success'"
+        working-directory: after
+        shell: pwsh
+        run: |
+          python -m pytest -q -rs --durations=15 tests/test_realtime_transport_freshness.py tests/test_realtime_reconnect_dispatch.py tests/test_realtime_cursor_replay.py tests/test_realtime_push_dispatch.py --junitxml="$env:RUNNER_TEMP/focused.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$report = Get-Content -Raw "$env:RUNNER_TEMP/focused.xml"
+          if ($report.SelectNodes('//testcase[skipped]').Count -ne 0) { throw 'Focused test skipped' }
+      - name: Full offline regression in default order
+        if: "!cancelled() && steps.deps.outcome == 'success'"
+        working-directory: after
+        shell: pwsh
+        run: |
+          python -m pytest -q -rs --junitxml="$env:RUNNER_TEMP/full.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$report = Get-Content -Raw "$env:RUNNER_TEMP/full.xml"
+          foreach ($case in $report.SelectNodes('//testcase[skipped]')) {
+            if (($case.GetAttribute('name') -ne 'test_kernel_cross_device_rejection_copies_once') -or
+                ($case.GetAttribute('classname') -notlike '*test_mounted_volume_publication')) {
+              throw "Unexpected skip: $($case.GetAttribute('classname'))::$($case.GetAttribute('name'))"
+            }
+          }
