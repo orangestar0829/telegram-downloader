@@ -75,9 +75,11 @@ from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, 
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import (
     ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
-    recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
+    RACE_WAITING, recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
 )
-from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
+from tgdl.realtime_burst import (
+    RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
+)
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
@@ -2248,7 +2250,7 @@ class _App(LinkDownloadUI):
             self._monitor_progress_state(key[0], key[1], "恢复中")
             dispatch_log.add("resumed", item.get("name") or item["target"])
 
-        def launch(item, job, workers, *, realtime=False, borrow=False):
+        def launch(item, job, workers, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT):
             nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
             if not realtime and comment_media.directly_reserved(item, job.peer_id, slots.reserved_peers()):
@@ -2258,12 +2260,13 @@ class _App(LinkDownloadUI):
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
                                  scheduled_comment="comment_parent" in item,
                                  realtime_item=item if realtime else None, tdln_session=tdln_session,
-                                 tdln_group=tdln_batches if tdln_session is not None else None)
+                                 tdln_group=tdln_batches if tdln_session is not None else None,
+                                 uncovered_only=realtime and turn is not RealtimeTurn.RACE)
             if slot is None:
                 return False
             token = None
             try:
-                token = history.try_claim("default", *key)
+                token = history.try_claim("default", *key, before_race=turn is RealtimeTurn.PROBE)
                 if token is None or self._monitor_download_stop.is_set():
                     return False
                 label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
@@ -2661,8 +2664,23 @@ class _App(LinkDownloadUI):
                 recovering = capacity_pauses - retiring
                 if scan_gate is not None:
                     scan_gate.publish(not ordinary_capacity or bool(recovering))
-                live = getattr(self, "_realtime_ready", None)
-                fresh = start_fresh(live, slots, "default", file_cap, active, burst) if not stopping else None
+                live = getattr(self, "_realtime_ready", ())
+                after_peer = last_realtime_peer if file_cap < configured_workers else None
+
+                def fill_live(*, before_race=False):
+                    return launch_realtime(
+                        self._monitored, live, slots, history, "default", file_cap, active, burst,
+                        lambda item, job, borrow, turn: launch(item, job, file_cap, realtime=True,
+                                                              borrow=borrow, turn=turn),
+                        after_peer=after_peer, before_race=before_race,
+                    )
+
+                fresh = start_fresh(live, slots, "default", file_cap, active, burst, True)
+                if fresh is RACE_WAITING:
+                    if fill_live(before_race=True) or self._monitor_download_stop.is_set():
+                        self._monitor_active_transfers = len(active_slots)
+                        continue
+                    fresh = start_fresh(live, slots, "default", file_cap, active, burst)
                 if fresh is not None:
                     key, permit, push = fresh
                     pause = MonitorPause()
@@ -2688,17 +2706,11 @@ class _App(LinkDownloadUI):
                 if file_cap < configured_workers and slots.base_in_use("default") >= file_cap:
                     await wait_for_work(0.25)
                     continue
-                ready = getattr(self, "_realtime_ready", ())
-                after_peer = last_realtime_peer if file_cap < configured_workers else None
-                if any(launch(item, job, file_cap, realtime=True)
-                       for item, job in realtime_candidates(
-                           self._monitored, ready, slots, history, "default",
-                           file_cap, active, after_peer=after_peer,
-                       )):
+                if fill_live():
                     self._monitor_active_transfers = len(active_slots)
                     continue
                 overflow = list(realtime_candidates(
-                    self._monitored, ready, slots, history, "default",
+                    self._monitored, live, slots, history, "default",
                     file_cap, active, borrow=True, after_peer=after_peer,
                 )) if ordinary_capacity else []
                 if not overflow or burst.ordinary_turn:

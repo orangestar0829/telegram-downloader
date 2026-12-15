@@ -36,11 +36,13 @@ from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia, UnreadableRetry
 from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_monitor_download, load_channels
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
-from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
+from tgdl.realtime_burst import (
+    RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
+)
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import (
     ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
-    recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
+    RACE_WAITING, recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
 )
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
@@ -590,7 +592,7 @@ class AccountMonitorRuntime:
             pauses[key].resume()
             return True
 
-        def launch(item, job, generation, limit, *, realtime=False, borrow=False):
+        def launch(item, job, generation, limit, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT):
             nonlocal last_realtime_peer
             storage = self._configured_paths
             transfer_settings = settings if storage is None else replace(
@@ -604,12 +606,13 @@ class AccountMonitorRuntime:
                 scheduled_comment="comment_parent" in item,
                 realtime_item=item if realtime else None, tdln_session=tdln_session,
                 tdln_group=tdln_batches if tdln_session is not None else None,
+                uncovered_only=realtime and turn is not RealtimeTurn.RACE,
             )
             if slot is None:
                 return False
             token = None
             try:
-                token = history.try_claim(account_id, *key)
+                token = history.try_claim(account_id, *key, before_race=turn is RealtimeTurn.PROBE)
                 with self._monitor_controls:
                     if (token is None or not self.monitoring
                             or self._monitor_scan_stop is not generation):
@@ -812,9 +815,23 @@ class AccountMonitorRuntime:
                     with self._monitor_controls:
                         if self._monitor_scan_stop is generation and not generation.is_set():
                             self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
-                    live = getattr(self, "_realtime_ready", None)
-                    fresh = (start_fresh(live, slots, account_id, file_cap, active, burst)
+                    live = getattr(self, "_realtime_ready", ())
+                    after_peer = last_realtime_peer if file_cap < workers else None
+
+                    def fill_live(*, before_race=False):
+                        return launch_realtime(
+                            channels, live, slots, history, account_id, file_cap, active, burst,
+                            lambda item, job, borrow, turn: launch(item, job, generation, file_cap,
+                                                                   realtime=True, borrow=borrow, turn=turn),
+                            after_peer=after_peer, before_race=before_race,
+                        )
+
+                    fresh = (start_fresh(live, slots, account_id, file_cap, active, burst, True)
                              if not generation.is_set() and not self.stop_event.is_set() else None)
+                    if fresh is RACE_WAITING:
+                        if fill_live(before_race=True) or generation.is_set() or self.stop_event.is_set():
+                            continue
+                        fresh = start_fresh(live, slots, account_id, file_cap, active, burst)
                     if fresh is not None:
                         key, permit, push = fresh
                         pause = MonitorPause()
@@ -848,15 +865,10 @@ class AccountMonitorRuntime:
                         else:
                             await asyncio.sleep(0.25)
                         continue
-                    ready = getattr(self, "_realtime_ready", ())
-                    after_peer = last_realtime_peer if file_cap < workers else None
-                    if any(launch(item, job, generation, file_cap, realtime=True)
-                           for item, job in realtime_candidates(
-                               channels, ready, slots, history, account_id, file_cap, active, after_peer=after_peer,
-                           )):
+                    if fill_live():
                         continue
                     overflow = list(realtime_candidates(
-                        channels, ready, slots, history, account_id, workers, active, borrow=True,
+                        channels, live, slots, history, account_id, workers, active, borrow=True,
                         after_peer=after_peer,
                     )) if ordinary_capacity else []
                     if not overflow or burst.ordinary_turn:

@@ -548,7 +548,10 @@ async def record_push_backoff(path, account, job, cooldown, *, current=lambda: T
     await asyncio.to_thread(write)
 
 
-def start_fresh(ready, slots, account, workers, active, burst=None):
+RACE_WAITING = object()
+
+
+def start_fresh(ready, slots, account, workers, active, burst=None, defer_race=False):
     """Cover distinct files first; spare live lanes can still race a sibling."""
     if not isinstance(ready, RealtimeDispatch):
         return None
@@ -574,6 +577,14 @@ def start_fresh(ready, slots, account, workers, active, burst=None):
         ):
             for key, push in group:
                 if lane == "borrow" and key[0] not in borrow_peers:
+                    continue
+                if group is racing and defer_race:
+                    # Do not reserve or consume a duplicate while the caller
+                    # looks for distinct work outside the coordinator lock.
+                    if (slots.matches(account, push.item)
+                            and slots.available(account, workers, key[0], file_key=key,
+                                                extra=lane == "extra")):
+                        return RACE_WAITING
                     continue
                 slot = slots.acquire(account, workers, key[0], file_key=key, realtime_item=push.item,
                                      extra=lane == "extra", borrow=lane == "borrow")

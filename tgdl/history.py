@@ -115,6 +115,10 @@ class ServerDeferral:
     stopped: bool
 
 
+class RealtimeSelectionUnavailable(Exception):
+    """The optional queue turn could not read or acquire a claim immediately."""
+
+
 class DownloadHistory:
     """SQLite history keyed by Telegram peer ID and message ID.
 
@@ -611,6 +615,32 @@ class DownloadHistory:
             return queued
 
     @contextmanager
+    def _before_push_race(self) -> Iterator[None]:
+        """Only the candidate query or claim may fail fast, never its cleanup."""
+        if not self._lock.acquire(blocking=False):
+            raise RealtimeSelectionUnavailable
+        try:
+            self._connection.execute("PRAGMA busy_timeout = 0")
+            try:
+                yield
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is not None:
+                    if code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                elif str(exc).partition(":")[0].lower() not in (
+                    # Python 3.10 has no sqlite_errorcode.
+                    "database is busy", "database is locked",
+                    "database table is locked", "database schema is locked",
+                ):
+                    raise
+                raise RealtimeSelectionUnavailable from exc
+            finally:
+                self._connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
+        finally:
+            self._lock.release()
+
+    @contextmanager
     def _realtime_transaction(self, guard=None) -> Iterator[None]:
         # This connection is shared with the ordinary worker. Limit how long
         # new push work can block its loop on another SQLite writer; existing
@@ -772,7 +802,8 @@ class DownloadHistory:
                          limit: int = 16, now: float | None = None,
                          kinds: set[str] | None = None,
                          realtime: bool | None = None,
-                         comment_route: str | None = None) -> list[PendingMedia]:
+                         comment_route: str | None = None,
+                         before_race: bool = False) -> list[PendingMedia]:
         """Claimable files by canonical peer, constrained to this monitor's media."""
         order = "message_id" if realtime is True else "rowid"
         now = time.time() if now is None else now
@@ -782,7 +813,7 @@ class DownloadHistory:
         route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
                            WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
                         if comment_route is not None else "AND p.comment_only=0")
-        with self._lock:
+        with self._before_push_race() if before_race else self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
                    FROM pending_media p WHERE p.peer_id=? {route_clause}
@@ -810,12 +841,12 @@ class DownloadHistory:
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
                   ttl: float = 600, now: float | None = None,
-                  manual_link: bool = False) -> str | None:
+                  manual_link: bool = False, before_race: bool = False) -> str | None:
         """Return a unique token for this acquisition, not merely for this account."""
         if not 0 < ttl < float("inf"):
             raise ValueError("Lease TTL must be finite and positive")
         token = uuid.uuid4().hex
-        with self._lock, self._connection:
+        with self._before_push_race() if before_race else self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
             result = self._connection.execute(

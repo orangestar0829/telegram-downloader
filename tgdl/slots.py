@@ -274,6 +274,13 @@ class SlotCoordinator:
             return ((suspended is None or suspended.account == resuming)
                     and not any(slot.key == file_key for slot in self._active.values()))
 
+    def covered_files(self, account_id: str, peer_id: int) -> int:
+        """Allowance for live pushes occupying the head of a durable page."""
+        with self._lock:
+            return sum(s.account != account_id and s.key is not None and s.key[0] == peer_id
+                       and (s.lane is not None or s.borrowed_peer is not None)
+                       for s in self._active.values())
+
     def available(self, account_id: str, workers: int, peer_id: int | None = None, *,
                   file_key: tuple[int, int] | None = None, borrow: bool = False,
                   extra: bool = False, resuming: bool = False) -> bool:
@@ -349,8 +356,12 @@ class SlotCoordinator:
                 file_key: tuple[int, int] | None = None, scheduled_monitor: bool = False,
                 borrow: bool = False, realtime_item: Mapping | None = None,
                 extra: bool = False, tdln_session: tuple[object | None, str] | None = None,
-                tdln_group: object | None = None, scheduled_comment: bool = False) -> object | None:
+                tdln_group: object | None = None, scheduled_comment: bool = False,
+                uncovered_only: bool = False) -> object | None:
         with self._lock:
+            # A sibling may have covered a durable candidate since the query.
+            if uncovered_only and (file_key is None or not self.file_available(file_key)):
+                return None
             if scheduled_monitor and account_id in self._manual_waiters and file_key not in self._suspended:
                 return None
             held = self._suspended.get(file_key) if scheduled_monitor else None
