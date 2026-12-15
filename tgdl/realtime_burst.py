@@ -45,11 +45,17 @@ def _distinct_candidates(
                  if kind.strip()}
         probe = before_race or bool(competing)
         limit = 16 + slots.covered_files(account, peer) if not borrow or probe else 16
+        waiting = getattr(ready, "waiting_retained", None)
+        deferred = waiting(account, peer, history.path) if waiting is not None else {}
         for job in history.pending_for_peer(
             peer, account_id=account, limit=limit, kinds=kinds, realtime=True,
-            before_race=probe,
+            before_race=probe, defer_retained=tuple(deferred),
         ):
             key = (job.peer_id, job.message_id)
+            if job.message_id in deferred and ready.fresh.get(key) is deferred[job.message_id]:
+                # SQL returned a deferred ID only for an unreadable/timeout
+                # retry. Its stale hint must not requeue it on a busy proof.
+                del ready.fresh[key]
             if key in active:
                 continue
             if slots.file_available(key):

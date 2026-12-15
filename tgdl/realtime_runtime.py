@@ -31,14 +31,31 @@ _QUEUED_PROOF_TIMEOUT = 0.15
 
 
 def _retained_dc(client):
+    dc = getattr(getattr(client, "session", None), "dc_id", None)
+    return dc if type(dc) is int and dc > 0 else None
+
+
+def _getfile_delay(client):
+    """Read Telethon's wall-clock deadline without clearing or shortening it."""
     from telethon.tl.functions.upload import GetFileRequest
 
-    dc = getattr(getattr(client, "session", None), "dc_id", None)
     waits = getattr(client, "_flood_waited_requests", None)
-    if (type(dc) is not int or dc <= 0 or not isinstance(waits, dict)
-            or GetFileRequest.CONSTRUCTOR_ID in waits):
-        return None
-    return dc
+    if not isinstance(waits, dict):
+        return float("inf")
+    due = waits.get(GetFileRequest.CONSTRUCTOR_ID, 0)
+    if type(due) not in (int, float) or not 0 <= due < float("inf"):
+        return float("inf")
+    if not due:
+        return 0
+    now = time.time()
+    return max(0, due - now) if due <= now + QUEUED_PUSH_SECONDS else float("inf")
+
+
+def _can_retain(client, received):
+    # Unknown waits and waits outlasting the original hint stay on the
+    # ordinary metadata path. A temporary wait is NOT a change of binding.
+    remaining = max(0, QUEUED_PUSH_SECONDS - (time.monotonic() - received))
+    return _getfile_delay(client) <= remaining
 
 
 def _queued_media(message, dc):
@@ -161,7 +178,8 @@ class RealtimeDispatch:
         if first_ready and durable is not None and previous is None and key not in self.fresh:
             transport = getattr(self.service, "retained_transport", None)
             dc = _retained_dc(getattr(self.service, "client", None))
-            wire = transport() if transport is not None and dc is not None else None
+            if transport is not None and dc is not None and _can_retain(self.service.client, received):
+                wire = transport()
         try:
             retained = _queued_media(message, dc) if wire is not None else None
         except (AttributeError, IndexError, TypeError, ValueError):
@@ -188,6 +206,7 @@ class RealtimeDispatch:
                 or self.lookup_context(push.job.peer_id) is not push.context
                 or any(getattr(push.entity, flag, False) for flag in ("left", "min", "noforwards"))
                 or _retained_dc(self.service.client) != push.retained_dc
+                or not _can_retain(self.service.client, push.received)
                 or not self.service.valid_push(push.job.peer_id, push.generation, push.entity)):
             return False
         wire = self.service.retained_transport()
@@ -212,6 +231,15 @@ class RealtimeDispatch:
                 and self.retained_binding(push)):
             return push
         return None
+
+    def waiting_retained(self, account, peer, path):
+        """Hide only this account's reusable aged hints from this dispatch turn."""
+        if (not self.fresh or getattr(self.service, "account_id", None) != account
+                or getattr(getattr(self.service, "history", None), "path", None) != path
+                or not 0 < _getfile_delay(getattr(self.service, "client", None)) <= QUEUED_PUSH_SECONDS):
+            return {}
+        return {key[1]: push for key in self.fresh
+                if key[0] == peer and (push := self.retained_push(key)) is not None}
 
     def candidates(self):
         waiting = [push for key in tuple(self.fresh)
@@ -735,6 +763,7 @@ class ClaimedPushAdmission:
     push: FreshPush | None = None
     claim: _QueuedClaim | None = field(default=None, repr=False)
     _retained_current: Callable[[], bool] | None = field(default=None, repr=False)
+    _deferred: bool = False
 
     @classmethod
     def for_claim(cls, ready, path, account, key, token):
@@ -748,8 +777,22 @@ class ClaimedPushAdmission:
         if self.push is None:
             return True
         if self._retained_current is not None:
-            return (time.monotonic() - self.push.received <= QUEUED_PUSH_SECONDS
-                    and self._retained_current() and self.ready.retained_binding(self.push))
+            if self._deferred:
+                raise RealtimeLookupInvalidated  # Other chunk lanes must also stop.
+            push = self.push
+            if (time.monotonic() - push.received > QUEUED_PUSH_SECONDS
+                    or not self._retained_current() or not self.ready.retained_binding(push)):
+                return False
+            if _getfile_delay(push.service.client):
+                # A wait appeared while staging. Return the compact hint only
+                # if it has not been superseded; never evict a newer receipt.
+                self._deferred = True
+                key = push.job.peer_id, push.job.message_id
+                if (len(self.ready.fresh) < MAX_FRESH_PUSHES and key not in self.ready.fresh
+                        and self.ready.recent.get(key) == (push.context, push.generation, push.received)):
+                    self.ready.fresh[key] = replace(push, selected=False, retained_message=push.message)
+                raise RealtimeLookupInvalidated
+            return True
         return self.ready.valid(self.push)
 
     def __call__(self) -> bool:
@@ -807,10 +850,18 @@ async def resolve_realtime_message(client, item, job, ready, slots, account, *, 
                 DownloadHistory.retained_realtime_claim, claim.path, account, *key, claim.token,
             ), _QUEUED_PROOF_TIMEOUT)
         except (OSError, sqlite3.Error, asyncio.TimeoutError):
-            allowed = False  # Optional cache unavailable, not a Telegram miss.
+            # A wait can race even a failed proof. Keep the hint for a
+            # fresh claim instead of converting uncertainty into a miss.
+            if _getfile_delay(client) and ready.retained_push(key) is aged:
+                raise RealtimeLookupInvalidated from None
+            allowed = False  # No wait: preserve the normal lookup fallback.
         if not eligible() or allowed is None or not ready.retained_binding(aged):
             raise RealtimeLookupInvalidated
         if allowed and ready.retained_push(key) is aged:
+            if _getfile_delay(client):
+                # A wait can start after selection, including during SQLite
+                # proof. Release this claim without consuming the receipt.
+                raise RealtimeLookupInvalidated
             admission._retained_current = eligible
             admission.push = aged.for_transfer(retained=True)
             del ready.fresh[key]

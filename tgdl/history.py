@@ -803,7 +803,8 @@ class DownloadHistory:
                          kinds: set[str] | None = None,
                          realtime: bool | None = None,
                          comment_route: str | None = None,
-                         before_race: bool = False) -> list[PendingMedia]:
+                         before_race: bool = False,
+                         defer_retained: tuple[int, ...] = ()) -> list[PendingMedia]:
         """Claimable files by canonical peer, constrained to this monitor's media."""
         order = "message_id" if realtime is True else "rowid"
         now = time.time() if now is None else now
@@ -813,10 +814,22 @@ class DownloadHistory:
         route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
                            WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
                         if comment_route is not None else "AND p.comment_only=0")
+        # Filter before LIMIT, not after a first page of waiting pushes.
+        # Prior unreadable rows and timeout/alternate attempts never use
+        # retained hints and must remain available to the ordinary lookup.
+        wait_clause = ""
+        wait_params = ()
+        if realtime and defer_retained:
+            wait_clause = f"""AND (p.message_id NOT IN ({",".join("?" for _ in defer_retained)})
+                    OR EXISTS (SELECT 1 FROM account_unreadable_media u
+                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id)
+                    OR EXISTS (SELECT 1 FROM media_timeout_retry r
+                        WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id))"""
+            wait_params = (*defer_retained, account_id)
         with self._before_push_race() if before_race else self._lock:
             return [PendingMedia(*row) for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.peer_id=? {route_clause}
+                   FROM pending_media p WHERE p.peer_id=? {route_clause} {wait_clause}
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -835,7 +848,8 @@ class DownloadHistory:
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
-                (peer_id, *((comment_route,) if comment_route is not None else ()), realtime, realtime, selected, selected, now, account_id, now,
+                (peer_id, *((comment_route,) if comment_route is not None else ()), *wait_params,
+                 realtime, realtime, selected, selected, now, account_id, now,
                  account_id, now, now, now, account_id, limit),
             )]
 
