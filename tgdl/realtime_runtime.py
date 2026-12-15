@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from weakref import WeakValueDictionary
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tgdl import preview_policy
 from tgdl.disk_probe import _volume as disk_volume_key
@@ -35,6 +35,12 @@ class FreshPush:
     durable: asyncio.Event | None  # None means a claimed-only redelivery.
     service: object | None = None
     context: object | None = None
+    selected: bool = False
+
+    def for_transfer(self):
+        # Only this task-local copy can outlive the selection window. Keep
+        # the receipt time and channel binding; neither is renewed by staging.
+        return replace(self, selected=True)
 
 
 class RealtimeLookupInvalidated(Exception):
@@ -85,7 +91,7 @@ class RealtimeDispatch:
 
     def valid(self, push):
         return (self.service is not None and self.service is push.service
-                and time.monotonic() - push.received <= FRESH_PUSH_SECONDS
+                and (push.selected or time.monotonic() - push.received <= FRESH_PUSH_SECONDS)
                 and self.lookup_context(push.job.peer_id) is push.context
                 and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
 
@@ -571,11 +577,24 @@ def start_fresh(ready, slots, account, workers, active, burst=None):
                     continue
                 slot = slots.acquire(account, workers, key[0], file_key=key, realtime_item=push.item,
                                      extra=lane == "extra", borrow=lane == "borrow")
-                if slot is not None:
+                if slot is None:
+                    continue
+                handed_off = False
+                try:
+                    # Slot reservation can block after the candidate snapshot.
+                    if ready.current_push(key) is not push:
+                        continue
+                    transfer = key, slot, push.for_transfer()
                     if lane == "borrow":
                         burst.borrowed.add(key)
                     del ready.fresh[key]
-                    return key, slot, push
+                    handed_off = True
+                    return transfer
+                finally:
+                    if not handed_off:
+                        slots.release(slot)
+                        if lane == "borrow":
+                            burst.borrowed.discard(key)
     return None
 
 
@@ -615,9 +634,9 @@ async def resolve_realtime_message(client, item, job, ready, slots, account, *, 
                 and ready.lookup_context(job.peer_id) is context and slots.matches(account, item))
 
     def use_push(push):
-        del ready.fresh[key]
         if admission is not None:
-            admission.push = push
+            admission.push = push.for_transfer()
+        del ready.fresh[key]
         return push.entity, push.message
 
     if not current():
