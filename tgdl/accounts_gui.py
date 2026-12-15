@@ -321,6 +321,8 @@ class AccountWindow:
             )
             if edits:
                 update_env(edits, path, partial=True)
+                if invalidate := getattr(self.app, "_invalidate_monitor_transport", None):
+                    invalidate(account_id, edits)
         except (ValueError, OSError) as exc:
             self.app.messagebox.showwarning("账号设置无效", str(exc), parent=self.win)
             return False

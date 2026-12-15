@@ -128,6 +128,7 @@ class AccountMonitorRuntime:
         self.on_authenticated = on_authenticated
         self.restore_session_only = restore_session_only
         self.stop_event = threading.Event()
+        self._monitor_transport_settings_stale = threading.Event()
         self._monitor_controls = threading.RLock()
         self._monitor_scan_stop = threading.Event()
         self._monitor_scan_stop.set()
@@ -190,6 +191,12 @@ class AccountMonitorRuntime:
         with self._monitor_controls:
             self._monitor_scan_stop.set()
             self._cancel_transfers_requested.set()
+
+    def invalidate_monitor_transport(self) -> None:
+        # A save during login can precede publication of the owned client.
+        self._monitor_transport_settings_stale.set()
+        if disable := getattr(self.client, "disable_monitor_recovery", None):
+            disable()
 
     def set_download_paths(self, directory: Path, staging: Path | None) -> None:
         """Apply storage settings only to this account's future files."""
@@ -1115,6 +1122,7 @@ class AccountMonitorRuntime:
                 get_client=lambda: self.client, active=lambda: self.monitoring,
                 # A restart replaces the stop event: old operations retain their generation.
                 generation=lambda: self._monitor_scan_stop,
+                recovery_allowed=lambda: not self._monitor_transport_settings_stale.is_set(),
                 finished=lambda: self.stop_event.is_set() and not self.monitoring_draining,
                 draining=lambda: self.monitoring_draining and not self._cancel_transfers_requested.is_set(),
                 path=self.registry.root / "tgdl_download_history.sqlite3", log=self.log,

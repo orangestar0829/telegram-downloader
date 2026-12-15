@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from collections import deque
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from math import ceil
+from weakref import ref
 import asyncio
+import errno
+import random
+import socket
 import time
 
-from telethon import TelegramClient, functions
+from telethon import TelegramClient, functions, types
 from telethon.network import MTProtoSender
 from telethon.tl.alltlobjects import LAYER
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
@@ -44,6 +49,35 @@ class _MediaCall:
 
 _media_call: ContextVar[_MediaCall | None] = ContextVar("tgdl_media_call", default=None)
 
+_MONITOR_RECONNECT_DELAYS = (5.0, 15.0, 45.0)
+_MONITOR_RECONNECT_TIMEOUT = 20.0
+_MONITOR_RECONNECT_WINDOW = 300.0
+_MONITOR_CONTROL_RPC_IDS = (functions.help.GetConfigRequest.CONSTRUCTOR_ID,
+                            functions.users.GetUsersRequest.CONSTRUCTOR_ID)
+_MONITOR_FLOOD_ERRORS = (FloodWaitError, FloodPremiumWaitError, errors.FloodTestPhoneWaitError,
+                         errors.SlowModeWaitError)
+_NETWORK_ERRNOS = frozenset((
+    errno.EPIPE, errno.ENETDOWN, errno.ENETUNREACH, errno.ENETRESET,
+    errno.EHOSTUNREACH, errno.ECONNABORTED, errno.ECONNRESET, errno.ECONNREFUSED,
+    errno.ETIMEDOUT, errno.ENOTCONN,
+))
+
+
+def _network_loss(exc: BaseException) -> bool:
+    # Do not turn auth, RPC/FloodWait, local filesystem or programming errors
+    # into transport retries. Telethon's EOF is an IncompleteReadError.
+    return (isinstance(exc, (ConnectionError, asyncio.TimeoutError,
+                             asyncio.IncompleteReadError, socket.gaierror))
+            or isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS)
+
+
+class _MonitorConnectionUnverified(Exception):
+    pass
+
+
+class _MonitorRecoveryDeferred(Exception):
+    pass
+
 
 class DiagnosticTelegramClient(TelegramClient):
     """Observe actual RPC exceptions before Telethon handles/retries them.
@@ -57,7 +91,323 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
         self._tgdl_rpc_counts: dict[str, int] = {}
         self._tgdl_reconnect_callbacks = set()
+        self._tgdl_monitor_retry_times = deque()
+        self._tgdl_monitor_terminal = None
+        self._tgdl_monitor_connect_lock = asyncio.Lock()
+        self._tgdl_monitor_connect_task = None
+        self._tgdl_monitor_connect_current = None
+        self._tgdl_monitor_identity_request = None
+        self._tgdl_normal_connect_task = None
+        self._tgdl_monitor_recovery = None
+        self._tgdl_monitor_recovery_disabled = False
+        self._tgdl_monitor_recovery_due = 0.0
+        self._tgdl_monitor_connection_unverified = False
         self._tgdl_observe_sender(self._sender)
+        self._tgdl_monitor_main_send = self._sender.send
+
+    async def connect(self):
+        # Normal Telethon login may migrate DC and recursively connect in the
+        # same task. Other tasks must not replace an app-owned recovery wire.
+        task = asyncio.current_task()
+        if task is self._tgdl_monitor_connect_task:
+            raise _MonitorConnectionUnverified
+        if task is self._tgdl_normal_connect_task:
+            return await super().connect()
+        async with self._tgdl_monitor_connect_lock:
+            self._tgdl_normal_connect_task = task
+            try:
+                return await super().connect()
+            finally:
+                self._tgdl_normal_connect_task = None
+
+    def disable_monitor_recovery(self) -> None:
+        # The Tk settings/save thread may invalidate this existing owner.
+        # It must not cancel asyncio tasks directly from Tk.
+        self._tgdl_monitor_recovery_disabled = True
+        task = self._tgdl_monitor_recovery
+        if task is not None and not task.done():
+            try:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # The loop is already closed.
+
+    def disconnect(self):
+        # Public/explicit disconnect is not an invitation to reconnect. The
+        # recovery's own cleanup uses the same-session _disconnect instead.
+        self.disable_monitor_recovery()
+        return super().disconnect()
+
+    async def _join_monitor_recovery(self):
+        if (task := self._tgdl_monitor_recovery) is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def log_out(self):
+        self.disable_monitor_recovery()
+        await self._join_monitor_recovery()
+        return await super().log_out()
+
+    async def _disconnect_coro(self):
+        await self._join_monitor_recovery()
+        await super()._disconnect_coro()
+
+    def monitor_disconnect_signal(self):
+        # Telethon already shields its shared sender Future from cancellation.
+        return self.disconnected
+
+    def monitor_recovery_unverified(self) -> bool:
+        return self._tgdl_monitor_connection_unverified
+
+    def _tgdl_monitor_control_call(self, request) -> bool:
+        # Not a propagated ContextVar: cloned tasks, borrowed senders and
+        # raw one-shot callers cannot inherit the exact handshake authority.
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            return False
+        if task is not self._tgdl_monitor_connect_task or task is None:
+            return False
+        if isinstance(request, functions.InvokeWithLayerRequest):
+            init = request.query
+            if isinstance(init, functions.InvokeWithoutUpdatesRequest):
+                init = init.query
+            allowed = init is self._init_request and isinstance(init.query, functions.help.GetConfigRequest)
+        else:
+            allowed = request is self._tgdl_monitor_identity_request
+        return allowed and self._tgdl_monitor_connect_current()
+
+    def begin_monitor_recovery(self, failure, current, log, on_restored=lambda: None) -> asyncio.Task | None:
+        # is_connected remains true during Telethon's own automatic retries.
+        # Require the exceptional termination of this *main* connection, not
+        # an RPC error, the generic log text or a dropped exported media DC.
+        if (not _network_loss(failure) or not current() or self.is_connected()
+                or self._tgdl_monitor_recovery_disabled
+                or self._tgdl_monitor_connection_unverified
+                or (self._tgdl_monitor_recovery is not None
+                    and not self._tgdl_monitor_recovery.done())):
+            return None
+        sender, session = self._sender, self.session
+        key, user_id = getattr(session, "auth_key", None), self._self_id
+        if (not key or key is not sender.auth_key or not user_id or self._authorized is False
+                or self._message_box.is_empty() or sender._connection is not None
+                or sender.send is not self._tgdl_monitor_main_send):
+            return None
+        terminal = self.disconnected
+        if not terminal.done():
+            terminal.cancel()  # Only cancel Telethon's shield.
+            return None
+        if (terminal.cancelled() or terminal.exception() is not failure
+                or (self._tgdl_monitor_terminal is not None and self._tgdl_monitor_terminal() is terminal)):
+            return None
+        self._tgdl_monitor_terminal = ref(terminal)
+        self._tgdl_monitor_recovery = asyncio.create_task(self._recover_monitor_transport(
+            sender, session, key, key.key_id, user_id, terminal, self._proxy,
+            (session.dc_id, session.server_address, session.port), current, log, on_restored,
+        ))
+        return self._tgdl_monitor_recovery
+
+    async def _recover_monitor_transport(
+        self, sender, session, key, key_id, user_id, terminal, proxy, endpoint, current, log, on_restored,
+    ):
+        # Pin this owner's existing credentials, not settings re-read from a
+        # different account or an auth flow. Keep only the key's identity and
+        # key id; never log the session, key, proxy or user id.
+        loop = asyncio.get_running_loop()
+
+        def same_session():
+            return self._sender is sender and self.session is session
+
+        def permitted():
+            return (current() and not self._tgdl_monitor_recovery_disabled and same_session()
+                    and self._self_id == user_id and self._authorized is not False
+                    and session.auth_key is key and sender.auth_key is key and key.key_id == key_id
+                    and self._proxy is proxy and (session.dc_id, session.server_address, session.port) == endpoint
+                    and sender.send is self._tgdl_monitor_main_send and not self._message_box.is_empty())
+
+        def at_terminal(expected):
+            if (self.is_connected() or sender._connection is not None
+                    or (sender._reconnect_task is not None and not sender._reconnect_task.done())):
+                return False
+            signal = self.disconnected
+            if signal is expected and signal.done() and not signal.cancelled():
+                return True
+            if not signal.done():
+                signal.cancel()
+            return False
+
+        def available():
+            now = loop.time()
+            attempts = self._tgdl_monitor_retry_times
+            while attempts and now - attempts[0] >= _MONITOR_RECONNECT_WINDOW:
+                attempts.popleft()
+            return len(attempts) < len(_MONITOR_RECONNECT_DELAYS)
+
+        def check_server_wait():
+            due = max(self._tgdl_monitor_recovery_due, *(
+                self._flood_waited_requests.get(constructor_id, 0.0)
+                for constructor_id in _MONITOR_CONTROL_RPC_IDS
+            ))
+            if due > time.time():
+                raise _MonitorRecoveryDeferred
+
+        async def cleanup(expected=None):
+            if not same_session() or (expected is not None and not (permitted() and at_terminal(expected))):
+                return
+            wire = sender._connection
+            # Telethon's Connection.disconnect is a no-op before _connected.
+            # A cancelled connect may already have published a StreamWriter.
+            if wire is not None and not wire._connected and wire._writer is not None:
+                wire._writer.close()
+            await self._disconnect()  # main transport, update/keepalive; preserve session/media DCs
+            if not same_session() or (expected is not None and not (permitted() and at_terminal(expected))):
+                return
+            signal = self.disconnected
+            if signal.done():
+                if not signal.cancelled():
+                    signal.exception()
+            else:
+                signal.cancel()  # A shield, never the sender's underlying Future.
+            # Telethon 1.46 disconnects the loops and clears pending sent
+            # RPCs, but does not clear unsent MessagePacker entries. Do not
+            # transmit any old request (including manual actions) on a new
+            # application recovery transport.
+            queue = sender._send_queue._deque
+            while queue:
+                future = queue.popleft().future
+                if not future.done():
+                    future.set_exception(ConnectionError("Telegram 主连接已终止，请求尚未发出"))
+                    future.exception()  # Fire-and-forget acknowledgements may have no waiter.
+            sender._pending_ack.clear()
+            sender._last_acks.clear()
+            sender._ping = None
+            sender._state.reset()
+
+        async def cleanup_and_join(expected=None):
+            closing = asyncio.create_task(cleanup(expected))
+            interrupted = None
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError as exc:
+                    interrupted = exc
+            closing.result()  # Clean up before a replacement owner can proceed.
+            self._tgdl_monitor_connection_unverified = False
+            if interrupted is not None:
+                raise interrupted
+
+        def control_call_current():
+            if not permitted():
+                return False
+            check_server_wait()
+            return True
+
+        async def connect():
+            # The scheduling of wait_for itself yields. Check the owner once
+            # more before opening a socket and again at each control send.
+            if not permitted() or not at_terminal(terminal):
+                return False
+            self._tgdl_monitor_connect_task = asyncio.current_task()
+            self._tgdl_monitor_connect_current = control_call_current
+            try:
+                # The supervisor already holds our connect lock. Do not call
+                # our public wrapper and re-enter it.
+                await super(DiagnosticTelegramClient, self).connect()
+                if not permitted():
+                    return False
+                # The initial message box was already authorized. Check self
+                # with one unslept request; get_me's built-in retries/sleep
+                # could mask a server FloodWait as a connection timeout.
+                check_server_wait()
+                request = functions.users.GetUsersRequest([types.InputUserSelf()])
+                self._tgdl_monitor_identity_request = request
+                try:
+                    users = await sender.send(request)
+                except _MONITOR_FLOOD_ERRORS as exc:
+                    if not isinstance(exc, errors.SlowModeWaitError):
+                        due = time.time() + max(1, exc.seconds)
+                        self._flood_waited_requests[request.CONSTRUCTOR_ID] = max(
+                            self._flood_waited_requests.get(request.CONSTRUCTOR_ID, 0.0), due,
+                        )
+                    raise
+                if not permitted():
+                    return False
+                if (len(users) != 1 or not isinstance(users[0], types.User)
+                        or users[0].id != user_id):
+                    raise _MonitorConnectionUnverified
+                return True
+            finally:
+                self._tgdl_monitor_connect_task = None
+                self._tgdl_monitor_connect_current = None
+                self._tgdl_monitor_identity_request = None
+
+        if not permitted():
+            return
+        try:
+            check_server_wait()
+        except _MonitorRecoveryDeferred:
+            log("[实时监控] Telegram 要求继续等待，不自动恢复连接。")
+            return
+        if available():
+            log("[实时监控] Telegram 自动重连已结束，尝试恢复此账号的现有连接。")
+        for attempt, delay in enumerate(_MONITOR_RECONNECT_DELAYS, 1):
+            if not available():
+                break
+            await asyncio.sleep(delay * random.uniform(1.0, 1.2))
+            if self._tgdl_monitor_connect_lock.locked():
+                return  # A separate explicit connection owns this transport.
+            try:
+                async with self._tgdl_monitor_connect_lock:
+                    if not permitted() or not at_terminal(terminal) or not available():
+                        return
+                    check_server_wait()
+                    # The sender's terminal Future can settle before the
+                    # client's old update/keepalive tasks finish. Join before
+                    # connect can replace their handles.
+                    await cleanup_and_join(terminal)
+                    if not permitted() or not at_terminal(terminal):
+                        return
+                    check_server_wait()
+                    self._tgdl_monitor_retry_times.append(loop.time())
+                    self._tgdl_monitor_connection_unverified = True
+                    restored = False
+                    try:
+                        verified = await asyncio.wait_for(connect(), _MONITOR_RECONNECT_TIMEOUT)
+                        if verified and not sender._transport_connected():
+                            raise ConnectionError("Telegram transport ended during restoration")
+                        restored = verified and permitted()
+                    finally:
+                        if not restored:
+                            await cleanup_and_join()
+                            terminal = self.disconnected
+            except asyncio.CancelledError:
+                raise
+            except _MonitorRecoveryDeferred:
+                if permitted():
+                    log("[实时监控] Telegram 要求继续等待，不自动恢复连接。")
+                return
+            except _MONITOR_FLOOD_ERRORS as exc:
+                self._tgdl_monitor_recovery_due = max(
+                    self._tgdl_monitor_recovery_due, time.time() + max(1, exc.seconds),
+                )
+                if permitted():
+                    log(f"[实时监控] Telegram 要求等待 {max(1, exc.seconds)} 秒，已停止连接恢复。")
+                return
+            except Exception as exc:
+                if not permitted():
+                    return
+                if self._tgdl_monitor_connection_unverified or not _network_loss(exc):
+                    log(f"[实时监控] 连接恢复已停止（{type(exc).__name__}），请检查网络或登录状态。")
+                    return
+                log(f"[实时监控] 第 {attempt} 次连接恢复失败（{type(exc).__name__}）。")
+                continue
+            if restored:
+                self._tgdl_monitor_connection_unverified = False
+                log("[实时监控] Telegram 连接已恢复，正在重新校验监听频道。")
+                # Re-arm the terminal observer synchronously. A second loss
+                # before the supervisor's next tick is still a real episode.
+                on_restored()
+            return
+        if permitted():
+            log("[实时监控] 连接恢复次数已用完，请检查网络后重新启动下载器。")
 
     def add_reconnect_callback(self, callback) -> None:
         """Subscribe to successful reconnects of the main Telegram transport."""
@@ -143,6 +493,13 @@ class DiagnosticTelegramClient(TelegramClient):
         send_original = sender.send
 
         def observing_send(request, ordered=False):
+            if (getattr(self, "_tgdl_monitor_connection_unverified", False)
+                    and sender is getattr(self, "_sender", None)
+                    and not self._tgdl_monitor_control_call(request)):
+                # is_connected flips before the replacement handshake has
+                # finished. Reject application RPCs on that main connection;
+                # an already authorized exported media connection is separate.
+                raise ConnectionError("Telegram 主连接尚未确认")
             result = send_original(request, ordered=ordered)
             requests = list(request) if isinstance(request, (tuple, list)) else [request]
             futures = result if isinstance(result, list) else [result]
@@ -308,7 +665,7 @@ def validate_login_phone(raw: str) -> str:
     """Validate before Telethon retries an invalid callable phone forever."""
     digits = parse_phone(raw)
     if not digits or not digits.isascii() or not digits.isdigit():
-        raise TGDLInputError("手机号格式无效，请使用带国际区号的号码，例如 +8613800138000。")
+        raise TGDLInputError("手机号格式无效，请输入加号、国家或地区代码和手机号。")
     return "+" + digits
 
 

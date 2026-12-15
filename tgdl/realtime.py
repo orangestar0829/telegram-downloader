@@ -153,7 +153,8 @@ class RealtimeMonitor:
                  is_current: Callable[[dict], bool] | None = None,
                  on_queued: Callable[[], None] | None = None,
                  on_push: Callable | None = None,
-                 write_guard=None, accepting: Callable[[], bool] | None = None) -> None:
+                 write_guard=None, accepting: Callable[[], bool] | None = None,
+                 on_terminal_disconnect: Callable[[Exception], bool] | None = None) -> None:
         self.client = client
         self.history = history
         self.account_id = account_id
@@ -161,6 +162,7 @@ class RealtimeMonitor:
         self.is_active = is_active or (lambda: True)
         self.on_queued = on_queued
         self.on_push = on_push
+        self.on_terminal_disconnect = on_terminal_disconnect
         self.write_guard = write_guard
         self.accepting = accepting or (lambda: True)
         self.is_current = is_current or (lambda item: True)
@@ -171,6 +173,7 @@ class RealtimeMonitor:
         self._draining = False
         self._disconnected = False
         self._loss_task: asyncio.Task | None = None
+        self._disconnect_signal = None
         self._handler = self._on_message
         self._reconnect_handler = self._on_reconnect
 
@@ -188,9 +191,13 @@ class RealtimeMonitor:
         if reconnect is not None:
             reconnect(self._reconnect_handler)
         self._registered = True
-        disconnected = getattr(self.client, "disconnected", None)
-        if disconnected is not None:
-            self._loss_task = self._track(self._watch_disconnect(disconnected))
+        owned_signal = getattr(self.client, "monitor_disconnect_signal", None)
+        if owned_signal is not None:
+            self._disconnect_signal = owned_signal()
+        elif (disconnected := getattr(self.client, "disconnected", None)) is not None:
+            self._disconnect_signal = asyncio.shield(disconnected)
+        if self._disconnect_signal is not None:
+            self._loss_task = self._track(self._watch_disconnect(self._disconnect_signal))
 
     def _track(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -199,12 +206,13 @@ class RealtimeMonitor:
         return task
 
     async def _watch_disconnect(self, disconnected) -> None:
+        failure = None
         try:
-            await asyncio.shield(disconnected)
+            await disconnected
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass  # Terminal transport error; do not reconnect a shared session here.
+        except Exception as exc:
+            failure = exc
         if self._registered and self.is_active():
             self._disconnected = True
             for sub in self._peers.values():
@@ -213,6 +221,11 @@ class RealtimeMonitor:
                     sub.task.cancel()
                 if sub.flush_task is not None:
                     sub.flush_task.cancel()
+            # Only the current account owner, not a channel or transfer,
+            # may start a same-session recovery after Telethon is finished.
+            if (failure is not None and self.on_terminal_disconnect is not None
+                    and self.on_terminal_disconnect(failure)):
+                return
             self.log("[实时监控] Telegram 连接已断开，请重新启动下载器，并启动该账号监控。")
 
     def _unregister(self) -> None:
@@ -226,17 +239,24 @@ class RealtimeMonitor:
         if self._loss_task is not None:
             self._loss_task.cancel()
             self._loss_task = None
+        signal, self._disconnect_signal = self._disconnect_signal, None
+        if signal is not None and not signal.cancelled():
+            if signal.done():
+                signal.exception()  # Retrieve an error even if the watcher did not run.
+            else:
+                signal.cancel()  # The sender's shared original is shielded.
 
     def update(self, items: Iterable[dict]) -> None:
         if self._closed:
             return
         wanted: dict[int, tuple[_Config, dict]] = {}
-        if self._disconnected and self.client.is_connected():
+        unverified = getattr(self.client, "monitor_recovery_unverified", lambda: False)()
+        if self._disconnected and not unverified and self.client.is_connected():
             # A shared owner has explicitly reconnected the same client.
             # Re-subscribe against the current transport and durable cursor.
             self._unregister()
             self._disconnected = False
-        if self.is_active() and not self._disconnected:
+        if self.is_active() and not self._disconnected and not unverified:
             for item in items:
                 peer = item.get("peer_id")
                 if (not isinstance(peer, int) or peer <= 0 or not item.get("enabled", True)

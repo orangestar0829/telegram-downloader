@@ -4612,6 +4612,7 @@ class _App(LinkDownloadUI):
                 # this settings read or the subsequent login/restore.
                 with self._default_settings_lock:
                     self._pending_default_paths = None
+                    network_revision = getattr(self, "_default_network_revision", None)
                 if authenticate is None:
                     try:
                         saved = self._saved_session_file(DEFAULT_ACCOUNT).stat()
@@ -4654,7 +4655,10 @@ class _App(LinkDownloadUI):
                         settings = replace(settings, download_dir=directory, temp_download_dir=staging)
                     self.settings = settings
                     self._pending_default_paths = None
-                self.client = client
+                    self.client = client
+                    settings_changed = network_revision is not getattr(self, "_default_network_revision", None)
+                if settings_changed and callable(disable := getattr(client, "disable_monitor_recovery", None)):
+                    disable()
             finally:
                 self._client_starting_task = None
                 self._client_starting_cleanup = False
@@ -4668,7 +4672,7 @@ class _App(LinkDownloadUI):
 
     async def client_start(self, client, settings):
         async def ask_phone() -> str:
-            return validate_login_phone(await self._ask("手机号(带国际区号,如 +8613800138000):"))
+            return validate_login_phone(await self._ask("请输入带国际区号的手机号："))
 
         await client.start(
             phone=validate_login_phone(settings.phone) if settings.phone else ask_phone,
@@ -4687,12 +4691,30 @@ class _App(LinkDownloadUI):
             self.messagebox.showwarning("缺少信息", "请先填写 api_id 和 api_hash。")
             return
         path = self._account_registry.env_path("default")
-        update_env({"api_id": api_id, "api_hash": api_hash}, path, partial=True)
+        edits = {"api_id": api_id, "api_hash": api_hash}
+        current = read_env_values(path)
+        update_env(edits, path, partial=True)
+        self._invalidate_monitor_transport(DEFAULT_ACCOUNT, {key for key in edits if edits[key] != current[key]})
         self.creds_available = True
         if getattr(self, "_setup_frame", None) is not None:
             self._setup_frame.destroy()
             self._setup_frame = None
         self._log("已保存凭据。现在点「Telegram 登录」。\n")
+
+    def _invalidate_monitor_transport(self, account_id: str, edits) -> None:
+        if not {"api_id", "api_hash", "phone", "proxy_host", "proxy_port",
+                "proxy_username", "proxy_password"}.intersection(edits):
+            return
+        if account_id == DEFAULT_ACCOUNT:
+            with self._default_settings_lock:
+                self._default_network_revision = object()
+                client = self.client
+            if disable := getattr(client, "disable_monitor_recovery", None):
+                disable()
+        else:
+            runtime = self._extra_runtimes.get(account_id)
+            if invalidate := getattr(runtime, "invalidate_monitor_transport", None):
+                invalidate()
 
     def _saved_session_file(self, account_id: str) -> Path:
         # AccountRegistry provides a stem; Telethon's SQLite backend appends .session.
@@ -5214,6 +5236,7 @@ class _App(LinkDownloadUI):
                     if host and not 1 <= int(port or "1080") <= 65535:
                         raise ValueError("SOCKS5 端口必须在 1-65535 之间。")
                     update_env(edits, path, partial=True)
+                    self._invalidate_monitor_transport(settings_account_id, edits)
                 if new_remark != account.name:
                     self._save_account_remark(settings_account_id, new_remark)
             except (ValueError, OSError) as exc:

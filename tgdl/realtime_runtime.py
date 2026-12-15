@@ -797,14 +797,24 @@ async def recover_claimed(history, account, peer, mid, *, token):
 
 
 async def supervise(*, account_id, slots, ready, get_client, active, finished,
-                    path, log, generation=lambda: None, draining=lambda: False):
+                    path, log, generation=lambda: None, draining=lambda: False,
+                    recovery_allowed=lambda: True):
     # This interval checks only local lifecycle/config; no Telegram polling.
     from tgdl.realtime import RealtimeMonitor
 
-    service = history = client = previous_generation = None
+    service = history = client = previous_generation = recovery = None
+
+    async def stop_recovery():
+        nonlocal recovery
+        if recovery is not None:
+            if not recovery.done():
+                recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+            recovery = None
 
     async def close():
         nonlocal service, history
+        await stop_recovery()
         ready.service = None
         ready.fresh.clear()
         ready.recent.clear()
@@ -827,6 +837,10 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                 if (service is not None and ((not rows and not keep_draining) or current_client is not client
                                              or current_generation is not previous_generation)):
                     await close()
+                if recovery is not None and (
+                    recovery.done() or not rows or not recovery_allowed()
+                ):
+                    await stop_recovery()
                 if service is not None and keep_draining:
                     service.drain()
                 if rows and current_client is not None:
@@ -838,9 +852,32 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                             return ((active() or draining()) and generation() is owner_generation and
                                     get_client() is owner_client and slots.matches(account_id, item))
 
+                        def terminal(failure, owner_generation=current_generation, owner_client=client):
+                            nonlocal recovery
+                            owner_service = service
+
+                            def owns_recovery():
+                                return (not finished() and active() and recovery_allowed()
+                                        and service is owner_service and generation() is owner_generation
+                                        and get_client() is owner_client and bool(slots.streams(account_id)))
+
+                            def rehook():
+                                if owns_recovery():
+                                    owner_service.update(slots.streams(account_id))
+
+                            if recovery is not None and recovery.done():
+                                if not recovery.cancelled():
+                                    recovery.exception()
+                                recovery = None
+                            begin = getattr(owner_client, "begin_monitor_recovery", None)
+                            if begin is not None and recovery is None:
+                                recovery = begin(failure, owns_recovery, log, rehook)
+                            return recovery is not None
+
                         service = RealtimeMonitor(client, history, account_id, log=log,
                                                   is_current=current, on_queued=ready.queued.set,
                                                   on_push=ready.push, accepting=active,
+                                                  on_terminal_disconnect=terminal,
                                                   write_guard=slots.realtime_write_guard)
                         ready.service = service
                     service.update(rows)  # idempotent; also detects manual reconnect of this client
