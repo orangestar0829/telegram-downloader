@@ -144,6 +144,7 @@ class PushReceipt:
     """Each delivery has its own arrival time but can share an outstanding write."""
     received: float
     committed: asyncio.Event | None  # None: only an existing durable claim may consume this.
+    first_ready_push: bool = False
 
 
 @dataclass(eq=False)
@@ -500,7 +501,9 @@ class RealtimeMonitor:
             if sub.cursor is None or sub.highest_event > sub.cursor:
                 sub.change.set()
 
-    def _offer_push(self, sub, mid, media, message, received):
+    def _offer_push(self, sub, mid, media, message, received, *, live_event=False):
+        first_ready = (live_event and sub.ready and mid > sub.cursor
+                       and mid not in sub.offered and mid not in sub.push_committed)
         if mid <= sub.cursor:
             # Never recreate old work or cross the original enrollment boundary.
             # Only a successful ledger claim may use this replacement message.
@@ -515,7 +518,7 @@ class RealtimeMonitor:
         sub.offered[mid] = sub.generation
         if len(sub.offered) > _MAX_PUSH_BUFFER:
             sub.offered.pop(next(iter(sub.offered)))
-        receipt = PushReceipt(received, committed)
+        receipt = PushReceipt(received, committed, first_ready)
         self.on_push(sub.item, self._pending(sub, mid, media), message,
                      sub.entity, sub.generation, receipt)
 
@@ -558,7 +561,7 @@ class RealtimeMonitor:
                         if len(sub.deferred) > MAX_FRESH_PUSHES:
                             sub.deferred.pop(next(iter(sub.deferred)))
                     else:
-                        self._offer_push(sub, message_id, media, message, received)
+                        self._offer_push(sub, message_id, media, message, received, live_event=True)
             except Exception as exc:
                 # Do not mark a post as handled if classification failed.
                 # It is still recoverable from the last durable cursor.
@@ -747,6 +750,20 @@ class RealtimeMonitor:
                 and (connection is not None or not hasattr(sender, "_connection"))
                 and getattr(connection, "_connected", True)
                 and not any(task is None or (hasattr(task, "done") and task.done()) for task in loops))
+
+    def retained_transport(self):
+        # The old generation may still look valid until Telethon's callback.
+        # Also pin the verified wire and both transport loop identities.
+        if not self._quiet_connected() or getattr(self.client, "_authorized", None) is False:
+            return None
+        session = getattr(self.client, "session", None)
+        sender = getattr(self.client, "_sender", None)
+        wire = tuple(getattr(sender, name, None) for name in (
+            "_connection", "_send_loop_handle", "_recv_loop_handle",
+        ))
+        if session is None or sender is None or any(handle is None for handle in wire):
+            return None
+        return self.client, session, sender, *wire
 
     def _quiet_blocked(self) -> bool:
         waits = getattr(self.client, "_flood_waited_requests", {})

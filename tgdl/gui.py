@@ -2317,7 +2317,9 @@ class _App(LinkDownloadUI):
                         if is_comment:
                             entity, message = await resolve_comment()
                         elif realtime:
-                            admission = ClaimedPushAdmission(ready_dispatch)
+                            admission = ClaimedPushAdmission.for_claim(
+                                ready_dispatch, history.path, "default", key, claim_token,
+                            )
                             entity, message = await resolve_realtime_message(
                                 self.client, item, job, ready_dispatch, slots, "default",
                                 admission=admission,
@@ -2345,9 +2347,10 @@ class _App(LinkDownloadUI):
                             return
                         if preview_policy.skips(message):
                             raise preview_policy.PreviewFiltered
-                        history.record_readable_message(
-                            "default", job.peer_id, job.message_id, token=claim_token,
-                        )
+                        if admission is None or not admission.used_retained:
+                            history.record_readable_message(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                            )
                         # A real message may have been edited since it was queued.
                         kind = (_downloader.classify_message(message)
                                 if isinstance(message, _downloader.Message)

@@ -387,7 +387,9 @@ class AccountMonitorRuntime:
             if is_comment:
                 entity, message = await resolve_comment()
             elif realtime:
-                admission = ClaimedPushAdmission(self._realtime_ready)
+                admission = ClaimedPushAdmission.for_claim(
+                    self._realtime_ready, history.path, self.account.id, (peer, mid), claim_token,
+                )
                 entity, message = await resolve_realtime_message(
                     self.client, item, job, self._realtime_ready, self._slots, self.account.id,
                     admission=admission,
@@ -414,7 +416,8 @@ class AccountMonitorRuntime:
                 return
             if preview_policy.skips(message):
                 raise preview_policy.PreviewFiltered
-            history.record_readable_message(self.account.id, peer, mid, token=claim_token)
+            if admission is None or not admission.used_retained:
+                history.record_readable_message(self.account.id, peer, mid, token=claim_token)
             kind = classify_message(message)
             enabled_kinds = {value.strip() for value in item.get("types", "photo,video").split(",")
                              if value.strip()}

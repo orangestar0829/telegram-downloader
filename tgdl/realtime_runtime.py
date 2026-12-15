@@ -10,6 +10,8 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, nullcontext
+from collections.abc import Callable
+from copy import copy
 from weakref import WeakValueDictionary
 from pathlib import Path
 from dataclasses import dataclass, field, replace
@@ -24,6 +26,75 @@ from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred
 from tgdl.realtime import FRESH_PUSH_SECONDS, MAX_FRESH_PUSHES, PushReceipt
 
 
+QUEUED_PUSH_SECONDS = 300.0  # From the original first live receipt, not from claim.
+_QUEUED_PROOF_TIMEOUT = 0.15
+
+
+def _retained_dc(client):
+    from telethon.tl.functions.upload import GetFileRequest
+
+    dc = getattr(getattr(client, "session", None), "dc_id", None)
+    waits = getattr(client, "_flood_waited_requests", None)
+    if (type(dc) is not int or dc <= 0 or not isinstance(waits, dict)
+            or GetFileRequest.CONSTRUCTOR_ID in waits):
+        return None
+    return dc
+
+
+def _queued_media(message, dc):
+    """Copy only full remote media metadata, without caption, entities or thumbnails."""
+    from telethon.tl.types import (
+        Document, DocumentAttributeAudio, Message, MessageMediaDocument, MessageMediaPhoto, Photo,
+        PhotoSize, PhotoSizeProgressive, VideoSize,
+    )
+
+    from tgdl.downloader import _media_variant, _selected_photo_size
+
+    if (not isinstance(message, Message) or getattr(message, "noforwards", False)
+            or getattr(message, "ttl_period", None) is not None):
+        return None
+    media = message.media
+    if getattr(media, "ttl_seconds", None) is not None:
+        return None
+    raw = getattr(media, "document", None) or getattr(media, "photo", None)
+    # In 1.46 iter_download(Document) resolves Document.dc_id; the direct
+    # Input*Location uses the main sender. Accept only a matching known DC.
+    # This excludes an await for an exported sender before the first request.
+    if getattr(raw, "dc_id", None) != dc:
+        return None
+    if isinstance(media, MessageMediaDocument) and isinstance(media.document, Document):
+        if getattr(media, "alt_documents", None) or getattr(media, "video_cover", None):
+            return None
+        document = copy(media.document)
+        document.thumbs = document.video_thumbs = None
+        document.attributes = []
+        for attr in raw.attributes:
+            if isinstance(attr, DocumentAttributeAudio) and attr.waveform is not None:
+                attr = copy(attr)
+                attr.waveform = None
+            document.attributes.append(attr)
+        media = MessageMediaDocument(document=document)
+    elif isinstance(media, MessageMediaPhoto) and isinstance(media.photo, Photo):
+        try:
+            original = _selected_photo_size(media.photo)
+            if not isinstance(original, (PhotoSize, PhotoSizeProgressive, VideoSize)):
+                return None  # Inline media is not retained after the fast window.
+            photo = copy(media.photo)
+            photo.sizes = [size for size in photo.sizes if isinstance(size, (PhotoSize, PhotoSizeProgressive))]
+            photo.video_sizes = [size for size in photo.video_sizes or () if isinstance(size, VideoSize)]
+            if _selected_photo_size(photo) is not original:
+                return None
+        except (AttributeError, TypeError, ValueError):
+            return None  # An unknown variant doesn't alter existing push handling.
+        media = MessageMediaPhoto(photo=photo)
+    else:
+        return None
+    compact = Message(id=message.id, peer_id=message.peer_id, date=message.date, message="", media=media)
+    # The native direct path must use StreamWriter, not open a path before GetFile.
+    size, suffix = _media_variant(compact)
+    return compact if size is not None and suffix is not None else None
+
+
 @dataclass(frozen=True)
 class FreshPush:
     item: dict
@@ -36,11 +107,15 @@ class FreshPush:
     service: object | None = None
     context: object | None = None
     selected: bool = False
+    retained_message: object | None = None
+    retained_wire: tuple[object, ...] | None = field(default=None, repr=False)
+    retained_dc: int | None = None
 
-    def for_transfer(self):
+    def for_transfer(self, *, retained=False):
         # Only this task-local copy can outlive the selection window. Keep
         # the receipt time and channel binding; neither is renewed by staging.
-        return replace(self, selected=True)
+        return replace(self, selected=True, retained_message=None,
+                       message=self.retained_message if retained else self.message)
 
 
 class RealtimeLookupInvalidated(Exception):
@@ -67,7 +142,9 @@ class RealtimeDispatch:
 
     def push(self, item, job, message, entity, generation, durable):
         key = job.peer_id, job.message_id
+        first_ready = False
         if isinstance(durable, PushReceipt):
+            first_ready = durable.first_ready_push
             received, durable = durable.received, durable.committed
         else:
             received = time.monotonic()
@@ -80,8 +157,19 @@ class RealtimeDispatch:
         self.recent[key] = context, generation, received
         while len(self.recent) > 256:
             self.recent.pop(next(iter(self.recent)))
+        wire = dc = None
+        if first_ready and durable is not None and previous is None and key not in self.fresh:
+            transport = getattr(self.service, "retained_transport", None)
+            dc = _retained_dc(getattr(self.service, "client", None))
+            wire = transport() if transport is not None and dc is not None else None
+        try:
+            retained = _queued_media(message, dc) if wire is not None else None
+        except (AttributeError, IndexError, TypeError, ValueError):
+            retained = None  # The optional hint must not change fast-path admission.
         self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation,
-                                    received, durable, self.service, context)
+                                    received, durable, self.service, context,
+                                    retained_message=retained, retained_wire=wire if retained is not None else None,
+                                    retained_dc=dc if retained is not None else None)
         while len(self.fresh) > MAX_FRESH_PUSHES:
             self.fresh.pop(next(iter(self.fresh)))
         waiter = self.lookups.get(key)
@@ -95,12 +183,35 @@ class RealtimeDispatch:
                 and self.lookup_context(push.job.peer_id) is push.context
                 and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
 
+    def retained_binding(self, push):
+        if (push.retained_wire is None or push.retained_dc is None or self.service is not push.service
+                or self.lookup_context(push.job.peer_id) is not push.context
+                or any(getattr(push.entity, flag, False) for flag in ("left", "min", "noforwards"))
+                or _retained_dc(self.service.client) != push.retained_dc
+                or not self.service.valid_push(push.job.peer_id, push.generation, push.entity)):
+            return False
+        wire = self.service.retained_transport()
+        return wire is not None and all(a is b for a, b in zip(wire, push.retained_wire))
+
     def current_push(self, key):
         push = self.fresh.get(key)
         if push is not None and not self.valid(push):
-            del self.fresh[key]
+            if (push.retained_message is None or time.monotonic() - push.received > QUEUED_PUSH_SECONDS
+                    or not self.retained_binding(push)):
+                del self.fresh[key]
+            elif push.message is not push.retained_message:
+                # Same 64 slots. Drop the raw message as it leaves the fast lane.
+                self.fresh[key] = replace(push, message=push.retained_message)
             return None
         return push
+
+    def retained_push(self, key):
+        push = self.fresh.get(key)
+        if (push is not None and push.retained_message is not None and push.durable.is_set()
+                and FRESH_PUSH_SECONDS < time.monotonic() - push.received <= QUEUED_PUSH_SECONDS
+                and self.retained_binding(push)):
+            return push
+        return None
 
     def candidates(self):
         waiting = [push for key in tuple(self.fresh)
@@ -609,14 +720,40 @@ def start_fresh(ready, slots, account, workers, active, burst=None, defer_race=F
     return None
 
 
+@dataclass(frozen=True)
+class _QueuedClaim:
+    path: Path
+    account: str
+    key: tuple[int, int]
+    token: str = field(repr=False)
+
+
 @dataclass
 class ClaimedPushAdmission:
     """A locally substituted message must survive staging until the first RPC."""
     ready: RealtimeDispatch
     push: FreshPush | None = None
+    claim: _QueuedClaim | None = field(default=None, repr=False)
+    _retained_current: Callable[[], bool] | None = field(default=None, repr=False)
+
+    @classmethod
+    def for_claim(cls, ready, path, account, key, token):
+        return cls(ready, claim=_QueuedClaim(path, account, key, token))
+
+    @property
+    def used_retained(self):
+        return self._retained_current is not None
+
+    def current(self) -> bool:
+        if self.push is None:
+            return True
+        if self._retained_current is not None:
+            return (time.monotonic() - self.push.received <= QUEUED_PUSH_SECONDS
+                    and self._retained_current() and self.ready.retained_binding(self.push))
+        return self.ready.valid(self.push)
 
     def __call__(self) -> bool:
-        if self.push is not None and not self.ready.valid(self.push):
+        if not self.current():
             return False
         self.push = None  # An already-started file can drain normally.
         return True
@@ -655,6 +792,32 @@ async def resolve_realtime_message(client, item, job, ready, slots, account, *, 
     push = ready.current_push(key)
     if push is not None:
         return use_push(push)
+
+    claim = admission.claim if isinstance(admission, ClaimedPushAdmission) else None
+    if (claim is not None and claim.token and claim.account == account and claim.key == key
+            and admission.ready is ready and getattr(service, "account_id", None) == account
+            and getattr(service, "client", None) is client
+            and getattr(getattr(service, "history", None), "path", None) == claim.path
+            and (aged := ready.retained_push(key)) is not None):
+        def eligible():
+            return current() and slots.file_tasks.permits(key)
+
+        try:
+            allowed = await asyncio.wait_for(read_ledger(
+                DownloadHistory.retained_realtime_claim, claim.path, account, *key, claim.token,
+            ), _QUEUED_PROOF_TIMEOUT)
+        except (OSError, sqlite3.Error, asyncio.TimeoutError):
+            allowed = False  # Optional cache unavailable, not a Telegram miss.
+        if not eligible() or allowed is None or not ready.retained_binding(aged):
+            raise RealtimeLookupInvalidated
+        if allowed and ready.retained_push(key) is aged:
+            admission._retained_current = eligible
+            admission.push = aged.for_transfer(retained=True)
+            del ready.fresh[key]
+            return aged.entity, admission.push.message
+        push = ready.current_push(key)
+        if push is not None:
+            return use_push(push)
 
     arrived = ready.lookups[key] = asyncio.get_running_loop().create_future()
     request = asyncio.create_task(lookup())

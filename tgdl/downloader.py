@@ -1340,12 +1340,16 @@ async def _download_one(
         nonlocal transfer_started
         if transfer_started:
             return
-        if realtime_begin is not None and not realtime_begin():
+        retained = getattr(realtime_begin, "used_retained", False)
+        if realtime_begin is not None and not (realtime_begin.current() if retained else realtime_begin()):
             raise DownloadLeaseLost("Real-time subscription changed before the first media request")
         if has_claim:
             assert history is not None and peer_id is not None and account_id and claim_token
-            if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
+            guard = {"current": realtime_begin.current} if retained else {}
+            if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token, **guard):
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
+        if retained and not realtime_begin():
+            raise DownloadLeaseLost("Retained push changed while admitting the media lease")
         transfer_started = True
 
     def begin_transport() -> None:
@@ -1397,6 +1401,12 @@ async def _download_one(
     if skip_existing and expected_size is not None and expected_suffix is not None:
         existing = await read_disk(_existing_media, dest_dir, base, expected_suffix, expected_size)
         if existing is not None:
+            if getattr(realtime_begin, "used_retained", False):
+                from tgdl.realtime_runtime import RealtimeLookupInvalidated
+
+                # A historical hint is not enough to adopt a local file.
+                # The next normal read may still reuse it as usual.
+                raise RealtimeLookupInvalidated
             if has_claim:
                 # Recheck before the short SQLite commit, never under its lock.
                 if await adopt_existing(existing, expected_size) is not None:
@@ -1901,6 +1911,19 @@ async def _download_with_retry(
             ):
                 report("失败")
                 raise
+            if getattr(realtime_begin, "used_retained", False):
+                from tgdl.realtime_runtime import RealtimeLookupInvalidated
+
+                if isinstance(exc, RealtimeLookupInvalidated):
+                    raise  # Preserve a neutral requeue raised before media admission.
+                if isinstance(exc, (
+                    FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+                    FilerefUpgradeNeededError,
+                )):
+                    # The old receipt is already consumed. Do not retry it or
+                    # charge a cooldown; the durable queue will read normally.
+                    report("等待刷新引用", existing_only=True)
+                    raise RealtimeLookupInvalidated from None
             if refresh_message is not None and isinstance(exc, (
                 FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
                 FilerefUpgradeNeededError,

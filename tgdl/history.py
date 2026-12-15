@@ -1020,31 +1020,43 @@ class DownloadHistory:
             ).fetchone() is not None
 
     def begin_media_transfer(self, account_id: str, peer_id: int, message_id: int, *,
-                             token: str, now: float | None = None) -> bool:
+                             token: str, now: float | None = None,
+                             current: Callable[[], bool] | None = None) -> bool:
         """A lease becomes a transfer only after the worker has eligible metadata."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
-            if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
-                return False
-            # A push can time out while this worker is resolving the channel or
-            # reading the message. Recheck the live policy at the transfer boundary.
-            row = self._connection.execute(
-                """SELECT retry_after,fallback_until,fallback_from,fallback_token
-                   FROM media_timeout_retry WHERE peer_id=? AND message_id=?""",
-                (peer_id, message_id),
-            ).fetchone()
-            if row is not None:
-                retry_after, until, origin, spent = row
-                if retry_after is None:
+            if current is not None:
+                # The aged hint may not acquire alternate retry rights, even
+                # if one became available while this file was being staged.
+                # This branch only sets the normal transfer-start marker.
+                if (not current()
+                        or self._retained_claim_state(
+                            self._connection, account_id, peer_id, message_id, token,
+                        ) is not True
+                        or not current()):
                     return False
-                if retry_after > now and spent != token:
-                    if spent is not None or until <= now or origin == account_id:
+            else:
+                if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
+                    return False
+                # A push can time out while this worker is resolving the channel or
+                # reading the message. Recheck the live policy at the transfer boundary.
+                row = self._connection.execute(
+                    """SELECT retry_after,fallback_until,fallback_from,fallback_token
+                       FROM media_timeout_retry WHERE peer_id=? AND message_id=?""",
+                    (peer_id, message_id),
+                ).fetchone()
+                if row is not None:
+                    retry_after, until, origin, spent = row
+                    if retry_after is None:
                         return False
-                    self._connection.execute(
-                        "UPDATE media_timeout_retry SET fallback_token=? WHERE peer_id=? AND message_id=?",
-                        (token, peer_id, message_id),
-                    )
+                    if retry_after > now and spent != token:
+                        if spent is not None or until <= now or origin == account_id:
+                            return False
+                        self._connection.execute(
+                            "UPDATE media_timeout_retry SET fallback_token=? WHERE peer_id=? AND message_id=?",
+                            (token, peer_id, message_id),
+                        )
             self._connection.execute(
                 "UPDATE download_claims SET transfer_started=1 WHERE peer_id=? AND message_id=?",
                 (peer_id, message_id),
@@ -1599,6 +1611,38 @@ class DownloadHistory:
             if path is not None and self._commit_verified_intent(peer, mid, intent, path):
                 recovered.append((peer, mid))
         return recovered
+
+    @staticmethod
+    def retained_realtime_claim(path: Path, account: str, peer: int, mid: int, token: str) -> bool | None:
+        """Check an explicit lease and optional retention in one read-only snapshot."""
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0.025)) as db:
+            return DownloadHistory._retained_claim_state(db, account, peer, mid, token)
+
+    @staticmethod
+    def _retained_claim_state(db, account: str, peer: int, mid: int, token: str) -> bool | None:
+        now = time.time()
+        row = db.execute(
+            f"""SELECT c.expires_at, EXISTS (SELECT 1 FROM pending_media p
+               WHERE p.peer_id=c.peer_id AND p.message_id=c.message_id
+                 AND p.realtime=1 AND p.comment_only=0
+                 AND NOT EXISTS (SELECT 1 FROM downloaded_media d
+                     WHERE d.peer_id=c.peer_id AND d.message_id=c.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM account_attempt_backoff b
+                     WHERE b.account_id=c.account_id AND b.peer_id=c.peer_id
+                       AND b.message_id=c.message_id AND b.retry_after>?)
+                 AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
+                     WHERE u.account_id=c.account_id AND u.peer_id=c.peer_id AND u.message_id=c.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
+                     WHERE r.peer_id=c.peer_id AND r.message_id=c.message_id)
+                 {_MONITOR_NOT_HELD.format(peer="c.peer_id", message="c.message_id")}
+                 {_SERVER_DEFERRAL_NOT_HELD.format(peer="c.peer_id", message="c.message_id")})
+               FROM download_claims c
+               WHERE c.account_id=? AND c.peer_id=? AND c.message_id=?
+                 AND c.claim_token=? AND c.expires_at>?""",
+            (now, account, peer, mid, token, now),
+        ).fetchone()
+        return bool(row[1]) if row is not None and row[0] > time.time() else None
 
     @staticmethod
     def realtime_push_admission(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None, int]:
