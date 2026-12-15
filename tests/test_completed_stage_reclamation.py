@@ -92,6 +92,7 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
     async def run():
         msg = message()
         transport_started = asyncio.Event()
+        first_committed = asyncio.Event()
 
         class PausedClient(Client):
             async def download_media(self, *args, **kwargs):
@@ -118,13 +119,25 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
                         client,
                         msg, folder, BASE, skip_existing=False, stats=downloader.DownloadStats(),
                         history=ledger, peer_id=peer, account_id="a", claim_token=token,
+                        on_claim_committed=(first_committed.set
+                                            if mode == "unreserved" and peer == PEER else None),
                         temp_download_dir=temp_ssd_dir if peer == PEER else None,
                     )
 
             a = asyncio.create_task(save(PEER, first_dir))
             b = None
             try:
-                if uncommitted:
+                if mode == "unreserved":
+                    # A cold disk may take longer to publish than to start
+                    # cleanup. Observe the real commit before timing deletion;
+                    # do not wait for the transfer to finish or release its slot.
+                    try:
+                        await asyncio.wait_for(first_committed.wait(), 4)
+                    except asyncio.TimeoutError:
+                        print("first publication timed out:", "done:", a.done(),
+                              "saved:", ledger.contains(PEER, msg.id), "cleanup:", entered.is_set())
+                        raise
+                elif uncommitted:
                     await asyncio.wait_for(transport_started.wait(), 2)
                     a.cancel()
                 elif mode == "cancel-committed":
@@ -149,6 +162,10 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
                 assert result.read_bytes() == COMPLETE
                 assert ledger.contains(PEER + 1, msg.id)
                 assert removed.is_set() == holds_slot
+                if mode == "unreserved":
+                    assert a.done()
+                    first = a.result()
+                    assert first.parent == first_dir and first.read_bytes() == COMPLETE
                 if mode.startswith("cancel"):
                     assert a.cancelled()
                 if ssd:
@@ -163,6 +180,10 @@ def test_completed_claim_releases_slot_before_slow_stage_delete(tmp_path, monkey
                 if entered.is_set():
                     await wait(removed)
                 await wait_for_reclamation(staged_root)
+                if mode == "unreserved" and not first_committed.is_set() and not a.cancelled():
+                    # A failed save can enter cleanup before signalling a commit.
+                    # Don't let gather hide its error behind a timeout.
+                    a.result()
 
     asyncio.run(run())
 
