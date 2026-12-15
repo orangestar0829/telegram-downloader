@@ -191,9 +191,15 @@ def _can_observe(message, key):
 
 
 def _probe_blocked(client):
+    # The ID iterator for a joined channel uses this exact RPC. GetFile
+    # and other methods keep their own waits, enforced on their own paths.
+    from telethon.tl.functions.channels import GetMessagesRequest
+
     waits = getattr(client, "_flood_waited_requests", None)
-    return (not isinstance(waits, dict)
-            or any(type(due) not in (int, float) or not 0 <= due <= time.time() for due in waits.values()))
+    if not isinstance(waits, dict):
+        return True
+    due = waits.get(GetMessagesRequest.CONSTRUCTOR_ID, 0)
+    return type(due) not in (int, float) or not 0 <= due <= time.time()
 
 
 class RealtimeDispatch:
@@ -211,8 +217,9 @@ class RealtimeDispatch:
         # or credentials are copied into the ledger.
         self.receipts: dict[tuple[int, int], _LiveReceipt] = {}
         self.rechecks: dict[tuple[int, int], _PendingRecheck] = {}
-        self.next_recheck = 0.0
+        self.next_recheck = 0.0  # Only actual submissions spend this interval.
         self.recheck_reservation = None
+        self.recheck_reserved_until = 0.0
         # At most one claimed lookup per file on this account's event loop.
         self.lookups: dict[tuple[int, int], asyncio.Future] = {}
 
@@ -316,7 +323,7 @@ class RealtimeDispatch:
         now = time.monotonic()
         if (key in self.rechecks or len(self.rechecks) >= _MAX_RECHECKS
                 or not 0 <= now - receipt.received <= _RECEIPT_SECONDS
-                or not receipt.current(self, key[0], account, path) or _probe_blocked(self.service.client)):
+                or not receipt.current(self, key[0], account, path)):
             return False
         self.rechecks[key] = _PendingRecheck(receipt, now + PUSH_RECHECK_SECONDS, deadline)
         return True
@@ -326,7 +333,9 @@ class RealtimeDispatch:
             return {}
         self._prune_rechecks()
         now = time.monotonic()
-        if (not self.rechecks or now < self.next_recheck or _probe_blocked(self.service.client)):
+        if (not self.rechecks or now < self.next_recheck
+                or (self.recheck_reservation is not None and now < self.recheck_reserved_until)
+                or _probe_blocked(self.service.client)):
             return {}
         return {key[1]: pending.deadline for key, pending in self.rechecks.items()
                 if key[0] == peer and pending.token is None and now >= pending.due
@@ -921,7 +930,7 @@ def claim_monitor_job(history, ready, account, job, *, before_race):
     token = history.try_claim(account, *key, before_race=before_race, recheck_after=job.first_deadline)
     if token is not None:
         ready.rechecks[key].token = ready.recheck_reservation = token
-        ready.next_recheck = time.monotonic() + _RECHECK_INTERVAL
+        ready.recheck_reserved_until = time.monotonic() + _RECHECK_INTERVAL
     return token
 
 
@@ -952,14 +961,12 @@ async def _read_recheck(client, job, ready, slots, account, admission, current):
             or admission.ready is not ready or not claim.token or claim.token != pending.token
             or claim.account != account or claim.key != key):
         raise RealtimeLookupInvalidated
-    # Consume before any await. A cancelled, inconclusive or failed probe
-    # leaves the underlying hour intact and cannot be offered a second time.
-    del ready.rechecks[key]
     receipt = pending.receipt
 
     def eligible():
         return (current() and slots.file_tasks.permits(key) and ready.service.client is client
-                and receipt.current(ready, job.peer_id, account, claim.path) and not _probe_blocked(client)
+                and receipt.current(ready, job.peer_id, account, claim.path)
+                and time.time() < pending.deadline
                 and pending.due <= time.monotonic() <= pending.due + _RECEIPT_SECONDS)
 
     async def validate():
@@ -972,11 +979,21 @@ async def _read_recheck(client, job, ready, slots, account, admission, current):
         if not allowed or not eligible():
             raise RealtimeLookupInvalidated
 
+    def preflight():
+        # Recovery or proof can outlive a reservation. Never release a
+        # replacement, or reinsert a receipt pruned while we were waiting.
+        if (ready.rechecks.get(key) is not pending or pending.token != claim.token
+                or ready.recheck_reservation != claim.token or not eligible()):
+            raise RealtimeLookupInvalidated
+        if _probe_blocked(client):
+            # Both workers release this exact lease and slot without backoff.
+            # Keep the original due time and expiry; nothing was sent yet.
+            pending.token = None
+            raise RealtimeLookupInvalidated
+
     def begin():
-        # A slow local recovery can outlive its reservation. Space actual
-        # submissions, not just claims, and never spend a newer reservation.
-        if ready.recheck_reservation != claim.token or not eligible():
-            return False
+        preflight()
+        del ready.rechecks[key]  # Even a server FloodWait spends the one read.
         ready.recheck_reservation = None
         ready.next_recheck = time.monotonic() + _RECHECK_INTERVAL
         return True
@@ -986,13 +1003,21 @@ async def _read_recheck(client, job, ready, slots, account, admission, current):
         # this ID read. Do not re-resolve a username, retry, or change client settings.
         if isinstance(client, TelegramClient):
             reader = _TailHistory(client, begin)
+            preflight()  # Telethon can sleep or pop a short wait before sender.send.
             return await TelegramClient.get_messages(reader, receipt.entity, ids=job.message_id)
-        if not begin():
-            raise RealtimeLookupInvalidated
+        begin()
         return await client.get_messages(receipt.entity, ids=job.message_id)
 
-    await validate()
-    message = await asyncio.wait_for(read(), timeout=15)
+    try:
+        await validate()
+        message = await asyncio.wait_for(read(), timeout=15)
+    finally:
+        # Cancellation or an inconclusive proof leaves the ordinary hour
+        # intact. Only an unsent, deferred read gave back its exact token.
+        if ready.recheck_reservation == claim.token:
+            ready.recheck_reservation = None
+        if ready.rechecks.get(key) is pending and pending.token == claim.token:
+            del ready.rechecks[key]
     await validate()
     if message is None:
         admission.empty_recheck = pending.deadline
