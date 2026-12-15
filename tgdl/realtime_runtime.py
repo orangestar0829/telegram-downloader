@@ -21,6 +21,7 @@ from tgdl.disk_probe import (
     read_recovery_disk, read_ssd,
 )
 from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
+from tgdl.realtime import FRESH_PUSH_SECONDS, MAX_FRESH_PUSHES, PushReceipt
 
 
 @dataclass(frozen=True)
@@ -46,34 +47,46 @@ class RealtimeDispatch:
         self.queued = asyncio.Event()
         self.fresh: dict[tuple[int, int], FreshPush] = {}
         self.recent: dict[tuple[int, int], float] = {}
+        # At most one claimed lookup per file on this account's event loop.
+        self.lookups: dict[tuple[int, int], asyncio.Future] = {}
 
     def push(self, item, job, message, entity, generation, durable):
         key = job.peer_id, job.message_id
-        now = time.monotonic()
-        if now - self.recent.get(key, -float("inf")) <= 30:
+        received = durable.received if isinstance(durable, PushReceipt) else time.monotonic()
+        if received - self.recent.get(key, -float("inf")) <= FRESH_PUSH_SECONDS:
             return
         self.recent.pop(key, None)
-        self.recent[key] = now
+        self.recent[key] = received
         while len(self.recent) > 256:
             self.recent.pop(next(iter(self.recent)))
-        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, now, durable, self.service)
-        while len(self.fresh) > 64:
+        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, received, durable, self.service)
+        while len(self.fresh) > MAX_FRESH_PUSHES:
             self.fresh.pop(next(iter(self.fresh)))
+        waiter = self.lookups.get(key)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
         self.queued.set()
 
     def valid(self, push):
         return (self.service is not None and self.service is push.service
                 and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
 
+    def current_push(self, key):
+        push = self.fresh.get(key)
+        if push is not None and (time.monotonic() - push.received > FRESH_PUSH_SECONDS or not self.valid(push)):
+            del self.fresh[key]
+            return None
+        return push
+
     def candidates(self):
-        now = time.monotonic()
-        for key, push in tuple(self.fresh.items()):
-            if now - push.received > 30 or not self.valid(push):
-                self.fresh.pop(key, None)
-        return sorted(self.fresh.values(), key=lambda p: (p.job.kind != "photo", p.received))
+        waiting = [push for key in tuple(self.fresh) if (push := self.current_push(key)) is not None]
+        return sorted(waiting, key=lambda p: (p.job.kind != "photo", p.received))
 
     def __contains__(self, peer):
         return self.service is not None and peer in self.service.ready_peers
+
+    def task_done(self, _task):
+        self.queued.set()
 
     async def wait(self, delay):
         try:
@@ -510,22 +523,87 @@ async def record_push_backoff(path, account, job, cooldown, *, current=lambda: T
     await asyncio.to_thread(write)
 
 
-def start_fresh(ready, slots, account, workers, active):
-    """Reserve an existing base lane first, then a configured realtime-only lane."""
+def start_fresh(ready, slots, account, workers, active, burst=None):
+    """Cover distinct files first; spare live lanes can still race a sibling."""
     if not isinstance(ready, RealtimeDispatch):
         return None
     waiting = ready.candidates()
-    for extra in (False, True):
+    if not waiting:
+        return None
+    can_borrow = burst is not None and not burst.ordinary_turn and slots.available(account, workers)
+    borrow_peers = ready.service.ready_peers if can_borrow else ()
+    # Account loops run on different threads. Rank and reserve under the same
+    # short coordinator lock, without an await or a ledger read in between.
+    with slots.realtime_write_guard():
+        uncovered, racing = [], []
         for push in waiting:
             key = push.job.peer_id, push.job.message_id
-            if key in active:
-                continue
-            slot = slots.acquire(account, workers, key[0], file_key=key,
-                                 realtime_item=push.item, extra=extra)
-            if slot is not None:
-                ready.fresh.pop(key, None)
-                return key, slot, push
+            if key not in active:
+                group = uncovered if slots.file_available(key) else racing
+                group.append((key, push))
+        # Only idle ordinary permits may cover a new file. Keep preemption
+        # and the mandatory return turn in the existing burst policy.
+        for group, lane in (
+            (uncovered, "base"), (uncovered, "extra"), (uncovered, "borrow"),
+            (racing, "base"), (racing, "extra"),
+        ):
+            for key, push in group:
+                if lane == "borrow" and key[0] not in borrow_peers:
+                    continue
+                slot = slots.acquire(account, workers, key[0], file_key=key, realtime_item=push.item,
+                                     extra=lane == "extra", borrow=lane == "borrow")
+                if slot is not None:
+                    if lane == "borrow":
+                        burst.borrowed.add(key)
+                    del ready.fresh[key]
+                    return key, slot, push
     return None
+
+
+async def resolve_realtime_message(client, item, job, ready, slots, account):
+    """A claimed file can receive its own push while looking up a sibling's job."""
+    from tgdl.realtime import resolve_realtime_peer
+
+    key = job.peer_id, job.message_id
+
+    async def lookup():
+        entity = await resolve_realtime_peer(client, item["target"], expected_peer_id=job.peer_id)
+        return entity, await client.get_messages(entity, ids=job.message_id)
+
+    if not isinstance(ready, RealtimeDispatch) or ready.service is None:
+        return await lookup()
+
+    def take_push():
+        push = ready.current_push(key)
+        if push is not None and slots.matches(account, item):
+            del ready.fresh[key]
+            return push
+
+    push = take_push()
+    if push is not None:
+        return push.entity, push.message
+
+    arrived = ready.lookups[key] = asyncio.get_running_loop().create_future()
+    request = asyncio.create_task(lookup())
+    try:
+        await asyncio.wait((request, arrived), return_when=asyncio.FIRST_COMPLETED)
+        # Do not swallow a completed permission error or server wait. A real
+        # reread may also reflect an edit newer than the push.
+        if request.done():
+            entity, message = request.result()
+            push = take_push()
+            if push is None or getattr(message, "date", None) is not None:
+                return entity, message
+        else:
+            push = take_push()
+            if push is None:
+                return await request
+        return push.entity, push.message
+    finally:
+        del ready.lookups[key]
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
 
 
 @dataclass

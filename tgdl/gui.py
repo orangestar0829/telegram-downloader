@@ -73,7 +73,10 @@ from tgdl.monitor import (
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
+from tgdl.realtime_runtime import (
+    LocalPublicationRecovery, RealtimeDispatch, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
+)
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.tdln_backend import scheduled_session, session_key
@@ -2309,7 +2312,11 @@ class _App(LinkDownloadUI):
                             )
                         if is_comment:
                             entity, message = await resolve_comment()
-                        elif realtime or alternate:
+                        elif realtime:
+                            entity, message = await resolve_realtime_message(
+                                self.client, item, job, ready_dispatch, slots, "default",
+                            )
+                        elif alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
                                 self.client, target, expected_peer_id=job.peer_id,
@@ -2325,7 +2332,7 @@ class _App(LinkDownloadUI):
                             ))
                             print("[监控] 监控目标与队列记录不符，跳过旧任务并重新识别频道")
                             return
-                        if not is_comment:
+                        if not is_comment and not realtime:
                             message = await self.client.get_messages(entity, ids=job.message_id)
                         if getattr(message, "date", None) is None:
                             unreadable_reply = True
@@ -2437,6 +2444,8 @@ class _App(LinkDownloadUI):
                 active_slots[key] = slot
                 if realtime:
                     realtime_jobs.add(key)
+                    if isinstance(ready_dispatch, RealtimeDispatch):
+                        active[key].add_done_callback(ready_dispatch.task_done)
                     last_realtime_peer = job.peer_id
                     if borrow:
                         burst.borrowed.add(key)
@@ -2647,7 +2656,7 @@ class _App(LinkDownloadUI):
                 if scan_gate is not None:
                     scan_gate.publish(not ordinary_capacity or bool(recovering))
                 live = getattr(self, "_realtime_ready", None)
-                fresh = start_fresh(live, slots, "default", file_cap, active) if not stopping else None
+                fresh = start_fresh(live, slots, "default", file_cap, active, burst) if not stopping else None
                 if fresh is not None:
                     key, permit, push = fresh
                     pause = MonitorPause()
@@ -2658,6 +2667,8 @@ class _App(LinkDownloadUI):
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
                     slots.file_tasks.track(key, "default", active[key], unqueued_job=push.job)
+                    if isinstance(live, RealtimeDispatch):
+                        active[key].add_done_callback(live.task_done)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None

@@ -38,7 +38,10 @@ from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_mon
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
+from tgdl.realtime_runtime import (
+    LocalPublicationRecovery, RealtimeDispatch, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
+)
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
@@ -373,7 +376,11 @@ class AccountMonitorRuntime:
                 return (await resolve_comment())[1]
             if is_comment:
                 entity, message = await resolve_comment()
-            elif realtime or alternate:
+            elif realtime:
+                entity, message = await resolve_realtime_message(
+                    self.client, item, job, self._realtime_ready, self._slots, self.account.id,
+                )
+            elif alternate:
                 from tgdl.realtime import resolve_realtime_peer
                 entity = await resolve_realtime_peer(
                     self.client, target, expected_peer_id=peer,
@@ -388,7 +395,7 @@ class AccountMonitorRuntime:
                     self._next_at[target] = 0
                 self.log("[下载跳过] 监控目标已指向其他频道，重新扫描后再领取")
                 return
-            if not is_comment:
+            if not is_comment and not realtime:
                 message = await self.client.get_messages(entity, ids=mid)
             if getattr(message, "date", None) is None:
                 unreadable_reply = True
@@ -617,6 +624,8 @@ class AccountMonitorRuntime:
                         staged_jobs.add(key)
                     if realtime:
                         realtime_jobs.add(key)
+                        if isinstance(self._realtime_ready, RealtimeDispatch):
+                            task.add_done_callback(self._realtime_ready.task_done)
                         last_realtime_peer = job.peer_id
                         if borrow:
                             burst.borrowed.add(key)
@@ -798,7 +807,7 @@ class AccountMonitorRuntime:
                         if self._monitor_scan_stop is generation and not generation.is_set():
                             self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
                     live = getattr(self, "_realtime_ready", None)
-                    fresh = (start_fresh(live, slots, account_id, file_cap, active)
+                    fresh = (start_fresh(live, slots, account_id, file_cap, active, burst)
                              if not generation.is_set() and not self.stop_event.is_set() else None)
                     if fresh is not None:
                         key, permit, push = fresh
@@ -817,6 +826,8 @@ class AccountMonitorRuntime:
                         ))
                         active[key] = (task, push.item["target"], time.monotonic(), None)
                         slots.file_tasks.track(key, account_id, task, unqueued_job=push.job)
+                        if isinstance(live, RealtimeDispatch):
+                            task.add_done_callback(live.task_done)
                         active_slots[key] = permit
                         active_jobs[key] = push.job
                         pauses[key] = pause

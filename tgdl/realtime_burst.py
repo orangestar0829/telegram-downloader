@@ -36,15 +36,20 @@ def realtime_candidates(
             continue
         kinds = {kind.strip() for kind in item.get("types", "photo,video").split(",")
                  if kind.strip()}
+        competing = []
         for job in history.pending_for_peer(
             peer, account_id=account, limit=16, kinds=kinds, realtime=True,
         ):
             key = (job.peer_id, job.message_id)
-            if key not in active and (
-                slots.file_available(key) if borrow
-                else slots.available(account, workers, peer, file_key=key)
-            ):
+            if key in active:
+                continue
+            if slots.file_available(key):
                 yield item, job
+            elif not borrow and slots.available(account, workers, peer, file_key=key):
+                # Other accounts may still be transporting a fresh push.
+                competing.append(job)
+        for job in competing:
+            yield item, job
 
 
 def pause_excess_scheduled(

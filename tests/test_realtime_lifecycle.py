@@ -313,11 +313,17 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             # resolving its disconnected future. Exercise that hook too.
             assert len(second.reconnect_handlers) == 1
             server[57], server[58] = post(57), post(58)
+            second.release_catchup.clear()
             for reconnect in tuple(second.reconnect_handlers):
                 reconnect()
             await second.push(58)
+            # Revalidated push 58 must not wait for the history window.
             await eventually(lambda: history.contains(PEER, 58))
-            assert second.downloads == [54, 55, 56, 57, 58]
+            assert not history.contains(PEER, 57)
+            second.release_catchup.set()
+            await eventually(lambda: history.contains(PEER, 57))
+            assert second.downloads == [54, 55, 56, 58, 57]
+            assert second.lookups == [54, 55, 57]
             assert second.history_windows == [(checkpoint, 56), (56, 59)]
         finally:
             await stop_monitor(restarted, worker)
