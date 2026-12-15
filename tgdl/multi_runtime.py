@@ -39,8 +39,8 @@ from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import (
-    LocalPublicationRecovery, RealtimeDispatch, recover_claimed, resolve_realtime_message,
-    start_fresh, transfer_push,
+    ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
+    recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
 )
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
@@ -374,11 +374,14 @@ class AccountMonitorRuntime:
                 return await comment_media.transfer_comment(self.client, history, item, self.account.id, peer, mid)
             async def refresh_comment():
                 return (await resolve_comment())[1]
+            admission = None
             if is_comment:
                 entity, message = await resolve_comment()
             elif realtime:
+                admission = ClaimedPushAdmission(self._realtime_ready)
                 entity, message = await resolve_realtime_message(
                     self.client, item, job, self._realtime_ready, self._slots, self.account.id,
+                    admission=admission,
                 )
             elif alternate:
                 from tgdl.realtime import resolve_realtime_peer
@@ -433,6 +436,7 @@ class AccountMonitorRuntime:
                 account_id=self.account.id, claim_token=claim_token,
                 on_claim_committed=claim_committed,
                 **({"realtime_ticket": ticket} if ticket is not None else {}),
+                **({"realtime_begin": admission} if admission and admission.push is not None else {}),
                 on_saved=lambda detail: self.on_saved(
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
@@ -462,6 +466,8 @@ class AccountMonitorRuntime:
                 cooldown = 300
         except asyncio.CancelledError:
             raise
+        except RealtimeLookupInvalidated:
+            return  # finally releases the claim without backoff.
         except preview_policy.PreviewFiltered:
             await finish_file_write(history.discard_filtered_claim, self.account.id, peer, mid, token=claim_token)
         except DownloadLeaseLost:

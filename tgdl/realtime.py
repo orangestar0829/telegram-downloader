@@ -94,11 +94,11 @@ class _Config:
     since: int
 
 
-class PushReceipt(asyncio.Event):
-    """The durable-write signal carries the original arrival time through reconnect."""
-    def __init__(self, received: float):
-        super().__init__()
-        self.received = received
+@dataclass(frozen=True)
+class PushReceipt:
+    """Each delivery has its own arrival time but can share an outstanding write."""
+    received: float
+    committed: asyncio.Event | None  # None: only an existing durable claim may consume this.
 
 
 @dataclass(eq=False)
@@ -120,9 +120,16 @@ class _Subscription:
     # Only while awaiting a verified channel and the enrollment boundary.
     deferred: dict[int, tuple[object, float]] = field(default_factory=dict)
     push_committed: dict[int, asyncio.Event] = field(default_factory=dict)
+    # No raw messages here. A cursor proves ingestion, not successful download.
+    offered: dict[int, int] = field(default_factory=dict)
+    # The channel object may be reused after a reconnect or re-enrollment.
+    validation: object = field(default_factory=object)
     flush_task: asyncio.Task | None = None
     change: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+
+    def redelivered(self, mid: int) -> bool:
+        return mid in self.offered and self.offered[mid] != self.generation
 
     def invalidate(self) -> None:
         self.ready = False
@@ -299,6 +306,13 @@ class RealtimeMonitor:
         kind, base = media
         return PendingMedia(sub.config.peer, message_id, sub.config.target, sub.title, kind, base)
 
+    def lookup_context(self, peer: int) -> object | None:
+        """One verified channel binding, independent of the durable cursor."""
+        sub = self._peers.get(peer)
+        if sub is not None and sub.entity is not None and self._current(sub):
+            return sub.validation
+        return None
+
     def valid_push(self, peer: int, generation: int, entity) -> bool:
         sub = self._peers.get(peer)
         return bool(sub is not None and self._current(sub) and sub.generation == generation
@@ -363,7 +377,13 @@ class RealtimeMonitor:
                         self._pending(sub, mid, media) for mid in sorted(observed)
                         if (media := sub.pushes[mid]) is not None
                     ]
+                    generation = sub.generation
                     if not await self._commit(sub, max(observed), items, observed=observed):
+                        if generation != sub.generation:
+                            # A completed refresh may have seen this flusher
+                            # still running. Check the new binding at the loop
+                            # head; never spin on a same-generation refusal.
+                            continue
                         return
                 except Exception as exc:
                     if self._sqlite_busy(exc):
@@ -389,7 +409,21 @@ class RealtimeMonitor:
                 sub.change.set()
 
     def _offer_push(self, sub, mid, media, message, received):
-        receipt = sub.push_committed[mid] = PushReceipt(received)
+        if mid <= sub.cursor:
+            # Never recreate old work or cross the original enrollment boundary.
+            # Only a successful ledger claim may use this replacement message.
+            if not sub.redelivered(mid):
+                return
+            committed = None
+        else:
+            # Never strand a previous generation waiting on this exact write.
+            committed = sub.push_committed.get(mid)
+            if committed is None:
+                committed = sub.push_committed[mid] = asyncio.Event()
+        sub.offered[mid] = sub.generation
+        if len(sub.offered) > _MAX_PUSH_BUFFER:
+            sub.offered.pop(next(iter(sub.offered)))
+        receipt = PushReceipt(received, committed)
         self.on_push(sub.item, self._pending(sub, mid, media), message,
                      sub.entity, sub.generation, receipt)
 
@@ -409,22 +443,24 @@ class RealtimeMonitor:
             sub.invalidate()
             return
         message_id = int(message.id)
-        if sub.cursor is not None and message_id <= sub.cursor:
+        past_cursor = sub.cursor is not None and message_id <= sub.cursor
+        if past_cursor and not sub.redelivered(message_id):
             return
         already_gap = sub.cursor is not None and sub.highest_event > sub.cursor
         sub.highest_event = max(sub.highest_event, message_id)
         # If a burst outruns the buffer, keep the highest observed ID and
         # recover the portion beyond the durable cursor via bounded catch-up.
-        if len(sub.pushes) < _MAX_PUSH_BUFFER:
+        if past_cursor or len(sub.pushes) < _MAX_PUSH_BUFFER:
             try:
                 media = self._message_media(sub, message)
-                sub.pushes[message_id] = media
+                if not past_cursor:
+                    sub.pushes[message_id] = media
                 if media is None:
                     sub.deferred.pop(message_id, None)
-                elif self.on_push is not None and message_id not in sub.push_committed:
+                elif self.on_push is not None:
                     received = time.monotonic()
                     if sub.entity is None:
-                        sub.deferred[message_id] = message, received
+                        sub.deferred.setdefault(message_id, (message, received))
                         if len(sub.deferred) > MAX_FRESH_PUSHES:
                             sub.deferred.pop(next(iter(sub.deferred)))
                     else:
@@ -435,6 +471,8 @@ class RealtimeMonitor:
                 sub.invalidate()
                 self.log(f"[实时入队异常] {sub.title or sub.config.peer}：{type(exc).__name__}")
                 return
+        if past_cursor:
+            return
         self._ensure_flusher(sub)
         if not already_gap:
             sub.change.set()
@@ -554,14 +592,20 @@ class RealtimeMonitor:
             for mid in tuple(sub.pushes):
                 if mid <= sub.cursor:
                     del sub.pushes[mid]
+        if sub.entity is not entity:
+            sub.validation = object()
         sub.entity = entity
         # Release only accepted pushes from this subscription. Older/evicted
         # messages still follow the normal metadata and cursor transaction.
         if self.on_push is not None and self.accepting():
             now = time.monotonic()
             for mid, (message, received) in sub.deferred.items():
-                media = sub.pushes.get(mid)
-                if media is not None and mid > sub.cursor and now - received <= FRESH_PUSH_SECONDS:
+                if now - received > FRESH_PUSH_SECONDS:
+                    continue
+                # The old writer may already have advanced the database cursor
+                # while its asyncio completion is still pending.
+                media = self._message_media(sub, message) if mid <= sub.cursor else sub.pushes.get(mid)
+                if media is not None:
                     self._offer_push(sub, mid, media, message, received)
         sub.deferred.clear()
         self._ensure_flusher(sub)

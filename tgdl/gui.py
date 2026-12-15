@@ -74,8 +74,8 @@ from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import (
-    LocalPublicationRecovery, RealtimeDispatch, recover_claimed, resolve_realtime_message,
-    start_fresh, transfer_push,
+    ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
+    recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
 )
 from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
@@ -2310,11 +2310,14 @@ class _App(LinkDownloadUI):
                             return await comment_media.transfer_comment(
                                 self.client, history, item, "default", job.peer_id, job.message_id,
                             )
+                        admission = None
                         if is_comment:
                             entity, message = await resolve_comment()
                         elif realtime:
+                            admission = ClaimedPushAdmission(ready_dispatch)
                             entity, message = await resolve_realtime_message(
                                 self.client, item, job, ready_dispatch, slots, "default",
+                                admission=admission,
                             )
                         elif alternate:
                             from tgdl.realtime import resolve_realtime_peer
@@ -2371,6 +2374,7 @@ class _App(LinkDownloadUI):
                             peer_id=job.peer_id, account_id="default", claim_token=claim_token,
                             on_claim_committed=claim_committed,
                             **({"realtime_ticket": ticket} if ticket is not None else {}),
+                            **({"realtime_begin": admission} if admission and admission.push is not None else {}),
                             on_saved=lambda detail: self._log_download(f"[{label}] [{job.title}] {detail}"),
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
@@ -2395,6 +2399,8 @@ class _App(LinkDownloadUI):
                             cooldown = 300
                     except asyncio.CancelledError:
                         raise
+                    except RealtimeLookupInvalidated:
+                        return  # finally releases the claim without backoff.
                     except preview_policy.PreviewFiltered:
                         await finish_file_write(history.discard_filtered_claim, "default", job.peer_id, job.message_id, token=claim_token)
                     except DownloadLeaseLost:

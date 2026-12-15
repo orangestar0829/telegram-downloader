@@ -32,8 +32,13 @@ class FreshPush:
     entity: object
     generation: int
     received: float
-    durable: asyncio.Event
+    durable: asyncio.Event | None  # None means a claimed-only redelivery.
     service: object | None = None
+    context: object | None = None
+
+
+class RealtimeLookupInvalidated(Exception):
+    """Release the claim without counting an unverified read as a miss."""
 
 
 class RealtimeDispatch:
@@ -46,20 +51,31 @@ class RealtimeDispatch:
         self.service = None
         self.queued = asyncio.Event()
         self.fresh: dict[tuple[int, int], FreshPush] = {}
-        self.recent: dict[tuple[int, int], float] = {}
+        self.recent: dict[tuple[int, int], tuple[object, int, float]] = {}
         # At most one claimed lookup per file on this account's event loop.
         self.lookups: dict[tuple[int, int], asyncio.Future] = {}
 
+    def lookup_context(self, peer):
+        lookup = getattr(self.service, "lookup_context", None)
+        return lookup(peer) if lookup is not None else self.service
+
     def push(self, item, job, message, entity, generation, durable):
         key = job.peer_id, job.message_id
-        received = durable.received if isinstance(durable, PushReceipt) else time.monotonic()
-        if received - self.recent.get(key, -float("inf")) <= FRESH_PUSH_SECONDS:
+        if isinstance(durable, PushReceipt):
+            received, durable = durable.received, durable.committed
+        else:
+            received = time.monotonic()
+        context = self.lookup_context(job.peer_id)
+        previous = self.recent.get(key)
+        if context is None or (previous is not None and previous[0] is context
+                               and previous[1] == generation and received - previous[2] <= FRESH_PUSH_SECONDS):
             return
         self.recent.pop(key, None)
-        self.recent[key] = received
+        self.recent[key] = context, generation, received
         while len(self.recent) > 256:
             self.recent.pop(next(iter(self.recent)))
-        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, received, durable, self.service)
+        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation,
+                                    received, durable, self.service, context)
         while len(self.fresh) > MAX_FRESH_PUSHES:
             self.fresh.pop(next(iter(self.fresh)))
         waiter = self.lookups.get(key)
@@ -69,17 +85,20 @@ class RealtimeDispatch:
 
     def valid(self, push):
         return (self.service is not None and self.service is push.service
+                and time.monotonic() - push.received <= FRESH_PUSH_SECONDS
+                and self.lookup_context(push.job.peer_id) is push.context
                 and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
 
     def current_push(self, key):
         push = self.fresh.get(key)
-        if push is not None and (time.monotonic() - push.received > FRESH_PUSH_SECONDS or not self.valid(push)):
+        if push is not None and not self.valid(push):
             del self.fresh[key]
             return None
         return push
 
     def candidates(self):
-        waiting = [push for key in tuple(self.fresh) if (push := self.current_push(key)) is not None]
+        waiting = [push for key in tuple(self.fresh)
+                   if (push := self.current_push(key)) is not None and push.durable is not None]
         return sorted(waiting, key=lambda p: (p.job.kind != "photo", p.received))
 
     def __contains__(self, peer):
@@ -329,7 +348,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
-    if preview_policy.skips(push.message) or not ready.valid(push):
+    if push.durable is None or preview_policy.skips(push.message) or not ready.valid(push):
         return
     watch = slots.watch_push(account, push.item)
     if watch is None:
@@ -409,7 +428,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             # Cache preparation can await after admission. Check the local
             # manual gate at first dispatch without blocking the event loop on disk.
             key = job.peer_id, job.message_id
-            return slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
+            return ready.valid(push) and slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
 
         stats = DownloadStats()
         await _download_with_retry(
@@ -560,7 +579,20 @@ def start_fresh(ready, slots, account, workers, active, burst=None):
     return None
 
 
-async def resolve_realtime_message(client, item, job, ready, slots, account):
+@dataclass
+class ClaimedPushAdmission:
+    """A locally substituted message must survive staging until the first RPC."""
+    ready: RealtimeDispatch
+    push: FreshPush | None = None
+
+    def __call__(self) -> bool:
+        if self.push is not None and not self.ready.valid(self.push):
+            return False
+        self.push = None  # An already-started file can drain normally.
+        return True
+
+
+async def resolve_realtime_message(client, item, job, ready, slots, account, *, admission=None):
     """A claimed file can receive its own push while looking up a sibling's job."""
     from tgdl.realtime import resolve_realtime_peer
 
@@ -570,40 +602,60 @@ async def resolve_realtime_message(client, item, job, ready, slots, account):
         entity = await resolve_realtime_peer(client, item["target"], expected_peer_id=job.peer_id)
         return entity, await client.get_messages(entity, ids=job.message_id)
 
-    if not isinstance(ready, RealtimeDispatch) or ready.service is None:
+    # Standalone, unbound transfers have no listener to validate against.
+    # A configured peer whose service went away must instead release its claim.
+    if not isinstance(ready, RealtimeDispatch) or (ready.service is None and "peer_id" not in item):
         return await lookup()
 
-    def take_push():
-        push = ready.current_push(key)
-        if push is not None and slots.matches(account, item):
-            del ready.fresh[key]
-            return push
+    service = ready.service
+    context = ready.lookup_context(job.peer_id)
 
-    push = take_push()
-    if push is not None:
+    def current():
+        return (context is not None and ready.service is service
+                and ready.lookup_context(job.peer_id) is context and slots.matches(account, item))
+
+    def use_push(push):
+        del ready.fresh[key]
+        if admission is not None:
+            admission.push = push
         return push.entity, push.message
+
+    if not current():
+        raise RealtimeLookupInvalidated
+    push = ready.current_push(key)
+    if push is not None:
+        return use_push(push)
 
     arrived = ready.lookups[key] = asyncio.get_running_loop().create_future()
     request = asyncio.create_task(lookup())
     try:
         await asyncio.wait((request, arrived), return_when=asyncio.FIRST_COMPLETED)
-        # Do not swallow a completed permission error or server wait. A real
-        # reread may also reflect an edit newer than the push.
-        if request.done():
-            entity, message = request.result()
-            push = take_push()
-            if push is None or getattr(message, "date", None) is not None:
-                return entity, message
-        else:
-            push = take_push()
-            if push is None:
-                return await request
-        return push.entity, push.message
+        if not request.done() and current() and ready.current_push(key) is None:
+            # The signal alone isn't a usable push (e.g. eviction).
+            await request
     finally:
         del ready.lookups[key]
-        if not request.done():
+        cancelled_here = not request.done()
+        if cancelled_here:
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+        elif not request.cancelled():
+            # The owner may itself have been cancelled as the RPC failed.
+            request.exception()
+
+    # Completed RPC errors win, including one raised during cancellation.
+    result = None if cancelled_here and request.cancelled() else request.result()
+    # Cancellation cleanup can yield to a reconnect. Do not consume a newer
+    # generation's push, or penalize a deferred one for the old empty read.
+    if not current():
+        raise RealtimeLookupInvalidated
+    push = ready.current_push(key)
+    if result is not None and (push is None or getattr(result[1], "date", None) is not None):
+        ready.fresh.pop(key, None)
+        return result  # A dated reread can reflect an edit newer than the push.
+    if push is None:
+        raise RealtimeLookupInvalidated
+    return use_push(push)
 
 
 @dataclass
