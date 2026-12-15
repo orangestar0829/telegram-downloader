@@ -42,7 +42,8 @@ from tgdl.realtime_burst import (
 from tgdl.slots import SlotCoordinator
 from tgdl.realtime_runtime import (
     ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
-    RACE_WAITING, recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
+    RACE_WAITING, claim_monitor_job, finish_monitor_miss, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
 )
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
@@ -354,6 +355,7 @@ class AccountMonitorRuntime:
         cooldown = 0
         server_wait = 0
         unreadable_reply = False
+        admission = None
         retry_reason = None
         pending_transfer = None
         deferred = None
@@ -383,7 +385,6 @@ class AccountMonitorRuntime:
                 return await comment_media.transfer_comment(self.client, history, item, self.account.id, peer, mid)
             async def refresh_comment():
                 return (await resolve_comment())[1]
-            admission = None
             if is_comment:
                 entity, message = await resolve_comment()
             elif realtime:
@@ -537,7 +538,7 @@ class AccountMonitorRuntime:
                 if result is not None and result.stopped:
                     self.log(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
             elif unreadable_reply:
-                retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
+                retry = finish_monitor_miss(history, self.account.id, job, claim_token, admission)
                 if retry is not None and on_unreadable is not None:
                     on_unreadable(job, retry)
             else:
@@ -622,7 +623,9 @@ class AccountMonitorRuntime:
                 return False
             token = None
             try:
-                token = history.try_claim(account_id, *key, before_race=turn is RealtimeTurn.PROBE)
+                token = claim_monitor_job(
+                    history, self._realtime_ready, account_id, job, before_race=turn is RealtimeTurn.PROBE,
+                )
                 with self._monitor_controls:
                     if (token is None or not self.monitoring
                             or self._monitor_scan_stop is not generation):

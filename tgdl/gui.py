@@ -75,7 +75,8 @@ from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, 
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.realtime_runtime import (
     ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
-    RACE_WAITING, recover_claimed, resolve_realtime_message, start_fresh, transfer_push,
+    RACE_WAITING, claim_monitor_job, finish_monitor_miss, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
 )
 from tgdl.realtime_burst import (
     RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
@@ -2266,7 +2267,9 @@ class _App(LinkDownloadUI):
                 return False
             token = None
             try:
-                token = history.try_claim("default", *key, before_race=turn is RealtimeTurn.PROBE)
+                token = claim_monitor_job(
+                    history, ready_dispatch, "default", job, before_race=turn is RealtimeTurn.PROBE,
+                )
                 if token is None or self._monitor_download_stop.is_set():
                     return False
                 label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
@@ -2286,6 +2289,7 @@ class _App(LinkDownloadUI):
                     cooldown = 0
                     server_wait = 0
                     unreadable_reply = False
+                    admission = None
                     retry_reason = None
                     pending_transfer = None
                     deferred = None
@@ -2313,7 +2317,6 @@ class _App(LinkDownloadUI):
                             return await comment_media.transfer_comment(
                                 self.client, history, item, "default", job.peer_id, job.message_id,
                             )
-                        admission = None
                         if is_comment:
                             entity, message = await resolve_comment()
                         elif realtime:
@@ -2440,9 +2443,7 @@ class _App(LinkDownloadUI):
                             if result is not None and result.stopped:
                                 print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「多频道监控」的「重试列表…」处理")
                         elif unreadable_reply:
-                            retry = history.finish_unreadable_claim(
-                                "default", job.peer_id, job.message_id, token=claim_token,
-                            )
+                            retry = finish_monitor_miss(history, "default", job, claim_token, admission)
                             if retry is not None:
                                 unreadable_log.add(job, retry)
                         else:

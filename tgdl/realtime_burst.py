@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum, auto
 
-from tgdl.history import DownloadHistory, PendingMedia, RealtimeSelectionUnavailable
+from tgdl.history import DownloadHistory, PendingMedia, PushRecheck, RealtimeSelectionUnavailable
 from tgdl.monitor_flow import MonitorPause
 from tgdl.slots import SlotCoordinator
 
@@ -47,10 +47,17 @@ def _distinct_candidates(
         limit = 16 + slots.covered_files(account, peer) if not borrow or probe else 16
         waiting = getattr(ready, "waiting_retained", None)
         deferred = waiting(account, peer, history.path) if waiting is not None else {}
-        for job in history.pending_for_peer(
+        pending = history.pending_for_peer(
             peer, account_id=account, limit=limit, kinds=kinds, realtime=True,
             before_race=probe, defer_retained=tuple(deferred),
-        ):
+        )
+        # Optional probes never borrow, preempt or race a sibling.
+        due = getattr(ready, "due_rechecks", None)
+        if not borrow and not probe and due and (deadlines := due(account, peer, history.path)):
+            pending.extend(history.pending_for_peer(
+                peer, account_id=account, kinds=kinds, realtime=True, rechecks=deadlines,
+            ))
+        for job in pending:
             key = (job.peer_id, job.message_id)
             if job.message_id in deferred and ready.fresh.get(key) is deferred[job.message_id]:
                 # SQL returned a deferred ID only for an unreadable/timeout
@@ -63,7 +70,7 @@ def _distinct_candidates(
                 yield item, job, RealtimeTurn.PROBE if probe or competing else RealtimeTurn.DISTINCT
             # A sibling can win between the snapshot and the atomic permit
             # check. Keep that fallback behind every other eligible file.
-            if (not before_race and not borrow and not slots.file_available(key)
+            if (not isinstance(job, PushRecheck) and not before_race and not borrow and not slots.file_available(key)
                     and slots.available(account, workers, peer, file_key=key)):
                 competing.append((item, job))
 

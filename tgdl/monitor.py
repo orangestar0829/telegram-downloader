@@ -102,6 +102,8 @@ class MonitorUnreadableSummary:
             for retry, count in sorted(window.counts.items(), key=lambda entry: entry[0].misses):
                 if retry.delay_seconds is None:
                     details.append(f"连续{retry.misses}次 {count}项，已移出本账号自动队列")
+                elif retry.misses == 0:
+                    details.append(f"实时推送 {count}项，最早{retry.delay_seconds}秒后复查一次，条件不符按1小时重试")
                 else:
                     details.append(f"第{retry.misses}次 {count}项，{retry.delay_seconds // 3600}小时后可重试")
             lines.append(f"[监控·消息不可读取] {window.title}：{'；'.join(details)}")
