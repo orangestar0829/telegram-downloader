@@ -707,12 +707,45 @@ class _App(LinkDownloadUI, ManualQueueUI):
 
         automatic_split = True
         layout_pending = False
+        outside_bot_sash = None
+        bot_layout_key = None
+        bot_manual_sash = None
+        dragging_bot_sash = False
 
         def apply_split_layout():
-            nonlocal layout_pending
+            nonlocal layout_pending, outside_bot_sash, bot_layout_key
             layout_pending = False
             if not self.main_split.winfo_exists():
                 return
+            dialog = getattr(self, "_miaomiao_dialog", None)
+            if nb.select() == str(self._bot_page):
+                # During account changes the old dialog may be destroyed
+                # while Tk is constructing the new one. Keep the Bot split
+                # until that window maps instead of restoring another tab's.
+                if (dragging_bot_sash or dialog is None or not dialog.window.winfo_exists()
+                        or not dialog.window.winfo_viewable()):
+                    return
+                height = self.main_split.winfo_height()
+                current = self.main_split.sashpos(0)
+                layout_key = (height, self.log_tabs.select())
+                first_fit = outside_bot_sash is None or layout_key != bot_layout_key
+                if outside_bot_sash is None:
+                    outside_bot_sash = current
+                bot_layout_key = layout_key
+                lower = self._bot_log_minimum(progress_frame)
+                overhead = max(self._log_tab_height(), main_panel.winfo_height()
+                               - dialog.window.winfo_height())
+                minimum, preferred = dialog.embedded_height_bounds()
+                wanted = (bot_manual_sash if bot_manual_sash is not None else
+                          preferred + overhead) if first_fit else current
+                position = self._bot_split_position(height, wanted, minimum + overhead, lower)
+                if position != current:
+                    self.main_split.sashpos(0, position)
+                return
+            if outside_bot_sash is not None:
+                if not automatic_split:
+                    self.main_split.sashpos(0, outside_bot_sash)
+                outside_bot_sash = bot_layout_key = None
             if automatic_split:
                 main_height = max(content.winfo_reqheight() for _page, content in pages)
                 main_height += max(0, nb.winfo_reqheight()
@@ -727,14 +760,36 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 self.root.after_idle(apply_split_layout)
 
         def preserve_user_split(event):
-            nonlocal automatic_split
+            nonlocal automatic_split, dragging_bot_sash
             if str(self.main_split.identify(event.x, event.y)) != "":
-                automatic_split = False
+                if nb.select() == str(self._bot_page):
+                    dragging_bot_sash = True
+                else:
+                    automatic_split = False
 
-        # Recompute the automatic split on window resize, but respect an
-        # explicitly dragged sash. A Configure event also handles first map.
+        def finish_bot_drag(_event):
+            nonlocal dragging_bot_sash, bot_manual_sash
+            if dragging_bot_sash:
+                dragging_bot_sash = False
+                bot_manual_sash = self.main_split.sashpos(0)
+                queue_split_layout()
+
+        def bot_page_changed(_event):
+            if nb.select() == str(self._bot_page) or outside_bot_sash is not None:
+                queue_split_layout()
+
+        def bot_download_tab_changed(_event):
+            if nb.select() == str(self._bot_page):
+                queue_split_layout()
+
+        # The Bot page gets a local floor, without replacing the ordinary
+        # tabs' automatic or user-selected split.
+        self._queue_bot_layout = queue_split_layout
         self.main_split.bind("<Configure>", queue_split_layout, add="+")
         self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
+        self.main_split.bind("<ButtonRelease-1>", finish_bot_drag, add="+")
+        nb.bind("<<NotebookTabChanged>>", bot_page_changed, add="+")
+        self.log_tabs.bind("<<NotebookTabChanged>>", bot_download_tab_changed, add="+")
         queue_split_layout()
 
         def fit_sidebar(_event=None):
@@ -1043,6 +1098,47 @@ class _App(LinkDownloadUI, ManualQueueUI):
         maximum = max(1, self.main_split.winfo_height() - reserve)
         if self.main_split.sashpos(0) > maximum:
             self.main_split.sashpos(0, maximum)
+
+    def _bot_log_minimum(self, progress_frame):
+        """Reserve the selected lower page, not the controls of two pages."""
+        padding = self.log_tabs.pack_info().get("pady", 0)
+        parts = self.root.tk.splitlist(str(padding)) if not isinstance(padding, (tuple, list)) else padding
+        vertical = sum(self.root.winfo_pixels(value) for value in parts)
+        if len(parts) == 1:
+            vertical *= 2
+        # The pack padding includes the extra tool line if it cannot
+        # share the tabs. Prefer measured themed borders/chrome once mapped.
+        tabs = self._log_tab_height() + vertical + self._px(8)
+
+        def mapped_overhead(widget):
+            if not widget.winfo_viewable() or widget.winfo_height() <= 1:
+                return 0
+            pane_height = self.log_tabs.master.winfo_height()
+            sash_space = max(0, self.main_split.winfo_height()
+                             - self.main_split.sashpos(0) - pane_height)
+            return max(0, pane_height - widget.winfo_height()) + sash_space
+
+        log = self._active_log_widget()
+        if log is not None:
+            text_line = self._ui.fonts["base"].metrics("linespace")
+            return max(tabs + self._px(24), mapped_overhead(log)) + 2 * text_line
+        tree = self.progress_tree
+        style = self.ttk.Style(self.root)
+        tree_style = tree.cget("style") or "Treeview"
+        row = tree.winfo_pixels(style.lookup(tree_style, "rowheight") or self._px(28))
+        extra_rows = max(0, int(tree.cget("height")) - 1)
+        row_and_heading = tree.winfo_reqheight() - extra_rows * row
+        rows = tree.get_children()
+        if rows:
+            box = tree.bbox(rows[0])
+            if box:
+                row_and_heading = max(row_and_heading, box[1] + box[3])
+        frame_chrome = tabs + max(0, progress_frame.winfo_reqheight() - tree.winfo_reqheight())
+        return max(frame_chrome, mapped_overhead(tree)) + row_and_heading
+
+    @staticmethod
+    def _bot_split_position(height, wanted, minimum, lower):
+        return min(max(1, height - lower), max(minimum, wanted))
 
     @staticmethod
     def _initial_split_position(
@@ -3252,6 +3348,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 embedded=True, preferences=BotPreferences(data_dir(), account),
                 account_current=lambda: (not self._closing and self._selected_view_account() == account
                                          and not self._manual_account_blocked(account)),
+                layout_changed=getattr(self, "_queue_bot_layout", None),
             )
             self._miaomiao_dialog.window.pack(fill="both", expand=True)
             self._miaomiao_dialog_account = account

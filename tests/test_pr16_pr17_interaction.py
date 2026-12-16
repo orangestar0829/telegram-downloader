@@ -149,10 +149,13 @@ def test_embedded_idle_tab_does_not_block_delete_but_constructor_and_modal_do(ca
     app = case.app
     request, _result, _ticket = _request(app)
     _select_bot_tab(app)
+    relayout = app._queue_bot_layout = Mock()
 
-    def open_dialog(parent, label, submit, *, interrupt, batch_submit, embedded, preferences, account_current):
+    def open_dialog(parent, label, submit, *, interrupt, batch_submit, embedded, preferences,
+                    account_current, layout_changed):
         app._confirm_delete_account(case.key, case.win)  # Tk may reenter during construction.
         assert embedded and preferences.path.name == "miaomiao.json"
+        assert layout_changed is relayout
         dialog._submit, dialog._batch_submit = submit, batch_submit
         dialog._embedded = embedded
         dialog.window.winfo_exists.return_value = True
