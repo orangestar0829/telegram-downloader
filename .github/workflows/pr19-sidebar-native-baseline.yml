@@ -1,0 +1,97 @@
+name: PR 19 same-runner baseline for sidebar DPI and worker timing
+on:
+  push:
+    branches: ["ci/pr19-sidebar-baseline-90e40083-windows"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      SOURCE_SHA: "01560c41c7a4aec0561189a4fbdbdc2370716517"
+      SOURCE_TREE: "90e400832e956b0da285f7f912d4d3726d8ce7ed"
+      BASE_SHA: "2756dc535849fe4c43ac66cb58e6d56f21970905"
+      BASE_TREE: "19468d040f0071a2bc71009314995e30cf0681d8"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: "01560c41c7a4aec0561189a4fbdbdc2370716517"
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Verify exact source and baseline; install locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse "HEAD^{tree}") -cne $env:SOURCE_TREE) { throw "Source mismatch" }
+          if ((git rev-parse "$env:BASE_SHA^{tree}") -cne $env:BASE_TREE) { throw "Baseline mismatch" }
+          $basePath = Join-Path $env:RUNNER_TEMP "tgdl-pr19-exact-existing"
+          git worktree add --detach "$basePath" "$env:BASE_SHA"
+          if ($LASTEXITCODE -ne 0 -or (git -C "$basePath" rev-parse HEAD) -cne $env:BASE_SHA) { throw "Could not open exact baseline" }
+          "BASE_PATH=$basePath" >> $env:GITHUB_ENV
+          git diff --exit-code $env:BASE_SHA $env:SOURCE_SHA -- packaging/requirements-windows.lock packaging/requirements-windows-bootstrap.lock tests/test_throttle_workers.py tests/test_timeout_recheck_flood.py
+          if ($LASTEXITCODE -ne 0) { throw "Dependency or timing-test drift" }
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Compare fresh process and DPI transition with native Windows Tk
+        shell: pwsh
+        run: |
+          function Measure-Sidebar([string]$Label,[string]$Path,[string[]]$Nodes) {
+            Write-Host "=== $Label ==="
+            Push-Location -LiteralPath $Path
+            try {
+              @'
+          import tkinter
+          root = tkinter.Tk()
+          try:
+              root.geometry("1100x900")
+              root.update()
+              assert root.tk.call("tk", "windowingsystem") == "win32"
+              print("Native Tk, requested 1100x900, actual, scale, screen", root.geometry(), root.tk.call("tk","scaling"), root.winfo_screenwidth(), root.winfo_screenheight())
+          finally:
+              root.destroy()
+          '@ | python -
+              if ($LASTEXITCODE -ne 0) { throw "Native Tk proof did not pass" }
+              python -m pytest -vv -rs -rA @Nodes
+              $exit = $LASTEXITCODE
+              Write-Host "=== $Label : pytest exit $exit ==="
+              return $exit
+            } finally { Pop-Location }
+          }
+          $sidebar = "tests/test_gui_smoke.py::test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs"
+          Measure-Sidebar "BASELINE FRESH" $env:BASE_PATH @($sidebar)
+          Measure-Sidebar "CANDIDATE FRESH" $env:GITHUB_WORKSPACE @($sidebar)
+          Measure-Sidebar "CANDIDATE AFTER 150 PERCENT IN SAME PROCESS" $env:GITHUB_WORKSPACE @(
+            "tests/test_bot_page_layout.py::test_bot_main_tab_fixed_footer_and_shared_download_pane[150-percent]",
+            "tests/test_gui_smoke.py::test_download_pending_entry_centers_dialog_on_moved_main_window[150-percent]",
+            $sidebar
+          )
+          Write-Host "Compare original assertions above; this diagnostic is not a release gate."
+      - name: Compare the same six original timing cases in both exact trees
+        shell: pwsh
+        run: |
+          $timing = @(
+            "tests/test_throttle_workers.py::test_secondary_restarts_monitor_generation_without_reconnecting",
+            "tests/test_throttle_workers.py::test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery[default]",
+            "tests/test_throttle_workers.py::test_flow_cut_keeps_realtime_slot_exclusive_and_resumes_on_recovery[secondary]",
+            "tests/test_timeout_recheck_flood.py::test_timeout_round_survives_recheck_and_honors_both_waits[flood-short-default]",
+            "tests/test_timeout_recheck_flood.py::test_timeout_round_survives_recheck_and_honors_both_waits[flood-short-secondary]",
+            "tests/test_timeout_recheck_flood.py::test_timeout_round_survives_recheck_and_honors_both_waits[premium-short-default]"
+          )
+          foreach ($worktree in @($env:BASE_PATH, $env:GITHUB_WORKSPACE)) {
+            Push-Location -LiteralPath $worktree
+            try {
+              Write-Host "=== timing cases on exact source $(git rev-parse HEAD) ==="
+              python -m pytest -vv -rA @timing
+              Write-Host "=== pytest exit $LASTEXITCODE ==="
+            } finally { Pop-Location }
+          }
+          Write-Host "See both sets of original pytest exit codes above."
