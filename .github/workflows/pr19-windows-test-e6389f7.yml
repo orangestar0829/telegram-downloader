@@ -1,0 +1,39 @@
+name: PR 19 Windows offline tests
+on:
+  push:
+    branches: ["ci/pr19-windows-test-e6389f7"]
+    paths: [".github/workflows/pr19-windows-test-e6389f7.yml"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: e6389f716e94e031b1bd9304d7a4d6b50e4f3d5a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e6389f716e94e031b1bd9304d7a4d6b50e4f3d5a
+          persist-credentials: false
+      - name: Verify pinned source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw "Unexpected checkout" }
+          if (git status --porcelain) { throw "Checkout contains local files" }
+          if (Test-Path -LiteralPath "tgdl/_defaults.py") { throw "Unexpected baked credentials" }
+          "Test source: $($env:SOURCE_SHA)" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install hash-locked dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Run full Windows offline tests
+        run: python -m pytest -q
