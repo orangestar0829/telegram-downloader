@@ -23,8 +23,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $resolved -ne $env:EXPECTED_SOURCE) { throw 'Unexpected source commit' }
           $tree = git rev-parse 'HEAD^{tree}'
           if ($LASTEXITCODE -ne 0 -or $tree -ne '19468d040f0071a2bc71009314995e30cf0681d8') { throw 'Unexpected source tree' }
-          $parent = git rev-parse 'HEAD^'
-          if ($LASTEXITCODE -ne 0 -or $parent -ne '966db6d8a0f6d24f8cf8f742faeacd3ed243a14d') { throw 'Unexpected source parent' }
+          $parents = @(git cat-file -p HEAD | Where-Object { $_ -match '^parent [0-9a-f]{40}$' })
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 1 -or $parents[0] -cne 'parent 966db6d8a0f6d24f8cf8f742faeacd3ed243a14d') { throw 'Unexpected source parent' }
           Write-Host "Verified source: $resolved; tree: $tree"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -48,7 +48,7 @@ jobs:
             'tests/test_gui_smoke.py::test_main_window_bot_tab_reuses_theme_and_opens_plugin_settings',
             'tests/test_miaomiao_ui.py::test_bot_plugin_settings_offline_and_version_pinned'
           )
-          python -m pytest -q -rs --junitxml $report @targets
+          python -m pytest -v -rs --junitxml $report @targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $names = ($targets -replace '^.+::', '') -join ','
           python -c "import sys, xml.etree.ElementTree as ET; report = ET.parse(sys.argv[1]); required = sys.argv[2].split(','); cases = {name: [test for test in report.iter('testcase') if test.get('name') == name] for name in required}; invalid = [name for name, tests in cases.items() if len(tests) != 1 or any(tests[0].find(kind) is not None for kind in ('skipped', 'failure', 'error'))]; sys.exit('Required Tk regression absent/skipped/failed: ' + ','.join(invalid) if invalid else 0)" $report $names
