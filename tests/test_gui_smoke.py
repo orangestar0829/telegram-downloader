@@ -224,6 +224,88 @@ def test_main_window_bot_tab_reuses_theme_and_opens_plugin_settings(monkeypatch,
     assert len(opened) == 3
 
 
+@pytest.mark.parametrize("scale", [1.0, 1.5], ids=["100-percent", "150-percent"])
+def test_download_pending_entry_centers_dialog_on_moved_main_window(
+        monkeypatch, tmp_path, tk_window, scale):
+    import asyncio
+    from concurrent.futures import Future
+    from tkinter import scrolledtext, ttk
+
+    from tgdl import manual_queue_ui
+
+    tk, root = tk_window
+    root.tk.call("tk", "scaling", scale * 96 / 72)
+    root.geometry("920x700+150+95")
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+    monkeypatch.setattr(manual_queue_ui, "data_dir", lambda: tmp_path)
+
+    def run_queue_read(coro, _button, *, error_owner):
+        assert error_owner == "default"
+        future = Future()
+        future.set_result(asyncio.run(coro))
+        return future
+
+    def prepare_app(app):
+        app._closing = False
+        app._selected_view_account = lambda: "default"
+        app._run_task = run_queue_read
+        app._schedule_queued_downloads = lambda *_: pytest.fail("opening should only read the queue")
+
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch,
+                                   prepare_app=prepare_app)
+    assert app._ui.scale == pytest.approx(scale, abs=0.03)
+    # Give the real progress toolbar room at both DPIs; this case is about
+    # the popup location, not the controller toolbar's narrow overflow.
+    app._set_sidebar_visible(False)
+    app.log_tabs.select(app._progress_tab)
+    root.update()
+    descendants = list(app._progress_tab.winfo_children())
+    for child in descendants:
+        descendants.extend(child.winfo_children())
+    launch = next(w for w in descendants
+                  if isinstance(w, ttk.Button) and w.cget("text") == "下载待办…")
+    assert launch.winfo_viewable()
+
+    placements = []
+    real_toplevel = tk.Toplevel
+
+    class ObservedToplevel(real_toplevel):
+        def geometry(self, coordinates=None):
+            if coordinates is not None:
+                placements.append((self, coordinates, bool(self.winfo_ismapped())))
+            return super().geometry(coordinates)
+
+    monkeypatch.setattr(tk, "Toplevel", ObservedToplevel)
+
+    def open_at_parent_center():
+        assert root.winfo_rootx() > 0 and root.winfo_rooty() > 0
+        launch.invoke()
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        win = app._queue_window
+        assert win.title() == "下载待办" and win.winfo_viewable()
+        left = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
+        top = root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 2
+        assert placements == [(win, f"+{left}+{top}", False)]
+        # Decorations offset the client rectangle after mapping.
+        assert abs(win.winfo_rootx() - left) <= 14 * scale
+        assert abs(win.winfo_rooty() - top) <= 34 * scale
+        return win, left, top
+
+    first, x, y = open_at_parent_center()
+    launch.invoke()
+    root.update()
+    assert app._queue_window is first
+    assert len(placements) == 1   # Don't snap an already open dialog back.
+    first.destroy()
+    placements.clear()
+    root.geometry("920x700+234+140")
+    root.update()
+    second, other_x, other_y = open_at_parent_center()
+    assert second is not first and other_x > x and other_y > y
+
+
 def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(tk_window, monkeypatch):
     tk, root = tk_window
     from tkinter import scrolledtext, ttk
