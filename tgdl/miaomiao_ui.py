@@ -73,7 +73,8 @@ class MiaomiaoDialog:
     """No Bot requests on open, no file transfers from listing, scanning or restoring."""
 
     def __init__(self, parent: tk.Misc, account_label: str, submit, *, interrupt=None,
-                 batch_submit=None, embedded=False, preferences=None, account_current=None):
+                 batch_submit=None, embedded=False, preferences=None, account_current=None,
+                 layout_changed=None):
         self._submit = submit
         self._batch_submit = batch_submit if batch_submit and _batch_available() else None
         self._account_label = account_label
@@ -81,6 +82,7 @@ class MiaomiaoDialog:
         self._embedded = embedded
         self._preferences = preferences
         self._account_current = account_current or (lambda: True)
+        self._layout_changed = layout_changed
         self._plugin = self._plugin_button = None
         self._plugin_warning = ""
         self._busy_action = None
@@ -103,47 +105,70 @@ class MiaomiaoDialog:
             win.transient(parent)
         theme = ui_theme.ensure_theme(parent)
         p = theme.px
-        shell = ui_theme.dialog_frame(win)
-        shell.columnconfigure(0, weight=1)
-        shell.rowconfigure(0, weight=1)
+        shell = (ui_theme.dialog_frame(win, padding=(p(12), p(8))) if embedded
+                 else ui_theme.dialog_frame(win))
+        viewport = ttk.Frame(shell) if embedded else shell
+        viewport.columnconfigure(0, weight=1)
+        viewport.rowconfigure(0, weight=1)
         canvas = self._content_canvas = tk.Canvas(
-            shell, width=1, height=1, borderwidth=0, highlightthickness=0,
+            viewport, width=1, height=1, borderwidth=0, highlightthickness=0,
             background=ui_theme.BG, yscrollincrement=0,
         )
         canvas.grid(row=0, column=0, sticky="nsew")
         body = self._body = ttk.Frame(canvas)
         self._content_window = canvas.create_window((0, 0), window=body, anchor="nw")
-        self._content_scrollbar = ttk.Scrollbar(shell, orient="vertical", command=self._scroll_content)
+        self._content_scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=self._scroll_content)
         canvas.configure(yscrollcommand=self._content_scrollbar.set)
         self._content_fit_pending = self._content_focus_pending = None
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(6, weight=2)
+        body.rowconfigure(3 if embedded else 6, weight=1 if embedded else 2)
 
-        header = ttk.Frame(body)
-        header.grid(row=0, column=0, sticky="ew")
+        header = ttk.Frame(shell if embedded else body)
+        if embedded:
+            header.columnconfigure(0, weight=1)
+            identity = ttk.Frame(header)
+            identity.grid(row=0, column=0, sticky="ew")
+            toolbar = ttk.Frame(header)
+            toolbar.grid(row=0, column=1, sticky="e")
+            self._header, self._header_identity, self._header_actions = header, identity, toolbar
+        else:
+            header.grid(row=0, column=0, sticky="ew")
+            identity = toolbar = header
         if preferences is not None:
-            self._plugin_button = ttk.Button(header, text="插件设置", command=self._manage_plugins)
-            self._plugin_button.pack(side="right", padx=(p(8), 0))
-        self._identity = ttk.Label(header, style="Muted.TLabel")
+            self._plugin_button = ttk.Button(toolbar, text="插件设置", command=self._manage_plugins)
+            self._plugin_button.pack(side="right", padx=(p(6 if embedded else 8), 0))
+        self._identity = ttk.Label(identity, style="Muted.TLabel")
         self._identity.pack(side="right")
-        self._account_header = ttk.Label(header, text=f"当前账号：{account_label}",
+        self._account_header = ttk.Label(identity, text=f"当前账号：{account_label}",
                                          style="Section.TLabel", width=1)
         self._account_header.pack(side="left", fill="x", expand=True)
-        ttk.Label(body, style="Muted.TLabel", wraplength=p(576), justify="left",
-                  text="读取目录会发送 /start 并点击菜单。试跑和扫描会让 Bot 发送内容，"
-                       "只生成清单，不会自动下载。").grid(
-            row=1, column=0, sticky="w", pady=(p(4), p(8)))
+        disclosure = ("读取目录会发送 /start 并点击菜单。试跑和扫描会让 Bot 发送内容，"
+                      "只生成清单，不会自动下载。")
+        if not embedded:
+            ttk.Label(body, style="Muted.TLabel", wraplength=p(576), justify="left",
+                      text=disclosure).grid(row=1, column=0, sticky="w", pady=(p(4), p(8)))
 
         form = ttk.Frame(body)
-        form.grid(row=2, column=0, sticky="ew")
+        form.grid(row=2, column=0, sticky="ew", pady=(p(6), 0) if embedded else 0)
         form.columnconfigure(1, weight=1)
+        self._form = form
         for row, label in enumerate(("Bot 用户名", "广告关键词")):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, p(10)))
         self._bot = tk.StringVar(win)
         self._bot_entry = ttk.Entry(form, textvariable=self._bot, width=12)
         self._bot_entry.grid(row=0, column=1, sticky="ew", pady=p(3))
-        self._load = ttk.Button(form, text="读取文件夹", command=lambda: self._start("folders"))
-        self._load.grid(row=0, column=2, sticky="e", padx=(p(8), 0))
+        self._load = ttk.Button(toolbar if embedded else form, text="读取文件夹",
+                                command=lambda: self._start("folders"))
+        if embedded:
+            self._scan_settings = ttk.Button(
+                toolbar, text="扫描设置", command=self._toggle_scan_settings, width=8)
+            self._scan_settings.pack(side="right", padx=(p(6), 0))
+            self._load.pack(side="right")
+            self._disclosure = ttk.Label(form, text=disclosure, style="Muted.TLabel", justify="left")
+            self._disclosure.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(p(4), 0))
+            form.grid_remove()
+        else:
+            self._load.grid(row=0, column=2, sticky="e", padx=(p(8), 0))
         self._alias = tk.StringVar(win)
         if embedded:
             ttk.Label(form, text="显示名称").grid(row=3, column=0, sticky="w")
@@ -164,8 +189,17 @@ class MiaomiaoDialog:
         tab_style = "Miaomiao.TNotebook"
         tab_width = max(theme.fonts["base"].measure(title) for title in (single_title, batch_title)) + p(36)
         ttk.Style(win).configure(tab_style, mintabwidth=tab_width)
-        self._tabs = ttk.Notebook(body, style=tab_style)
-        self._tabs.grid(row=3, column=0, sticky="nsew", pady=(p(8), 0))
+        if embedded:
+            panes = self._panes = ttk.Panedwindow(body, orient="vertical")
+            panes.grid(row=3, column=0, sticky="nsew", pady=(p(5), 0))
+            self._batch_share = 0.35
+            self._sash_dragging = False
+            self._tabs = ttk.Notebook(panes, style=tab_style)
+            panes.add(self._tabs, weight=1)
+        else:
+            self._panes = None
+            self._tabs = ttk.Notebook(body, style=tab_style)
+            self._tabs.grid(row=3, column=0, sticky="nsew", pady=(p(8), 0))
         single = ttk.Frame(self._tabs, padding=p(8))
         self._tabs.add(single, text=single_title)
         self._folder = ttk.Combobox(single, height=12, width=12, state="disabled")
@@ -186,21 +220,45 @@ class MiaomiaoDialog:
             self._picker.heading(key, text=title, anchor="w")
             self._picker.column(key, width=p(width), minwidth=p(56), stretch=key == "name")
 
-        self._summary = ttk.Label(body, wraplength=p(576))
-        self._summary.grid(row=4, column=0, sticky="w", pady=(p(8), p(5)))
+        if embedded:
+            media = self._media_panel = ttk.Frame(self._panes)
+            media.columnconfigure(0, weight=1)
+            media.rowconfigure(2, weight=1)
+            self._panes.add(media, weight=2)
+            # Native Treeview selection stays authoritative; the marks merely
+            # expose it and provide a click target without needing Ctrl.
+            self._selection_icons = theme.icons
+            self._marked_rows = set()
+            ttk.Label(self._picker_bar, text="文件夹", style="Section.TLabel").pack(
+                side="left", before=self._folder_count, padx=(0, p(8)))
+        else:
+            media = body
+        self._summary = ttk.Label(media, wraplength=p(576), justify="left")
+        self._summary.grid(row=0 if embedded else 4, column=0,
+                           sticky="ew" if embedded else "w", pady=(p(5 if embedded else 8), p(4)))
         self._media_bar, self._media_count, self._media_all, self._media_clear = self._selection_bar(
-            body, "" if embedded else "媒体", self._pick_media, p)
-        self._media_bar.grid(row=5, column=0, sticky="ew", pady=(0, p(4)))
+            media, "" if embedded else "媒体", self._pick_media, p)
+        if embedded:
+            ttk.Label(self._media_bar, text="附件清单", style="Section.TLabel").pack(
+                side="left", before=self._media_count, padx=(0, p(8)))
+        self._media_bar.grid(row=1 if embedded else 5, column=0, sticky="ew", pady=(0, p(4)))
         self._media_bar.grid_remove()
         columns = (("message", "消息 ID", 96), ("kind", "类型", 66),
                    ("name", "文件名", 220), ("size", "大小", 100))
-        table, self._tree = ui_theme.scrolled(body, lambda frame: ttk.Treeview(
+        if embedded:
+            self._trial_columns = tuple(key for key, _, _ in columns)
+            columns = (("folder", "文件夹", 138),) + columns
+        table, self._tree = ui_theme.scrolled(media, lambda frame: ttk.Treeview(
             frame, columns=tuple(key for key, _, _ in columns), show="headings", height=6,
             selectmode="browse"), horizontal=True)
         self._media_frame = table
-        table.grid(row=6, column=0, sticky="nsew")
-        self._tree.heading("#0", text="文件夹", anchor="w")
-        self._tree.column("#0", width=p(138), minwidth=p(60), stretch=False)
+        table.grid(row=2 if embedded else 6, column=0, sticky="nsew")
+        self._tree.heading("#0", text="选中" if embedded else "文件夹", anchor="w")
+        self._tree.column("#0", width=p(52 if embedded else 138), minwidth=p(52 if embedded else 60),
+                          stretch=False)
+        if embedded:
+            self._tree.configure(displaycolumns=self._trial_columns)
+            self._tree.bind("<Button-1>", self._toggle_media_mark, add="+")
         for key, title, width in columns:
             anchor = "e" if key == "size" else "w"
             self._tree.heading(key, text=title, anchor=anchor)
@@ -209,33 +267,49 @@ class MiaomiaoDialog:
 
         footer = self._footer = ttk.Frame(shell)
         footer.columnconfigure(0, weight=1)
-        footer.grid(row=1, column=0, columnspan=2, sticky="ew")
-        self._status = ttk.Label(footer, style="Muted.TLabel", wraplength=p(576), justify="left")
-        self._status.grid(row=0, column=0, sticky="w", pady=p(8))
         buttons = ttk.Frame(footer)
-        buttons.grid(row=1, column=0, sticky="ew")
+        if embedded:
+            # Reserve the action footer before the header or scroll
+            # viewport negotiate height inside the main window's sash.
+            footer.pack(side="bottom", fill="x", pady=(p(3), 0))
+            header.pack(side="top", fill="x")
+            viewport.pack(side="top", fill="both", expand=True)
+            summary = self._footer_info = ttk.Frame(footer)
+            summary.columnconfigure(0, weight=1)
+            separator = ttk.Separator(footer)
+            separator.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(5)))
+            summary.grid(row=1, column=0, sticky="ew")
+            buttons.grid(row=1, column=1, sticky="e")
+            self._footer_actions = buttons
+        else:
+            footer.grid(row=1, column=0, columnspan=2, sticky="ew")
+            summary = footer
+            buttons.grid(row=1, column=0, sticky="ew")
+        self._status = ttk.Label(summary, style="Muted.TLabel", wraplength=p(576), justify="left",
+                                 **({"width": 1} if embedded else {}))
+        self._status.grid(row=0, column=0, sticky="ew" if embedded else "w",
+                          pady=0 if embedded else p(8))
         buttons.columnconfigure(1, weight=1)
         self._stop = ttk.Button(buttons, text="取消本次", command=self.cancel)
-        self._stop.grid(row=0, column=0)
+        self._stop.grid(row=0, column=0, padx=(0, p(6)) if embedded else 0)
         if not embedded:
             ttk.Button(buttons, text="关闭", command=self.close).grid(row=0, column=5)
         self._trial = ui_theme.primary_button(
             buttons, "试跑并生成清单", command=lambda: self._start("preview"))
-        self._trial.grid(row=0, column=4, padx=(0, p(8)))
+        self._trial.grid(row=0, column=4, padx=(0, p(6 if embedded else 8)))
         self._restore = ttk.Button(buttons, text="恢复清单", command=lambda: self._start("restore"))
-        self._scan = ui_theme.primary_button(
-            buttons, "扫描所选", command=lambda: self._start("scan"), width=9)
-        self._download = ttk.Button(
-            footer if embedded else buttons, text="加入下载队列" if embedded else "下载所选…",
-            command=self._confirm_download,
-        )
+        scan_button = ttk.Button if embedded else ui_theme.primary_button
+        self._scan = scan_button(buttons, text="扫描所选", command=lambda: self._start("scan"), width=9)
+        download_button = ui_theme.primary_button if embedded else ttk.Button
+        self._download = download_button(
+            buttons, text="加入下载队列" if embedded else "下载所选…", command=self._confirm_download)
         for i, btn in enumerate((self._restore, self._scan), start=2):
-            btn.grid(row=0, column=i, padx=(0, p(8)))
+            btn.grid(row=0, column=i, padx=(0, p(6 if embedded else 8)))
             btn.grid_remove()
         if embedded:
-            self._target = ttk.Label(footer, style="Muted.TLabel", wraplength=p(460))
-            self._target.grid(row=2, column=0, sticky="w", pady=(p(4), 0))
-            self._download.grid(row=3, column=0, sticky="w", pady=(p(4), 0))
+            self._target = ttk.Label(summary, style="Muted.TLabel", width=1, justify="left")
+            self._target.grid(row=1, column=0, sticky="ew", pady=(p(3), 0))
+            self._download.grid(row=0, column=5, sticky="e")
         else:
             self._download.grid(row=0, column=4, padx=(0, p(8)))
         self._download.grid_remove()
@@ -265,9 +339,23 @@ class MiaomiaoDialog:
         self._media_min_height = (
             self._tree.winfo_reqheight() + table.horizontal_scrollbar.winfo_reqheight() + p(3)
         )
-        body.rowconfigure(6, minsize=self._media_min_height)
-        self._tree.configure(height=6)
-        self._picker.configure(height=4)
+        if embedded:
+            self._embedded_layout = None
+            self._header.bind("<Configure>", self._layout_embedded_header, add="+")
+            self._footer.bind("<Configure>", self._layout_embedded_footer, add="+")
+            self._download.bind("<Configure>", self._layout_embedded_footer, add="+")
+            self._footer_info.bind("<Configure>", self._wrap_embedded_footer, add="+")
+            self._media_panel.bind("<Configure>", self._wrap_embedded_media, add="+")
+            self._panes.bind("<Configure>", self._layout_embedded_panes, add="+")
+            self._panes.bind("<ButtonPress-1>", self._start_dragging_panes, add="+")
+            self._panes.bind("<ButtonRelease-1>", self._finish_dragging_panes, add="+")
+            for tree in (self._picker, self._tree):
+                tree.bind("<Configure>", self._queue_content_fit, add="+")
+            self._form.bind("<Configure>", self._wrap_scan_notice, add="+")
+        else:
+            body.rowconfigure(6, minsize=self._media_min_height)
+            self._tree.configure(height=6)
+            self._picker.configure(height=4)
         if not embedded:
             sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
             area = primary_client_area(sw, sh, theme.scale) or ClientArea(
@@ -319,11 +407,17 @@ class MiaomiaoDialog:
         canvas, body = self._content_canvas, self._body
         # First use each table's normal ability to shrink; scroll the outer
         # body only when the usable viewport cannot fit even those minima.
-        needed = body.winfo_reqheight() - max(
-            0, self._media_frame.winfo_reqheight() - self._media_min_height
-        )
-        if self._batch:
-            needed -= max(0, self._tabs.winfo_reqheight() - self._batch_min_height)
+        needed = body.winfo_reqheight()
+        if not self._embedded:
+            needed -= max(0, self._media_frame.winfo_reqheight() - self._media_min_height)
+            if self._batch:
+                needed -= max(0, self._tabs.winfo_reqheight() - self._batch_min_height)
+        else:
+            # Even in a short viewport, each pane must have room for at
+            # least one complete row. Scroll the combined body only as a
+            # fallback; do not steal space from the fixed action footer.
+            overhead = max(0, needed - self._panes.winfo_reqheight())
+            needed = max(needed, overhead + sum(self._embedded_pane_minima()))
         width, viewport = canvas.winfo_width(), canvas.winfo_height()
         height = max(viewport, needed)
         if height > viewport:
@@ -340,6 +434,20 @@ class MiaomiaoDialog:
                 self._content_focus_pending = self.window.after_idle(self._reveal_current_focus)
         if height <= viewport and canvas.canvasy(0) != 0:
             canvas.yview_moveto(0)
+        if self._embedded:
+            self._layout_embedded_panes()
+            if self._layout_changed is not None:
+                self._layout_changed()
+
+    def embedded_height_bounds(self):
+        """Client heights that keep a complete row reachable, and leave useful drag room."""
+        p = lambda value: ui_theme.px(self.window, value)
+        style = ttk.Style(self.window)
+        row = self._tree.winfo_pixels(style.lookup("Treeview", "rowheight") or p(28))
+        chrome = self._header.winfo_reqheight() + self._footer.winfo_reqheight() + p(19)
+        minimum = chrome + 2 * row + p(8)
+        preferred = chrome + sum(self._embedded_pane_minima()) + p(64)
+        return minimum, max(minimum, preferred)
 
     def _reveal_current_focus(self):
         self._content_focus_pending = None
@@ -401,9 +509,108 @@ class MiaomiaoDialog:
         # Give trial only its natural height; let both batch tables resize
         # with the dialog, leaving the footer and status outside those rows.
         self._tabs.configure(height=self._tab_pages[int(batch)].winfo_reqheight())
-        self._body.rowconfigure(3, weight=int(batch),
-                                minsize=self._batch_min_height if batch else 0)
+        if self._embedded:
+            self._layout_embedded_panes()
+        else:
+            self._body.rowconfigure(3, weight=int(batch),
+                                    minsize=self._batch_min_height if batch else 0)
         self._queue_content_fit()
+
+    def _toggle_scan_settings(self):
+        if self._form.winfo_manager():
+            self._form.grid_remove()
+            self._scan_settings.configure(text="扫描设置")
+        else:
+            self._form.grid()
+            self._scan_settings.configure(text="收起设置")
+        self._queue_content_fit()
+
+    def _layout_embedded_header(self, _event=None):
+        width = self._header.winfo_width()
+        if width <= 1:
+            return
+        stacked = width < self._header_actions.winfo_reqwidth() + ui_theme.px(self.window, 132)
+        row, col = (1, 0) if stacked else (0, 1)
+        if int(self._header_actions.grid_info()["row"]) != row:
+            self._header_actions.grid_configure(row=row, column=col)
+
+    def _layout_embedded_footer(self, _event=None):
+        width = self._footer.winfo_width()
+        if width <= 1:
+            return
+        gap = ui_theme.px(self.window, 6)
+        actions = (self._stop, self._restore, self._scan, self._download) if self._batch else (
+            self._stop, self._trial)
+        actions_width = sum(widget.winfo_reqwidth() + gap for widget in actions)
+        stacked = width < actions_width + ui_theme.px(self.window, 165)
+        separate_download = self._batch and width < actions_width
+        layout = (stacked, separate_download, self._batch)
+        if layout != self._embedded_layout:
+            self._embedded_layout = layout
+            self._footer_actions.grid_configure(row=2 if stacked else 1, column=0 if stacked else 1)
+            if self._batch:
+                self._download.grid_configure(
+                    row=int(separate_download), column=0 if separate_download else 5,
+                    columnspan=6 if separate_download else 1,
+                    pady=(gap, 0) if separate_download else 0,
+                )
+
+    @staticmethod
+    def _wrap_labels(parent, *labels):
+        width = parent.winfo_width()
+        if width > 1:
+            for label in labels:
+                if label.winfo_pixels(label.cget("wraplength") or 0) != width:
+                    label.configure(wraplength=width)
+
+    def _wrap_embedded_footer(self, _event=None):
+        self._wrap_labels(self._footer_info, self._status, self._target)
+
+    def _wrap_embedded_media(self, _event=None):
+        self._wrap_labels(self._media_panel, self._summary)
+
+    def _wrap_scan_notice(self, _event=None):
+        self._wrap_labels(self._form, self._disclosure)
+
+    def _embedded_pane_minima(self):
+        top = self._tabs.winfo_reqheight()
+        configured = self._tabs.winfo_pixels(self._tabs.cget("height") or 0)
+        if configured > 0:
+            # A horizontal scrollbar can appear after the current tab's
+            # requested height was set, so include its latest request.
+            chrome = max(0, top - configured)
+            top = max(top, self._tab_pages[int(self._batch)].winfo_reqheight() + chrome)
+        return top, self._media_panel.winfo_reqheight(), ui_theme.px(self.window, 8)
+
+    def _layout_embedded_panes(self, _event=None):
+        if not self._panes or self._sash_dragging or self._panes.winfo_height() <= 1:
+            return
+        top_min, bottom_min, sash = self._embedded_pane_minima()
+        height = self._panes.winfo_height()
+        last = max(1, height - bottom_min - sash)
+        target = max(top_min, round(height * self._batch_share)) if self._batch else top_min
+        position = min(last, target)
+        if self._panes.sashpos(0) != position:
+            self._panes.sashpos(0, position)
+
+    def _start_dragging_panes(self, event):
+        if self._panes.identify(event.x, event.y) != "":
+            if not self._batch:
+                return "break"
+            self._sash_dragging = True
+
+    def _finish_dragging_panes(self, _event):
+        if self._sash_dragging:
+            self._sash_dragging = False
+            height = self._panes.winfo_height()
+            if height > 1:
+                self._batch_share = self._panes.sashpos(0) / height
+            self._layout_embedded_panes()
+
+    def _refresh_page_identity(self):
+        name = self._bot_display_name or (self._plugin.name if self._plugin else "Bot")
+        bot = self._bot.get().strip()
+        self._account_header.configure(text=f"{name}  ·  {bot}" if bot else name)
 
     def _refresh_plugin(self, *, force=False):
         before, old_warning = self._plugin, self._plugin_warning
@@ -442,6 +649,7 @@ class MiaomiaoDialog:
                                                expected=self._scope.plugin_pin)
             self._bot_display_name = text or self._catalog.display_name or self._scope.bot_username
             self._alias.set(self._bot_display_name)
+            self._refresh_page_identity()
         except (TGDLInputError, OSError, ValueError) as exc:
             self._failed(exc)
 
@@ -450,7 +658,9 @@ class MiaomiaoDialog:
         # Give the folder column its space when it reappears; on narrow
         # windows the existing horizontal scrollbar still handles overflow.
         tree = self._tree
-        fixed = ("#0", "message", "kind", "size") if batch else ("message", "kind", "size")
+        fixed = ("message", "kind", "size")
+        if batch:
+            fixed = ("#0", "folder", *fixed) if getattr(self, "_embedded", False) else ("#0", *fixed)
         available = tree.winfo_width() - ui_theme.px(tree, 4)
         width = available - sum(tree.column(name, "width") for name in fixed)
         tree.column("name", width=max(tree.column("name", "minwidth"), width))
@@ -473,6 +683,8 @@ class MiaomiaoDialog:
         self._batch = batch
         self._size_tab_content(batch)
         self._tree.configure(show="tree headings" if batch else "headings")
+        if hasattr(self, "_trial_columns"):
+            self._tree.configure(displaycolumns="#all" if batch else self._trial_columns)
         self._fit_media_columns(batch)
         if batch:
             self._trial.grid_remove()
@@ -485,6 +697,8 @@ class MiaomiaoDialog:
             self._media_bar.grid_remove()
             self._trial.grid()
         self._reset_preview()
+        if hasattr(self, "_embedded_layout"):
+            self._layout_embedded_footer()
 
     def _pick_folders(self, all_items):
         if not self.busy and not self._confirming:
@@ -525,16 +739,54 @@ class MiaomiaoDialog:
                            or not items[int(row)].size or items[int(row)].size <= 0]
                 if ignored:
                     self._tree.selection_remove(*ignored)
+            self._sync_media_marks()
             self._controls()
+
+    def _toggle_media_mark(self, event):
+        tree = self._tree
+        if (not self._batch or tree.cget("selectmode") == "none"
+                or tree.identify_region(event.x, event.y) != "tree"):
+            return
+        row = tree.identify_row(event.y)
+        if self._result is not None and row.isdecimal():
+            items = self._result.manifest.items
+            if int(row) < len(items) and (items[int(row)].size or 0) > 0:
+                if row in tree.selection():
+                    tree.selection_remove(row)
+                else:
+                    tree.selection_add(row)
+                tree.focus(row)
+                tree.focus_set()
+        return "break"
+
+    def _sync_media_marks(self):
+        if not hasattr(self, "_marked_rows"):
+            return
+        selected = set(self._tree.selection()) if self._batch else set()
+        for row in self._marked_rows ^ selected:
+            if self._tree.exists(row):
+                self._tree.item(row, **self._mark_options(row in selected))
+        self._marked_rows = selected
+
+    def _mark_options(self, checked, *, disabled=False):
+        icon = self._selection_icons.get(
+            "check_on" if checked else "check_off_disabled" if disabled else "check_off")
+        if icon:
+            return {"image": icon}
+        return {"text": "[x]" if checked else "[ ]"}
 
     def _reset_catalog(self, *_):
         self._generation += 1
         self._scope = self._catalog = None
         package = getattr(self, "_plugin", None)
-        self._identity.configure(text=f"{package.name[:14]} · {package.pin.plugin_version}" if package else "")
-        if getattr(self, "_embedded", False):
+        embedded = getattr(self, "_embedded", False)
+        identity = ("本地已启用" if embedded else package.name[:14]) if package else ""
+        self._identity.configure(text=f"{identity} · {package.pin.plugin_version}" if package else "")
+        if embedded:
             self._bot_display_name = ""
             self._alias.set("")
+            if hasattr(self, "_marked_rows"):
+                self._refresh_page_identity()
         self._folder.set("")
         self._folder.configure(values=())
         self._picker.delete(*self._picker.get_children())
@@ -545,11 +797,14 @@ class MiaomiaoDialog:
         self._rendered_items = ()
         self._submitted_selection = None
         self._tree.delete(*self._tree.get_children())
-        self._summary.configure(text="媒体清单")
+        if hasattr(self, "_marked_rows"):
+            self._marked_rows.clear()
+        embedded = getattr(self, "_embedded", False)
+        self._set_summary(("" if self._batch else "附件清单") if embedded else "媒体清单")
         if getattr(self, "_preferences", None) and not self._plugin:
             message = self._plugin_warning or "当前账号未启用插件，请先打开「插件设置」导入并启用。"
         elif self._catalog is None:
-            message = ("请核对 Bot 用户名，点击「读取文件夹」后才会联系 Bot。"
+            message = ("请核对 Bot 用户名，「读取文件夹」会发送 /start 并点击菜单，不会自动下载。"
                        if getattr(self, "_plugin", None) and self._bot.get().strip()
                        else "请填写 Bot 的 @用户名，不要填写分享链接或分享码。")
         elif not _keywords(self._words.get()):
@@ -613,6 +868,8 @@ class MiaomiaoDialog:
         self._tabs.tab(1, state="disabled" if not self._batch_submit or (not self._batch and locked) else "normal")
         self._tree.configure(selectmode="none" if not can_pick else ("extended" if self._batch else "browse"))
         if not self._batch:
+            if embedded:
+                self._set_download_target("")
             return
         self._picker.configure(selectmode="extended" if ready else "none")
         total = len(self._catalog.folders) if self._catalog else 0
@@ -636,13 +893,32 @@ class MiaomiaoDialog:
             archives = tuple(i for i in items if i.kind == "archive")
             warning = f" · 含压缩包 {len(archives)} 个，{_size(archives)}" if archives else ""
             target = self._scope.output_dir / "Bot" / str(self._scope.catalog.bot_id) if self._scope else ""
-            self._target.configure(text=f"保存至：{target}{warning}" if target else "")
+            self._set_download_target(f"保存至：{target}{warning}" if target else "")
             self._download.configure(
                 text=f"加入下载队列 · {len(items)} 个 · {_size(items)}" if items else "加入下载队列",
                 state=state if self._complete() and items and items != self._submitted_selection else "disabled",
             )
+            if hasattr(self, "_embedded_layout"):
+                self._layout_embedded_footer()
         else:
             self._download.configure(state=state if items and not unknown else "disabled")
+
+    def _set_download_target(self, text):
+        self._target.configure(text=text)
+        if getattr(self, "_panes", None) is not None:
+            if text and not self._target.winfo_manager():
+                self._target.grid()
+            elif not text and self._target.winfo_manager():
+                self._target.grid_remove()
+
+    def _set_summary(self, text):
+        self._summary.configure(text=text)
+        if getattr(self, "_panes", None) is not None:
+            if text and not self._summary.winfo_manager():
+                self._summary.grid()
+            elif not text and self._summary.winfo_manager():
+                self._summary.grid_remove()
+            self._queue_content_fit()
 
     def _ask(self, title, text):
         self._confirming = True
@@ -817,7 +1093,8 @@ class MiaomiaoDialog:
         self._scope, self._catalog = result, result.catalog
         self._account_label = result.account_label or self._account_label
         self._account_header.configure(text=f"当前账号：{self._account_label}")
-        self._identity.configure(text=f"Bot ID：{self._catalog.bot_id}")
+        enabled = "本地已启用 · " if getattr(self, "_embedded", False) and getattr(self, "_plugin", None) else ""
+        self._identity.configure(text=f"{enabled}Bot ID：{self._catalog.bot_id}")
         if getattr(self, "_embedded", False):
             display = result.catalog.display_name or result.bot_username
             try:
@@ -828,6 +1105,8 @@ class MiaomiaoDialog:
                 pass
             self._bot_display_name = display
             self._alias.set(display)
+            if hasattr(self, "_marked_rows"):
+                self._refresh_page_identity()
         # Button numbers can restart on each page; only the display is global.
         self._folder.configure(values=tuple(
             f"{ordinal} · {f.name}（{f.count} 条）"
@@ -874,6 +1153,8 @@ class MiaomiaoDialog:
                   and all(key(a) == key(b) for a, b in zip(previous, items)))
         if not prefix:
             self._tree.delete(*self._tree.get_children())
+            if hasattr(self, "_marked_rows"):
+                self._marked_rows.clear()
         first = len(previous) if prefix else 0
         for i in range(first, len(items)):
             self._insert_row(i, items[i])
@@ -883,7 +1164,8 @@ class MiaomiaoDialog:
                             or (key(item) not in previous_keys and item.kind != "archive")))
         if tuple(sorted(self._tree.selection())) != tuple(sorted(wanted)):
             self._tree.selection_set(wanted)
-        self._summary.configure(text=_summary(manifest))
+        self._sync_media_marks()
+        self._set_summary(_summary(manifest))
 
     def _insert_row(self, index, item):
         kinds = {"photo": "图片", "video": "视频", "animation": "GIF", "archive": "压缩包"}
@@ -894,15 +1176,20 @@ class MiaomiaoDialog:
             suffix = item.media_suffix or item.archive_suffix
             name = (f"{item.message_day}_{item.media_id}{suffix}" if item.message_day and suffix
                     else "保存名待核对")
-        self._tree.insert("", "end", iid=str(index), text=f"{numbers[item.folder]} · {item.folder.name}", values=(
-            item.message_id, kinds.get(item.kind, item.kind), name,
-            "未知" if not item.size else format_transfer_size(item.size)))
+        folder = f"{numbers[item.folder]} · {item.folder.name}"
+        values = (item.message_id, kinds.get(item.kind, item.kind), name,
+                  "未知" if not item.size else format_transfer_size(item.size))
+        if hasattr(self, "_marked_rows"):
+            self._tree.insert("", "end", iid=str(index), values=(folder, *values),
+                              **self._mark_options(False, disabled=not item.size or item.size <= 0))
+        else:
+            self._tree.insert("", "end", iid=str(index), text=folder, values=values)
 
     def _display(self, manifest: Manifest):
         self._tree.delete(*self._tree.get_children())
         for index, item in enumerate(manifest.items):
             self._insert_row(index, item)
-        self._summary.configure(text=_summary(manifest))
+        self._set_summary(_summary(manifest))
 
     def _failed(self, exc):
         self.busy = False

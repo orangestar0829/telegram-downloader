@@ -862,6 +862,20 @@ def test_embedded_bot_adds_verified_folders_and_hands_off_once(tmp_path, tk_wind
             d.close()
 
 
+def test_switching_to_single_trial_clears_old_batch_download_target(dialog):
+    d = dialog
+    d._embedded = d._batch = True
+    d._alias_entry, d._save_alias, d._target = Mock(), Mock(), Mock()
+    d._target.configure(text="保存至：示例目录 · 含压缩包 1 个")
+    d._tabs.index.return_value = 0
+    d._change_tab()
+    assert not d._batch
+    d._target.configure.assert_called_with(text="")
+    d._download.grid_remove.assert_called_once()
+    d._submit.assert_not_called()
+    d._batch_submit.assert_not_called()
+
+
 def test_embedded_selection_updates_incrementally_without_second_confirmation(dialog):
     d = dialog
     d._embedded = d._batch = True
