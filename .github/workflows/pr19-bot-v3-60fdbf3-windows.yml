@@ -1,0 +1,67 @@
+name: PR19 Bot v3 Windows corrected validation
+on:
+  push:
+    branches: [ci/pr19-bot-v3-60fdbf3-windows]
+permissions:
+  contents: read
+jobs:
+  windows-offline:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      EXPECTED_SOURCE: bec45f45229efde5245761254c994e0cee91d6a5
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: bec45f45229efde5245761254c994e0cee91d6a5
+          persist-credentials: false
+      - name: Verify source
+        shell: pwsh
+        run: |
+          $resolved = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $resolved -ne $env:EXPECTED_SOURCE) { throw 'Unexpected source commit' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -ne '60fdbf3799561b4d6929b720c247e2a9162604fb') { throw 'Unexpected source tree' }
+          Write-Host "Validated source $resolved tree $tree"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+      - name: Install locked Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Compile and check native Tk availability
+        shell: pwsh
+        run: |
+          python -m compileall -q tgdl tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import tkinter as tk; root = tk.Tk(); print('Native Tcl/Tk', root.tk.call('info', 'patchlevel')); root.destroy()"
+      - name: Re-run all ten Windows failures before the full suite
+        shell: pwsh
+        run: |
+          $focus = Join-Path $env:RUNNER_TEMP 'pr19-bot-v3-focus.xml'
+          $nodes = @(
+            'tests/test_miaomiao_archives.py::test_legacy_prefix_retained_then_archive_resumes_and_restores_with_suffix',
+            'tests/test_miaomiao_archives.py::test_large_archive_counts_as_large_for_admission_without_allocating_it',
+            'tests/test_miaomiao_bot.py::test_single_folder_trial_26_then_35_ignores_ad_albums_and_stops_at_terminal',
+            'tests/test_miaomiao_ui.py::test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer',
+            'tests/test_miaomiao_ui.py::test_embedded_bot_adds_verified_folders_and_hands_off_once',
+            'tests/test_realtime_push_dispatch.py::test_fifth_photo_uses_idle_or_just_released_slot_without_reread[3]',
+            'tests/test_unreadable_monitor.py::test_monitor_workers_distinguish_empty_reply_rpc_failure_and_payload_failure[scheduled-secondary]'
+          )
+          python -m pytest -q -rs --junitxml $focus @nodes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import sys, xml.etree.ElementTree as e; cases = list(e.parse(sys.argv[1]).iter('testcase')); assert len(cases) == 10 and not any(x.find(t) is not None for x in cases for t in ('skipped', 'failure', 'error')), 'Not all ten original failures were exercised and green'; print('Focused Windows verification: 10/10, zero skipped')" $focus
+      - name: Run entire offline suite and require Bot Tk smoke
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'pr19-bot-v3-junit.xml'
+          python -m pytest -q -rs --junitxml $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import sys, xml.etree.ElementTree as e; cases = [x for x in e.parse(sys.argv[1]).iter('testcase') if x.get('name') == 'test_embedded_bot_adds_verified_folders_and_hands_off_once']; assert len(cases) == 1 and all(cases[0].find(t) is None for t in ('skipped', 'failure', 'error')), 'Native Bot Tk test did not pass'; print('Native Bot Tk test passed without skip')" $report
