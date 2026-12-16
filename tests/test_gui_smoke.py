@@ -90,7 +90,7 @@ def test_split_prefers_full_log_height_when_space_is_available():
     assert split(540, main_height=405, log_height=365) == 320
 
 
-def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
+def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch, *, prepare_app=None):
     monkeypatch.setattr(gui, "load_sidebar_state", lambda: (True, None))
     app = object.__new__(gui._App)
     app.root, app.tk, app.ttk, app.scrolledtext = root, tk, ttk, scrolledtext
@@ -106,6 +106,8 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
     for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var", "p_no_previews",
                  "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
         setattr(app, name, tk.BooleanVar(root))
+    if prepare_app is not None:
+        prepare_app(app)
     app._build_ui()
     root.update()
     for i in range(30):
@@ -142,6 +144,84 @@ def _settle(root, seconds=0.8):
     while time.monotonic() < deadline:
         root.update()
         time.sleep(0.05)
+
+
+def test_main_window_bot_tab_reuses_theme_and_opens_plugin_settings(monkeypatch, tmp_path, tk_window):
+    from tkinter import scrolledtext, ttk
+
+    from tgdl import bot_plugin_ui, manual_queue_ui, ui_theme
+
+    tk, root = tk_window
+    root.geometry("1100x900")
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+    monkeypatch.setattr(gui, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(manual_queue_ui, "data_dir", lambda: tmp_path)
+    account = ["default"]
+
+    def prepare_app(app):
+        app._closing = False
+        app._selected_view_account = lambda: account[0]
+        app._manual_account_blocked = lambda _account: False
+        app._submit_miaomiao_trial = lambda *args, **kwargs: pytest.fail("unexpected Bot request")
+
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch,
+                                   prepare_app=prepare_app)
+    theme = app._ui
+    previous_tab = app.feature_tabs.select()
+    assert previous_tab != str(app._bot_page)
+
+    opened = []
+
+    def show_without_modal_wait(settings):
+        # Only avoid the blocking modal loop. Create and map the real settings
+        # window through the actual button callback.
+        window = settings.window
+        try:
+            window.deiconify()
+            root.update()
+            descendants = list(window.winfo_children())
+            for widget in descendants:
+                descendants.extend(widget.winfo_children())
+            import_button = next((widget for widget in descendants
+                                  if isinstance(widget, ttk.Button)
+                                  and widget.cget("text") == "导入插件"), None)
+            opened.append((window.title(), bool(window.winfo_viewable()),
+                           bool(import_button and import_button.winfo_viewable()),
+                           ui_theme.ensure_theme(window) is theme))
+        finally:
+            window.destroy()
+
+    monkeypatch.setattr(bot_plugin_ui.PluginDialog, "show", show_without_modal_wait)
+
+    def enter_bot():
+        app.feature_tabs.select(app._bot_page)
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        dialog = app._miaomiao_dialog
+        assert dialog.window.winfo_viewable()
+        assert dialog._plugin_button.cget("text") == "插件设置"
+        assert dialog._plugin_button.winfo_viewable()
+        assert ui_theme.theme_of(dialog.window) is theme
+        dialog._plugin_button.invoke()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        assert opened[-1] == ("Bot 插件设置", True, True, True)
+        return dialog
+
+    first = enter_bot()
+    app.feature_tabs.select(previous_tab)
+    root.update()
+    assert not first.window.winfo_viewable()
+    assert enter_bot() is first
+
+    # A different local account causes the real tab callback to build the
+    # embedded controls again, still using the original Tk interpreter.
+    app.feature_tabs.select(previous_tab)
+    root.update()
+    account[0] = "aabbccddeeff0011"
+    assert enter_bot() is not first
+    assert not first.window.winfo_exists()
+    assert len(opened) == 3
 
 
 def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(tk_window, monkeypatch):
