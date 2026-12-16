@@ -14,7 +14,9 @@ from tgdl import miaomiao_batch as batch, miaomiao_queue as queue, miaomiao_ui a
 from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.errors import TGDLInputError
 from tgdl.miaomiao_bot import Catalog, Folder, Item, Manifest
-from tgdl.miaomiao_bridge import BatchRequest, CatalogScope, LoginPin, submit_batch
+from tgdl.miaomiao_bridge import BatchRequest, CatalogScope, LoginPin, run_queued_batch, submit_batch
+from tgdl.miaomiao_preferences import BotPreferences
+from tgdl.slots import SlotCoordinator
 
 
 @pytest.fixture
@@ -26,6 +28,9 @@ def case(tmp_path, monkeypatch):
     c.runtime.client = SimpleNamespace(session=object(), get_me=AsyncMock(return_value=SimpleNamespace(id=321)))
     monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: tmp_path)
     monkeypatch.setattr(queue, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr("tgdl.manual_queue_ui.data_dir", lambda: tmp_path)
+    c.app._slots = SlotCoordinator()
+    c.app._register_download_source(queue.SOURCE_KEY, run_queued_batch)
     return c
 
 
@@ -35,7 +40,7 @@ def _request(app):
     scope = CatalogScope(Catalog(70, (folder,)), job.account, 321, "@example_bot", 1,
                          job.settings.download_dir, LoginPin.capture(app, job, 321))
     req = BatchRequest(scope, (folder,), ("赞助", "广告"))
-    item = Item(folder, 100, None, 4, "video", "sea.mp4", 888)
+    item = Item(folder, 100, None, 4, "video", "sea.mp4", 888, message_day="20261216", media_suffix=".mp4")
     part = Manifest(70, (item,), 0, (folder,), 1)
     result = batch.BatchResult(part, (part,), job.account, 321, 1, req.selected, req.keywords, "hash")
     return req, result, req.ticket(result, (item,))
@@ -69,7 +74,14 @@ def test_nested_delete_prompt_rechecks_bot_until_tk_retires_job(case, monkeypatc
 
         monkeypatch.setattr(batch, "restore_batch", read)
         monkeypatch.setattr(batch, "scan_selected", run)
-        monkeypatch.setattr(queue, "download_confirmed", run)
+        if action == "download":
+            # Exercise the real consent/SQLite boundary, not a Bot-private transfer.
+            accept = app._manual_queue.accept
+            def persist(*args, **kwargs):
+                read()
+                return accept(*args, **kwargs)
+            monkeypatch.setattr(app._manual_queue, "accept", persist)
+            monkeypatch.setattr(app, "_schedule_queued_downloads", Mock())
         with monkeypatch.context() as patch:
             def while_confirming(*args, **kwargs):
                 _submit(app, "restore" if cancel else action, reviewed)
@@ -81,8 +93,9 @@ def test_nested_delete_prompt_rechecks_bot_until_tk_retires_job(case, monkeypatc
             assert case.notices and not case.win.destroyed and not case.runtime.stop_event.is_set()
             _retained(case)
             await asyncio.wait_for(started.wait(), timeout=3)
-            job = app._manual_jobs[app._miaomiao_button]
-            assert job in case.runtime.manual_actions and job.transfer == (action == "download")
+            job, = app._manual_jobs.values()
+            assert job in case.runtime.manual_actions and not job.transfer
+            assert (app._miaomiao_button in app._manual_jobs) == (action != "download")
             if cancel:
                 app._interrupt_miaomiao_trial(job.stop)
                 # Dispatch the thread-safe cancel, then deliver it to the coroutine.
@@ -96,6 +109,9 @@ def test_nested_delete_prompt_rechecks_bot_until_tk_retires_job(case, monkeypatc
             await app.loop.drain()
         if cancel:
             assert app.loop.futures[0].cancelled()
+        elif action == "download":
+            accepted = app.loop.futures[0].result()
+            assert app._manual_queue.get(accepted.key, case.key) == accepted
         else:
             assert app.loop.futures[0].result() is reviewed[1]
         assert not case.runtime.manual_actions
@@ -105,6 +121,13 @@ def test_nested_delete_prompt_rechecks_bot_until_tk_retires_job(case, monkeypatc
         while case.timers:
             case.timers.pop(0)()
         assert not app._manual_jobs
+        if action == "download":
+            app._confirm_delete_account(case.key, case.win)
+            assert "下载待办" in case.notices[-1][1]
+            _retained(case)
+            # This is the same durable intent as the UI's explicit "取消剩余".
+            app._queued_ready.pop(accepted.key)
+            app._manual_queue.cancel(accepted.key, case.key)
         poll = _begin(case)
         _stopped(case)
         poll()
@@ -113,39 +136,36 @@ def test_nested_delete_prompt_rechecks_bot_until_tk_retires_job(case, monkeypatc
     asyncio.run(scenario())
 
 
-def test_owned_dialog_blocks_delete_from_construction_through_confirmation(case, dialog, monkeypatch):
-    app = case.app
-    request, result, _ = _request(app)
+def _select_bot_tab(app):
+    app._bot_page = Mock()
+    app.feature_tabs = Mock()
+    app.feature_tabs.select.return_value = str(app._bot_page)
 
-    def open_dialog(parent, label, submit, *, interrupt, batch_submit):
-        app._confirm_delete_account(case.key, case.win)  # Tk may process events during construction.
+
+def test_embedded_idle_tab_does_not_block_delete_but_constructor_and_modal_do(case, dialog, monkeypatch):
+    app = case.app
+    request, _result, _ticket = _request(app)
+    _select_bot_tab(app)
+
+    def open_dialog(parent, label, submit, *, interrupt, batch_submit, embedded, preferences):
+        app._confirm_delete_account(case.key, case.win)  # Tk may reenter during construction.
+        assert embedded and preferences.path.name == "miaomiao.json"
         dialog._submit, dialog._batch_submit = submit, batch_submit
+        dialog._embedded = embedded
         dialog.window.winfo_exists.return_value = True
         dialog.window.destroy.side_effect = lambda: setattr(dialog.window.winfo_exists, "return_value", False)
         return dialog
 
     monkeypatch.setattr(ui, "MiaomiaoDialog", open_dialog)
     app._open_miaomiao_trial()
-    assert not case.prompts and not case.win.destroyed
-    app._confirm_delete_account(case.key, case.win)  # No catalog yet.
-    assert not case.prompts and not case.win.destroyed
-    dialog._generation = 1
-    dialog._accept_catalog(request.scope)
-    dialog._batch = True
-    dialog._picker.selection.return_value = ("0",)
-    dialog._accept_batch(request, result)
-    dialog._tree.selection.return_value = ("0",)
-
-    def prompt(*args, **kwargs):
-        assert dialog._confirming and kwargs["default"] == "no"
-        app._confirm_delete_account(case.key, case.win)
-        return False
-
-    monkeypatch.setattr(ui.messagebox, "askyesno", prompt)
-    dialog._confirm_download()
-    assert len(case.notices) == 3 and not case.prompts and not app.loop.tasks
+    assert len(case.notices) == 1 and not case.prompts and not case.win.destroyed
+    assert app._account_delete_blocker(case.key) is None  # A permanent, idle tab is not work.
+    dialog._confirming = True  # The nested resume confirmation spans Tk events.
+    app._confirm_delete_account(case.key, case.win)
+    assert len(case.notices) == 2 and not case.prompts and not app.loop.tasks
     _retained(case)
-    dialog.close()
+    dialog._confirming = False
+    app.feature_tabs.select.return_value = ".other-page"
     poll = _begin(case)
     _stopped(case)
     poll()
@@ -181,42 +201,48 @@ def test_delete_reservation_fences_stale_bot_callbacks_even_before_account_switc
 
 
 @pytest.mark.parametrize("state", ["idle", "busy", "confirming"])
-def test_reopening_bot_on_another_account_does_not_rebind_old_window(case, monkeypatch, state):
+def test_reopening_bot_on_another_account_does_not_rebind_old_page(case, monkeypatch, state):
     app = case.app
+    _select_bot_tab(app)
     old, new = Mock(), Mock()
-    for window in old, new:
-        window.busy, window._confirming, window._closing, window._scope = False, False, False, None
+    for page in old, new:
+        page.busy, page._confirming, page._closing, page._scope = False, False, False, None
+        page.window.winfo_exists.return_value = True
     old.busy, old._confirming = state == "busy", state == "confirming"
-    old.window.winfo_exists.return_value = True
-    old.close.side_effect = lambda: setattr(old.window.winfo_exists, "return_value", False)
-    constructor = Mock(side_effect=[old, new])
-    monkeypatch.setattr(ui, "MiaomiaoDialog", constructor)
+    def close():
+        if not old.busy:
+            old.window.winfo_exists.return_value = False
+    old.close.side_effect = close
+    factory = Mock(side_effect=[old, new])
+    monkeypatch.setattr(ui, "MiaomiaoDialog", factory)
     app._open_miaomiao_trial()
     app._switch_main_account(DEFAULT_ACCOUNT)
-    app._open_miaomiao_trial()
     if state != "idle":
-        old.close.assert_not_called()
-        assert app._miaomiao_dialog is old and constructor.call_count == 1
+        assert app._miaomiao_dialog is old and factory.call_count == 1
+        assert old.close.call_count == (1 if state == "busy" else 0)
+        if state == "busy":
+            old.window.winfo_exists.return_value = False  # Original owner's cleanup retired it.
+        else:
+            old._confirming = False  # The original modal has returned.
+        case.timers.pop(0)()
     else:
         old.close.assert_called_once()
-        assert app._miaomiao_dialog is new and constructor.call_count == 2
-        app._switch_main_account(case.key)
-        poll = _begin(case)
-        _stopped(case)
-        poll()
-        assert not case.session.exists()
-        new.close.assert_not_called()
+    assert app._miaomiao_dialog is new and factory.call_count == 2
+    assert app._miaomiao_dialog_account == DEFAULT_ACCOUNT
 
 
-def test_other_accounts_confirmed_bot_transfer_survives_delete(case, tmp_path, monkeypatch):
+def test_other_accounts_confirmed_bot_transfer_survives_delete(case, tmp_path):
     app = case.app
     app._switch_main_account(DEFAULT_ACCOUNT)
     app.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=321)))
     app.settings = SimpleNamespace(download_dir=tmp_path)
     reviewed = _request(app)
     report = queue.DownloadReport(1, 0, 0, 0)
-    download = AsyncMock(return_value=report)
-    monkeypatch.setattr(queue, "download_confirmed", download)
+    async def run(batch, store, _client, _settings, **controls):
+        store.completed(batch, 0)
+        return report
+    download = AsyncMock(side_effect=run)
+    app._register_download_source(queue.SOURCE_KEY, download)
 
     async def scenario():
         future = _submit(app, "download", reviewed)
@@ -226,9 +252,18 @@ def test_other_accounts_confirmed_bot_transfer_survives_delete(case, tmp_path, m
         poll()
         assert not case.session.exists() and not case.notices
         await app.loop.drain()
-        assert future.result() is report and download.await_count == 1
-        assert download.await_args.args[0] is app.client
-        assert download.await_args.kwargs["account_id"] == DEFAULT_ACCOUNT
+        accepted = future.result()
+        assert accepted.account == DEFAULT_ACCOUNT
+        assert app._manual_queue.get(accepted.key, DEFAULT_ACCOUNT) == accepted
+        download.assert_not_awaited()
+        while case.timers:
+            case.timers.pop(0)()
+        await app.loop.drain()
+        while case.timers:
+            case.timers.pop(0)()
+        download.assert_awaited_once()
+        assert download.await_args.args[0] == accepted and download.await_args.args[2] is app.client
+        assert not app._manual_queue.pending(DEFAULT_ACCOUNT)
 
     asyncio.run(scenario())
 
@@ -239,6 +274,8 @@ def test_delete_keeps_bot_media_and_both_ledgers_without_adopting_them_on_readd(
     clip = case.session.parent / "妙妙屋" / "70" / "1-1" / "videos" / item.file_name
     clip.parent.mkdir(parents=True)
     clip.write_bytes(b"data")
+    prefs = BotPreferences(tmp_path, case.key)
+    prefs.remember("@example_bot")
     options = dict(bot_username=ticket.bot_username, catalog=request.scope.catalog,
                    selected=request.selected, keywords=request.keywords, account_id=case.key,
                    telegram_id=ticket.user_id, generation=1, checkpoint_dir=tmp_path / "miaomiao")
@@ -250,7 +287,7 @@ def test_delete_keeps_bot_media_and_both_ledgers_without_adopting_them_on_readd(
     poll = _begin(case)
     _stopped(case)
     poll()
-    assert not case.session.exists() and clip.read_bytes() == b"data"
+    assert not case.session.exists() and not prefs.path.exists() and clip.read_bytes() == b"data"
     registry = AccountRegistry(tmp_path)
     assert case.account not in registry.accounts()
     added = registry.add(case.account.name)

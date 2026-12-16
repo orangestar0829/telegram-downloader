@@ -2076,23 +2076,9 @@ async def download_many(
         raise ValueError("retries must be between 0 and 5")
     if not 1 <= chunk_concurrency <= 8:
         raise ValueError("chunk_concurrency must be between 1 and 8")
-    pending: set[asyncio.Task[Path | None]] = set()
+    from tgdl.manual_queue import run_ordinary_items
+
     saved: list[Path] = []
-
-    async def collect_one() -> None:
-        nonlocal pending
-        finished, pending = await asyncio.wait(
-            pending, return_when=asyncio.FIRST_COMPLETED
-        )
-        # Retrieve even simultaneous terminal errors; the first still stops
-        # this batch and the outer finally drains unfinished transfers.
-        outcomes = await asyncio.gather(*finished, return_exceptions=True)
-        for path in outcomes:
-            if isinstance(path, BaseException):
-                raise path
-            if path is not None:
-                saved.append(path)
-
     waiting_for_capacity = False
 
     async def transfer(message, dest_dir, base):
@@ -2170,18 +2156,9 @@ async def download_many(
             if token is not None:
                 gui_slots.release(token)
 
-    try:
-        async for message, dest_dir, base in jobs:
-            while len(pending) >= concurrency:
-                await collect_one()
-            if stop_event is not None and stop_event.is_set():
-                break
-            pending.add(asyncio.create_task(transfer(message, dest_dir, base)))
-        while pending:
-            await collect_one()
-    finally:
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+    await run_ordinary_items(
+        jobs, lambda item: transfer(*item), concurrency=concurrency,
+        stopped=stop_event.is_set if stop_event is not None else None,
+        on_result=lambda path: saved.append(path) if path is not None else None,
+    )
     return saved

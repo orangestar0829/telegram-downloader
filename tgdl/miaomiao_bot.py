@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import re
 import unicodedata
@@ -18,7 +19,7 @@ from telethon import TelegramClient, types as tl
 from telethon.errors import FloodWaitError, FloodPremiumWaitError
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
-from tgdl.downloader import _media_variant, classify_message, document_filename
+from tgdl.downloader import ANIM_EXTS, IMAGE_EXTS, VIDEO_EXTS, _media_variant, classify_message, document_filename
 from tgdl.errors import TGDLInputError
 
 _POLL_SECONDS = 1.0
@@ -114,6 +115,7 @@ class Folder:
 class Catalog:
     bot_id: int
     folders: tuple[Folder, ...]
+    display_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,8 @@ class Item:
     media_id: int
     caption_digest: str = sha256(b"").hexdigest()
     archive_suffix: str = ""
+    message_day: str = ""  # The date supplied by the verified Bot message.
+    media_suffix: str = ""  # Safe suffix from the native resolver, not a remote basename.
 
 
 @dataclass(frozen=True)
@@ -512,11 +516,13 @@ def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
         kind = "archive"
     else:
         kind = classify_message(message)
-        if not kind:
+        if not kind or not suffix or suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS:
             return None
     name = name or f"{message.id}{suffix or ''}"
     return Item(folder, message.id, message.grouped_id, size, kind, name, payload.id,
-                sha256(_text(message).encode()).hexdigest(), archive_suffix)
+                sha256(_text(message).encode()).hexdigest(), archive_suffix,
+                message.date.strftime("%Y%m%d") if isinstance(message.date, datetime) else "",
+                archive_suffix or (suffix or "").lower())
 
 
 def _group(msg):
@@ -817,7 +823,8 @@ async def list_folders(client, bot_username: str, *, progress=None, cancelled=No
     folders = []
     async for _, page in trial.pages():
         folders.extend(page)
-    return Catalog(bot.id, tuple(folders))
+    name = " ".join(part for part in (bot.first_name, bot.last_name) if part)
+    return Catalog(bot.id, tuple(folders), name)
 
 
 async def scan_folders(client, bot_username: str, selected: Sequence[Folder],

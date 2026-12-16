@@ -757,3 +757,116 @@ def test_queued_checkpoint_rechecks_before_sqlite_open(dialog, tmp_path, monkeyp
             assert "重新读取文件夹" in dialog._status.configure.call_args.kwargs["text"]
 
     asyncio.run(scenario())
+
+
+def test_embedded_bot_adds_verified_folders_and_hands_off_once(tmp_path):
+    from tkinter import ttk
+    from tgdl.miaomiao_preferences import BotPreferences
+
+    _tk, root = _tk_root()
+    root.tk.call("tk", "scaling", 2.0)
+    root.geometry("939x664")
+    initial_rpc, batch_rpc, cancel = Mock(), Mock(), Mock()
+    prefs = BotPreferences(tmp_path, "A".lower())
+    prefs.remember("@example_bot")
+    tabs = ttk.Notebook(root)
+    tab = ttk.Frame(tabs)
+    tabs.add(tab, text="Bot")
+    tabs.pack(fill="both", expand=True)
+    d = MiaomiaoDialog(tab, "测试账号", initial_rpc, batch_submit=batch_rpc,
+                     interrupt=cancel, embedded=True, preferences=prefs)
+    d.window.pack(fill="both", expand=True)
+    root.update()
+    try:
+        assert d._bot.get() == "@example_bot" and d._batch
+        initial_rpc.assert_not_called()
+        batch_rpc.assert_not_called()
+        folders = (Folder(1, "one", 1, 1), Folder(2, "two", 3, 1))
+        scope = replace(SCOPE, generation=d._generation,
+                        catalog=Catalog(70, folders, "验证后的默认 Bot"), output_dir=tmp_path / "out")
+        d._accept_catalog(scope)
+        d._alias.set("我的资源")
+        d._remember_alias()
+        assert prefs.alias(70) == "我的资源"
+        root.update()
+        d._picker.selection_set(("0", "1"))
+        root.update()
+        request = d._selection()
+        assert request.selected == folders
+        one = Item(folders[0], 103, None, 4, "video", "private.mp4", 101,
+                   message_day="20261216", media_suffix=".mp4")
+        two = Item(folders[1], 104, None, 4, "photo", "private.jpg", 102,
+                   message_day="20261216", media_suffix=".jpg")
+        archive = Item(folders[1], 105, None, 5, "archive", "private.zip", 103,
+                       archive_suffix=".zip", message_day="20261216", media_suffix=".zip")
+        first = Manifest(70, (one,), 0, (folders[0],), 1)
+        last = Manifest(70, (two, archive), 0, (folders[1],), 3, count_only=1)
+        complete = Manifest(70, (one, two, archive), 0, folders, 4, count_only=1)
+        partial_result = BatchResult(first, (first,), "A", 321, d._generation, folders, ("赞助",), "plan")
+        entire_result = replace(partial_result, manifest=complete, folders=(first, last))
+        scanning = Future()
+        batch_rpc.return_value = scanning
+        d._start("scan")
+        batch_rpc.call_args.kwargs["on_checkpoint"](partial_result)
+        d.window.after_cancel(d._timer)
+        d._poll(scanning, [], "scan", (), request, [partial_result])
+        assert d._tree.get_children() == ("0",) and d._tree.selection() == ("0",)
+        assert str(d._download.cget("state")) == "disabled"
+        d._tree.selection_remove("0")
+        scanning.set_result(entire_result)
+        d.window.after_cancel(d._timer)
+        d._poll(scanning, [], "scan", (), request, [])
+        root.update()
+        assert d._tree.get_children() == ("0", "1", "2") and d._tree.selection() == ("1",)
+        d._media_all.invoke()
+        assert d._tree.selection() == ("0", "1", "2") and d._download.winfo_viewable()
+        assert "3 个" in str(d._download.cget("text")) and "压缩包 1 个" in str(d._target.cget("text"))
+        d._ask = Mock(side_effect=AssertionError("second consent dialog was opened"))
+        batch_rpc.return_value = _done(object())
+        d._download.invoke()
+        d._download.invoke()
+        assert [call.args[0] for call in batch_rpc.call_args_list] == ["scan", "download"]
+        accepted = batch_rpc.call_args.kwargs
+        assert accepted["display"] == "我的资源" and [item.media_id for item in accepted["ticket"].selected_items] == [101, 102, 103]
+        d.close()
+        cancel.assert_not_called()
+    finally:
+        root.destroy()
+
+
+def test_embedded_selection_updates_incrementally_without_second_confirmation(dialog):
+    d = dialog
+    d._embedded = d._batch = True
+    d._rendered_items, d._submitted_selection = (), None
+    d._busy_action = "scan"
+    d._insert_row = Mock()
+    d._check_login = Mock(return_value=True)
+    d._launch = Mock()
+    d._ask = Mock(side_effect=AssertionError("second consent dialog was opened"))
+    d._selection = Mock()
+    d._request = d._selection.return_value
+    item = MEDIA[0]
+    photo = replace(item, message_id=302, kind="photo", media_id=9902)
+    archive = replace(item, message_id=303, kind="archive", media_id=9903, archive_suffix=".zip")
+    unknown = replace(item, message_id=304, size=None, media_id=9904)
+    selected = []
+    d._tree.selection.side_effect = lambda: tuple(selected)
+    d._tree.selection_set.side_effect = lambda rows: selected.__setitem__(slice(None), rows)
+    first = replace(MANIFEST, items=(item,))
+    final = replace(first, items=(item, photo, archive, unknown))
+    d._display_incremental(first)
+    assert selected == ["0"]
+    selected.clear()
+    d._display_incremental(final)
+    assert selected == ["1"] and d._insert_row.call_count == 4
+    d._result = Mock(manifest=final)
+    d._complete = Mock(return_value=False)
+    d._pick_media(True)
+    assert selected == ["0", "1", "2"]
+    d._confirm_download()
+    d._launch.assert_not_called()
+    d._complete.return_value = True
+    d._confirm_download()
+    d._launch.assert_called_once_with("download", request=d._request, ticket=d._request.ticket.return_value)
+    assert d._request.ticket.call_args.args[-1] == (item, photo, archive)
+    d._ask.assert_not_called()

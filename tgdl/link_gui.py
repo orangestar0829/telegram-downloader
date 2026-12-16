@@ -74,10 +74,6 @@ class LinkDownloadUI:
         self._link_stop = ttk.Button(bar, text="取消本次", state="disabled",
                                      command=lambda: self._cancel_link(self._selected_view_account()))
         self._link_stop.pack(side="left", padx=(px(8), 0))
-        self._miaomiao_button = ttk.Button(
-            bar, text="妙妙屋 Bot…", command=lambda: self._open_miaomiao_trial(),
-        )
-        self._miaomiao_button.pack(side="left", padx=(px(8), 0))
         return frame
 
     def _link_scope_changed(self):
