@@ -126,6 +126,7 @@ class ManualQueueUI:
             prior.lift()
             return
         win = self._queue_window = self.tk.Toplevel(self.root)
+        win.withdraw()
         win.title("下载待办")
         win.transient(self.root)
         panel = self.ttk.Frame(win, padding=self._px(12))
@@ -217,4 +218,5 @@ class ManualQueueUI:
             if win.winfo_exists():
                 refresh()
                 win.after(700, tick)
+        self._show_centered_settings(win)
         tick()
