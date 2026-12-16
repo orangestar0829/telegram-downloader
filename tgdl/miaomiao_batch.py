@@ -13,7 +13,8 @@ import unicodedata
 
 from tgdl.disk_probe import finish_file_write
 from tgdl.miaomiao_bot import (
-    BotError, Catalog, Folder, Item, Manifest, _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
+    ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Catalog, Folder, Item, Manifest,
+    _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
     _ScanStop, _Trial, _retained_manifest, _rpc, _scan_folder, resolve_bot, validate_bot_username,
 )
 
@@ -93,7 +94,7 @@ def _append(previous: BatchResult, part: Manifest, high: int) -> BatchResult:
     combined = Manifest(old.bot_id, tuple(by_media.values()), old.filtered + part.filtered,
                         old.completed + part.completed, old.received + part.received,
                         old.filtered_groups + part.filtered_groups,
-                        old.album_members + part.album_members)
+                        old.album_members + part.album_members, old.count_only + part.count_only)
     return replace(previous, manifest=combined, folders=previous.folders + (part,), high=high)
 
 
@@ -105,10 +106,14 @@ def _save(path, previous, part, high):
     rows = [item for item in part.items if item.grouped_id is None]
     rows.extend(part.album_members)
     rows.sort(key=lambda item: item.message_id)
+    # Keep the existing fingerprint and six fields for old media. Archives
+    # alone append a validated suffix, without storing the remote filename.
     items = [(i.message_id, i.grouped_id, i.size, i.kind, i.media_id, i.caption_digest)
-             for i in rows]
-    body = json.dumps([_SCHEMA, high, part.filtered, part.filtered_groups,
-                       len(part.album_members), items], separators=(",", ":"))
+             + ((i.archive_suffix,) if i.kind == "archive" else ()) for i in rows]
+    record = [_SCHEMA, high, part.filtered, part.filtered_groups, len(part.album_members), items]
+    if part.count_only:
+        record.append(part.count_only)
+    body = json.dumps(record, separators=(",", ":"))
     key, index = previous.fingerprint, len(previous.folders)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,27 +149,39 @@ def _restore(empty, path):
                         or digest != _digest([empty.fingerprint, index, body])):
                     raise ValueError
                 folder = empty.selected[index]
-                version, bound, filtered, groups, members, rows = json.loads(body)
+                version, bound, filtered, groups, members, rows, *summary = json.loads(body)
+                if len(summary) > 1 or (summary and (type(summary[0]) is not int or summary[0] <= 0)):
+                    raise ValueError
+                count_only = summary[0] if summary else 0
                 if (version != _SCHEMA or type(members) is not int or members < 0
                         or type(high) is not int or high <= result.high or bound != high
                         or type(groups) is not int or groups < 0
                         or type(filtered) is not int or not 0 <= filtered <= folder.count
-                        or not 0 < len(rows) + filtered <= folder.count):
+                        or not 0 < len(rows) + filtered + count_only <= folder.count
+                        or (count_only and not rows and filtered + count_only != folder.count)):
                     raise ValueError
                 cursor, kept = result.high, []
-                for mid, group, size, kind, media_id, caption in rows:
+                for row in rows:
+                    mid, group, size, kind, media_id, caption, *extra = row
+                    if kind == "archive":
+                        if (len(extra) != 1 or extra[0] not in ARCHIVE_SUFFIXES
+                                or type(size) is not int or not 0 < size < 2 ** 63):
+                            raise ValueError
+                    elif extra:
+                        raise ValueError
                     if (type(mid) is not int or not cursor < mid <= high
                             or (group is not None and type(group) is not int)
                             or (size is not None and (type(size) is not int or size <= 0))
-                            or kind not in ("photo", "video", "animation")
+                            or kind not in BOT_ITEM_KINDS
                             or not isinstance(caption, str) or len(caption) != 64
                             or any(c not in "0123456789abcdef" for c in caption)
                             or type(media_id) is not int or not media_id):
                         raise ValueError
-                    kept.append(Item(folder, mid, group, size, kind, "", media_id, caption))
+                    kept.append(Item(folder, mid, group, size, kind, "", media_id, caption,
+                                     extra[0] if extra else ""))
                     cursor = mid
                 part = _retained_manifest(empty.manifest.bot_id, folder, kept, filtered,
-                                          folder.count, groups)
+                                          folder.count, groups, count_only)
                 if len(part.album_members) != members:
                     raise ValueError
                 result = _append(result, part, high)

@@ -214,10 +214,11 @@ def test_second_page_selection_edited_batch_panels_and_custom_filter():
 def test_unreadable_size_is_unknown_protected_or_ephemeral_media_not_preserved():
     short = video(13)
     short.media.ttl_seconds = 10
-    c, folder = single_batch(1, video(12, size=0), short, video(14, noforwards=True),
+    c, folder = single_batch(3, video(12, size=0), short, video(14, noforwards=True),
                              msg(15, "链接预览", media=tl.MessageMediaWebPage(tl.WebPageEmpty(1))))
     result = scan(c, folder=folder)
     assert [i.message_id for i in result.items] == [12] and result.items[0].size is None
+    assert result.received == 3 and result.count_only == 2
 
 
 @pytest.mark.parametrize("bad_handle", ["", "xyz", "https://example.invalid", "@bot?a=secret",
@@ -586,7 +587,7 @@ def test_sponsor_media_counts_toward_13_before_filtering_and_deduplication(notic
 
 @pytest.mark.parametrize("notice", ["", "正在推送本组内容"])
 @pytest.mark.parametrize("other", [msg(24, "正在发送…"), msg(24, "请先授权！"),
-                                    msg(24, "普通文字"), video(24, noforwards=True)])
+                                    msg(24, "普通文字")])
 def test_nonmedia_and_sponsor_link_never_fill_in_for_a_missing_media_message(notice, other):
     sponsor = msg(25, "👉【赞助奖励获取请点击此处】👈",
                   entities=[tl.MessageEntityTextUrl(2, 12, "https://example.invalid/sponsor")])

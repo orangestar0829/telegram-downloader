@@ -28,6 +28,16 @@ _MAX_WINDOW = 100
 _MAX_PAGES = 20
 _MAX_BATCHES = 50
 
+# Bot-only document support; channel monitoring still uses its existing kinds.
+_ARCHIVE_MIMES = {
+    ".zip": frozenset({"application/zip", "application/x-zip", "application/x-zip-compressed"}),
+    ".rar": frozenset({"application/vnd.rar", "application/x-rar", "application/x-rar-compressed"}),
+    ".7z": frozenset({"application/x-7z-compressed"}),
+}
+ARCHIVE_SUFFIXES = frozenset(_ARCHIVE_MIMES)
+_ARCHIVE_MIME_TYPES = frozenset().union(*_ARCHIVE_MIMES.values())
+BOT_ITEM_KINDS = frozenset({"photo", "video", "animation", "archive"})
+
 _FOLDER_LIST = "文件夹列表"
 _NEXT_PAGE = "下一页"
 _VIEW = "查看内容"
@@ -116,6 +126,7 @@ class Item:
     file_name: str
     media_id: int
     caption_digest: str = sha256(b"").hexdigest()
+    archive_suffix: str = ""
 
 
 @dataclass(frozen=True)
@@ -128,6 +139,7 @@ class Manifest:
     filtered_groups: int = 0
     # Verification evidence only. Duplicate media are not extra download choices.
     album_members: tuple[Item, ...] = ()
+    count_only: int = 0  # Verified references not safe/supported for download.
 
 
 def validate_bot_username(text: str) -> str:
@@ -451,21 +463,60 @@ def _can_restart_after_unknown(panel, *, action_menu_id, previous, total) -> boo
     return {"跳转", _FOLDER_LIST} <= seen
 
 
-def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
+def _archive_name_suffix(document: tl.Document, name: str, size: int | None,
+                         suffix: str | None) -> str:
+    """Bind the declared archive kind to the native transfer's safe final suffix."""
+    ext = (suffix or "").lower()
+    attrs = document.attributes or ()
+    if (ext not in ARCHIVE_SUFFIXES or not name or name != name.strip()
+            or not name.lower().endswith(ext) or not name[:-len(ext)].strip(". ")
+            or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', name)
+            or sum(isinstance(attr, tl.DocumentAttributeFilename) for attr in attrs) != 1
+            or any(isinstance(attr, (tl.DocumentAttributeVideo, tl.DocumentAttributeAudio,
+                                     tl.DocumentAttributeAnimated, tl.DocumentAttributeSticker,
+                                     tl.DocumentAttributeCustomEmoji)) for attr in attrs)
+            or type(size) is not int or not 0 < size < 2 ** 63):
+        return ""
+    mime = (document.mime_type or "").lower()
+    return ext if mime in _ARCHIVE_MIMES[ext] or mime == "application/octet-stream" else ""
+
+
+def _file_payload(message: tl.Message) -> tl.Document | tl.Photo | None:
+    """Direct native reference; a preview, empty payload or URL is not a file."""
     media = message.media
-    if (message.noforwards or not isinstance(media, (tl.MessageMediaDocument, tl.MessageMediaPhoto))
-            or media.ttl_seconds):
+    if isinstance(media, tl.MessageMediaDocument) and isinstance(media.document, tl.Document):
+        payload = media.document
+    elif isinstance(media, tl.MessageMediaPhoto) and isinstance(media.photo, tl.Photo):
+        payload = media.photo
+    else:
         return None
-    payload = media.document if isinstance(media, tl.MessageMediaDocument) else media.photo
-    if not isinstance(payload, (tl.Document, tl.Photo)):
-        return None
-    kind = classify_message(message)
-    if not kind:
+    return payload if type(payload.id) is int and payload.id else None
+
+
+def item_from_message(folder: Folder, message: tl.Message) -> Item | None:
+    payload = _file_payload(message)
+    if payload is None or message.noforwards or message.media.ttl_seconds:
         return None
     size, suffix = _media_variant(message)
-    name = document_filename(payload) or f"{message.id}{suffix or ''}"
+    name = document_filename(payload)
+    archive_suffix = ""
+    if isinstance(payload, tl.Document) and (
+            (suffix or "").lower() in ARCHIVE_SUFFIXES
+            or (payload.mime_type or "").lower() in _ARCHIVE_MIME_TYPES):
+        # Contradictory or incomplete archive metadata cannot fall through as
+        # a supported media type and falsely reconcile the Bot's count.
+        archive_suffix = _archive_name_suffix(payload, name, size, suffix)
+        if (not archive_suffix or _has_paid_request(message)
+                or any(getattr(message.media, flag, False) for flag in ("video", "round", "voice"))):
+            return None
+        kind = "archive"
+    else:
+        kind = classify_message(message)
+        if not kind:
+            return None
+    name = name or f"{message.id}{suffix or ''}"
     return Item(folder, message.id, message.grouped_id, size, kind, name, payload.id,
-                sha256(_text(message).encode()).hexdigest())
+                sha256(_text(message).encode()).hexdigest(), archive_suffix)
 
 
 def _group(msg):
@@ -487,7 +538,7 @@ def _ad_groups(messages, keywords):
     return {_group(m) for m in messages if _is_manifest_ad(m, keywords)}
 
 
-def _retained_manifest(bot_id, folder, retained, filtered, received, groups):
+def _retained_manifest(bot_id, folder, retained, filtered, received, groups, count_only=0):
     # A duplicate payload may be the only captioned member of another album.
     # Deduplicate what can be downloaded, never the message IDs to recheck.
     kept, albums = {}, []
@@ -496,24 +547,31 @@ def _retained_manifest(bot_id, folder, retained, filtered, received, groups):
             albums.append(item)
         kept.setdefault((item.kind, item.media_id), item)
     return Manifest(bot_id, tuple(kept.values()), filtered, (folder,), received, groups,
-                    tuple(albums))
+                    tuple(albums), count_only)
 
 
 def _manifest(bot_id, folder, messages, keywords, received):
     ads = _ad_groups(messages, keywords)
-    retained, unbound, filtered = [], set(), 0
-    for msg in messages:
-        item = item_from_message(folder, msg)
-        if item is None:
+    entries = [(msg, item_from_message(folder, msg)) for msg in messages]
+    # The current queue rechecks every downloadable album member. It cannot
+    # verify an unsupported one using that download contract. Count the whole
+    # group, but offer none of it rather than drop its recheck evidence.
+    count_only_albums = {msg.grouped_id for msg, item in entries
+                         if item is None and msg.grouped_id is not None and _file_payload(msg) is not None}
+    retained, unbound, filtered, count_only = [], set(), 0, 0
+    for msg, item in entries:
+        if item is None and _file_payload(msg) is None:
             if msg.grouped_id is not None:
                 unbound.add(msg.grouped_id)
         elif _group(msg) in ads:
             filtered += 1
+        elif item is None or msg.grouped_id in count_only_albums:
+            count_only += 1
         else:
             retained.append(item)
     if any(item.grouped_id in unbound for item in retained):
         raise BotError("相册包含无法核实的成员，请在聊天中核对。")
-    return _retained_manifest(bot_id, folder, retained, filtered, received, len(ads))
+    return _retained_manifest(bot_id, folder, retained, filtered, received, len(ads), count_only)
 
 
 class _Trial:
@@ -699,7 +757,9 @@ class _Trial:
                 # The old panel might be edited between the history read and
                 # the ID lookup. Wait for a stable window, including late albums.
                 snapshot = _menu_identity(panel), tuple(
-                    (m.id, m.grouped_id, m.message, m.edit_date) for m in messages.values()
+                    (m.id, m.grouped_id, m.message, m.edit_date,
+                     (type(payload), payload.id) if (payload := _file_payload(m)) is not None else None)
+                    for m in messages.values()
                 )
                 if settled != snapshot:
                     settled = snapshot
@@ -802,13 +862,13 @@ async def _scan_folder(trial: _Trial, folder: Folder, catalog: Catalog | None = 
                 )
                 trial.phase = "核实批次"
                 sent, complete = _batch_progress(detail, previous, folder.count)
-                # This bot counts sponsor *media*, not sponsor links or status
-                # text. Count each fresh media message once before filtering
-                # albums or deduplicating repeated files for the manifest.
-                observed = len({m.id for m in rows[before:] if item_from_message(folder, m)})
+                # The Bot counts native file references, not download choices.
+                # Count each message once regardless of type or known size;
+                # ads/dedup and supported formats only affect the manifest.
+                observed = len({m.id for m in rows[before:] if _file_payload(m) is not None})
                 if observed != sent - previous:
                     raise _ScanStop(f"收到的媒体数量与 Bot 自报不一致：本批报告发送 {sent - previous} 条，"
-                                    f"核实到 {observed} 条媒体（含广告），已停止。",
+                                    f"核实到 {observed} 条媒体或其他文件（含广告），已停止。",
                                     source="批次进度", category="媒体数量不符")
                 if trial.read_only:
                     if not complete:

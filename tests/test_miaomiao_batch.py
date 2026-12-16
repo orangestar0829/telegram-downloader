@@ -521,13 +521,25 @@ def test_later_album_rechecks_duplicate_from_an_earlier_folder_without_reselecti
         assert all(i.folder == SECOND for i in manifest.album_members)
 
 
-def test_unknown_album_sibling_cannot_be_silently_discarded(tmp_path):
+def test_excess_protected_album_reference_cannot_be_discarded_to_match_count(tmp_path):
     chat = Chat(FIRST)
     chat.script[2][0] = photo(102, group=99)
     chat.script[2][-2] = video(115, noforwards=True, group=99)
     result = run(chat, tmp_path, selected=(FIRST,))
-    assert "相册" in result.error and not result.folders
+    assert "自报不一致" in result.error and not result.folders
     assert restore(tmp_path, selected=(FIRST,)) is None
+
+
+def test_reconciled_protected_album_is_only_counted_and_other_files_remain(tmp_path):
+    chat = Chat(FIRST)
+    chat.script[2][0] = photo(102, group=99)
+    chat.script[2][1] = video(103, noforwards=True, group=99)
+    live = run(chat, tmp_path, selected=(FIRST,))
+    saved = restore(tmp_path, selected=(FIRST,))
+    for result in (live, saved):
+        manifest = result.manifest
+        assert manifest.received == 13 and manifest.count_only == 2 and len(manifest.items) == 11
+        assert not any(i.grouped_id == 99 for i in manifest.items + manifest.album_members)
 
 
 @pytest.mark.parametrize("corruption", ["old-layout", "missing-sibling", "invalid-digest"])

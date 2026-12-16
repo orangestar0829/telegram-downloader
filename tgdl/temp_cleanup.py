@@ -645,7 +645,7 @@ def _bot_stages(download_dir, errors):
                         if not (re.fullmatch(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}", folder.name)
                                 and _plain_directory(folder)):
                             continue
-                        for kind in ("photos", "videos"):
+                        for kind in ("photos", "videos", "archives"):
                             leaf = folder / kind
                             cache = temporary_root(leaf)
                             if _plain_directory(leaf) and _plain_directory(cache):

@@ -29,8 +29,9 @@ from tgdl.downloader import (
 )
 from tgdl.history import DownloadHistory
 from tgdl.miaomiao_bot import (
-    BotError, Item, Manifest, _check_prompt, _has_paid_request, _is_manifest_ad, _rpc, _text, item_from_message,
-    resolve_bot, validate_bot_username,
+    ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Item, Manifest, _check_prompt,
+    _has_paid_request, _is_manifest_ad, _rpc, _text, item_from_message, resolve_bot,
+    validate_bot_username,
 )
 from tgdl.paths import data_dir
 from tgdl.temp_cleanup import is_link_or_reparse_point
@@ -84,7 +85,9 @@ def prepare_download(manifest, selected_items, *, account_id, user_id, bot_usern
             or any(i.folder not in manifest.completed or not _positive(i.folder.page)
                    or not _positive(i.folder.number) or not _positive(i.message_id)
                    or not _positive(i.media_id) or not _positive(i.size)
-                   or i.kind not in ("photo", "video", "animation") for i in selected)):
+                   or i.kind not in BOT_ITEM_KINDS
+                   or (i.archive_suffix not in ARCHIVE_SUFFIXES if i.kind == "archive"
+                       else bool(i.archive_suffix)) for i in selected)):
         raise BotError("清单中有重复、未完成、大小未知或未经确认的项目，请重新核对。")
     # Include every original album member, even if its payload also appeared
     # in a different folder. Without provenance a fresh review is required.
@@ -167,8 +170,8 @@ def _destination(root, bot_id, item, check_space=True):
     root.mkdir(parents=True, exist_ok=True)
     dest = root
     # No remote label, caption, filename or free-form extension enters a path.
-    for part in ("妙妙屋", str(bot_id), f"{item.folder.page}-{item.folder.number}",
-                 "photos" if item.kind == "photo" else "videos"):
+    leaf = {"photo": "photos", "archive": "archives"}.get(item.kind, "videos")
+    for part in ("妙妙屋", str(bot_id), f"{item.folder.page}-{item.folder.number}", leaf):
         dest /= part
         if is_link_or_reparse_point(dest):
             raise BotError("下载子目录包含链接或重解析点，已停止。")
@@ -189,12 +192,14 @@ def _verify(msg, bot_id, item, words):
     current = item_from_message(item.folder, msg)
     if (current is None or (current.kind, current.media_id, current.size, current.grouped_id)
             != (item.kind, item.media_id, item.size, item.grouped_id)
+            or current.archive_suffix != item.archive_suffix
             or current.caption_digest != item.caption_digest
             or _is_manifest_ad(msg, words)):
         raise BotError("媒体或广告标记已变化，请重新生成清单。")
-    _, suffix = _media_variant(msg)
-    if not suffix or suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS:
-        raise BotError("不是允许的图片或视频扩展名，已停止。")
+    if current.kind != "archive":
+        _, suffix = _media_variant(msg)
+        if not suffix or suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS:
+            raise BotError("不是允许的图片或视频扩展名，已停止。")
 
 
 async def _fetch(client, bot, ticket, item):

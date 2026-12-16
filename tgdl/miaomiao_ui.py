@@ -40,9 +40,11 @@ def _size(items) -> str:
 
 
 def _summary(manifest: Manifest) -> str:
+    count_only_note = (f" · 仅计数 {manifest.count_only} 个（类型不支持或整组无法复核）"
+                       if manifest.count_only else "")
     return (f"Bot 报告 {manifest.received} 条消息（含广告媒体 {manifest.filtered} 个）"
             f" · 过滤 {manifest.filtered_groups} 组 · 去重后保留 {len(manifest.items)} 个附件"
-            f" · 已知大小 {_size(manifest.items)}")
+            f" · 已知大小 {_size(manifest.items)}{count_only_note}")
 
 
 def _range(catalog, folders):
@@ -54,12 +56,14 @@ def _confirmation(request, ticket, label):
     items = ticket.selected_items
     catalog = request.scope.catalog
     target = ticket.output_dir / "妙妙屋" / str(catalog.bot_id)
+    archives = tuple(item for item in items if item.kind == "archive")
+    archive_note = f"其中压缩包 {len(archives)} 个，大小 {_size(archives)}\n" if archives else ""
     return (f"账号：{label}（Telegram ID：{ticket.user_id}）\n"
             f"Bot：{ticket.bot_username}（ID：{catalog.bot_id}）\n"
             f"清单范围：文件夹 {_range(catalog, request.selected)}\n"
             f"本次下载：文件夹 {_range(catalog, (item.folder for item in items))}\n"
             f"选中 {len(items)} / {len(ticket.manifest.items)} 个附件，大小 {_size(items)}\n"
-            f"保存至：{target}\n\n"
+            f"{archive_note}保存至：{target}\n\n"
             f"每个文件保存后须至少剩余 {MIN_FREE_BYTES / GIB:g} GiB，否则暂停。"
             "请另留临时空间，暂停后需重新确认。不会自动清理本地文件。确定开始下载？")
 
@@ -401,7 +405,13 @@ class MiaomiaoDialog:
 
     def _pick_media(self, all_items):
         if not self.busy and not self._confirming and self._complete():
-            self._tree.selection_set(self._tree.get_children() if all_items else ())
+            selected = set(self._tree.selection()) if all_items else set()
+            # An existing explicit archive choice survives "全选媒体", but it
+            # must not fetch several extra GiB just because the user clicks it.
+            items = self._result.manifest.items
+            self._tree.selection_set(tuple(str(index) for index, item in enumerate(items)
+                                            if all_items and (item.kind != "archive"
+                                                              or str(index) in selected)))
 
     def _change_folders(self, *_):
         if self._batch and not self.busy and self._request != self._selection():
@@ -662,7 +672,10 @@ class MiaomiaoDialog:
         self._display(manifest)
         n, total = len(manifest.completed), len(request.selected)
         if self._complete():
-            tip = "请选择媒体后确认下载。" if manifest.items else "没有可下载的媒体。"
+            if any(item.kind == "archive" for item in manifest.items):
+                tip = "全选媒体不含压缩包，压缩包请在清单中手动选中。"
+            else:
+                tip = "请选择媒体后确认下载。" if manifest.items else "没有可下载的媒体。"
             self._status.configure(text=f"已完成 {n}/{total} 个文件夹，未启动下载。{tip}", style="Ok.TLabel")
         else:
             self._status.configure(text=f"已核实 {n}/{total} 个完整文件夹。{result.error or '请核对后继续扫描。'}",
@@ -670,11 +683,12 @@ class MiaomiaoDialog:
 
     def _display(self, manifest: Manifest):
         self._tree.delete(*self._tree.get_children())
-        kinds = {"photo": "图片", "video": "视频", "animation": "GIF"}
+        kinds = {"photo": "图片", "video": "视频", "animation": "GIF", "archive": "压缩包"}
         numbers = {f: i for i, f in enumerate(self._catalog.folders, 1)}
         for index, item in enumerate(manifest.items):
+            fallback = f"未命名{item.archive_suffix}"
             self._tree.insert("", "end", iid=str(index), text=f"{numbers[item.folder]} · {item.folder.name}", values=(
-                item.message_id, kinds.get(item.kind, item.kind), item.file_name or "未命名",
+                item.message_id, kinds.get(item.kind, item.kind), item.file_name or fallback,
                 "未知" if not item.size else format_transfer_size(item.size)))
         self._summary.configure(text=_summary(manifest))
 
