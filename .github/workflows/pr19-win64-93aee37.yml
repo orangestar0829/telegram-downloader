@@ -1,0 +1,88 @@
+name: PR 19 Windows offline CI and portable preview
+on:
+  push:
+    branches: ["ci/pr19-win64-93aee37"]
+    paths: [".github/workflows/pr19-win64-93aee37.yml"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TGDL_PACKAGE_VERSION: pr19-93aee37
+      SOURCE_SHA: 93aee378cef9a111f2ff2197c9440fc91f56acad
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 93aee378cef9a111f2ff2197c9440fc91f56acad
+          persist-credentials: false
+      - name: Verify pinned source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw "Unexpected checkout" }
+          if (git status --porcelain) { throw "Checkout contains local files" }
+          if (Test-Path -LiteralPath "tgdl/_defaults.py") { throw "Unexpected baked credentials" }
+          "Test package source: $($env:SOURCE_SHA)" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install hash-locked dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Run full Windows offline tests
+        run: python -m pytest -q
+      - name: Build and verify Windows portable executable
+        if: ${{ success() }}
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/verify_frozen_runtime.py dist/TelegramDownloader
+      - name: Package and verify clean portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'dist/TelegramDownloader'
+          $zip = "TelegramDownloader-$($env:TGDL_PACKAGE_VERSION)-portable-win64.zip"
+          $out = 'ci-output'
+          New-Item -ItemType File -Path "$root/portable.flag" | Out-Null
+          New-Item -ItemType Directory -Path "$root/data", $out | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value 'For testing only. No settings, credentials, sessions or download history are included.'
+          Compress-Archive -LiteralPath $root -DestinationPath "$out/$zip"
+          $verify = @'
+          import re
+          import sys
+          import zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              names = [n.replace("\\", "/").lower() for n in z.namelist()]
+              for expected in ("telegramdownloader.exe", "portable.flag", "runtime-dependencies.json"):
+                  assert f"telegramdownloader/{expected}" in names, expected
+              assert [n for n in names if n.startswith("telegramdownloader/data/") and not n.endswith("/")] == ["telegramdownloader/data/readme.txt"]
+              assert not any(re.search(r"(?:^|/)(?:\.env(?:\.[^/]*)?|_defaults\.py|accounts\.json|[^/]+\.(?:session|sqlite3)(?:-wal|-shm)?)$", n) for n in names)
+          '@
+          python -c $verify "$out/$zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath "$out/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Encoding ascii "$out/SHA256SUMS.txt"
+          Write-Host "SOURCE_SHA=$($env:SOURCE_SHA)"
+          Write-Host "PORTABLE_SHA256=$hash"
+          Write-Host "PORTABLE_BYTES=$((Get-Item -LiteralPath "$out/$zip").Length)"
+          "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload test artifact only
+        if: ${{ success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: TelegramDownloader-pr19-93aee37-win64
+          path: |
+            ci-output/TelegramDownloader-pr19-93aee37-portable-win64.zip
+            ci-output/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
