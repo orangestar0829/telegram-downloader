@@ -13,6 +13,7 @@ from tgdl.errors import TGDLInputError
 from tgdl.miaomiao_bot import Manifest, validate_bot_username
 from tgdl.miaomiao_bridge import BatchRequest, CatalogScope, LoginChanged
 from tgdl.progress import format_transfer_size
+from tgdl.window_state import ClientArea, primary_client_area
 
 
 def _batch_available():
@@ -86,9 +87,9 @@ class MiaomiaoDialog:
         win.transient(parent)
         theme = ui_theme.ensure_theme(parent)
         p = theme.px
-        body = ui_theme.dialog_frame(win)
+        body = self._body = ui_theme.dialog_frame(win)
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(6, weight=1)
+        body.rowconfigure(6, weight=2)
 
         header = ttk.Frame(body)
         header.grid(row=0, column=0, sticky="ew")
@@ -125,7 +126,7 @@ class MiaomiaoDialog:
         tab_width = max(theme.fonts["base"].measure(title) for title in (single_title, batch_title)) + p(36)
         ttk.Style(win).configure(tab_style, mintabwidth=tab_width)
         self._tabs = ttk.Notebook(body, style=tab_style)
-        self._tabs.grid(row=3, column=0, sticky="ew", pady=(p(8), 0))
+        self._tabs.grid(row=3, column=0, sticky="nsew", pady=(p(8), 0))
         single = ttk.Frame(self._tabs, padding=p(8))
         self._tabs.add(single, text=single_title)
         self._folder = ttk.Combobox(single, height=12, width=12, state="disabled")
@@ -133,6 +134,7 @@ class MiaomiaoDialog:
         ttk.Label(single, text="只试跑一个文件夹，不会继续下一个。", style="Muted.TLabel").pack(
             anchor="w", pady=(p(5), 0))
         batch = ttk.Frame(self._tabs, padding=p(6))
+        self._tab_pages = (single, batch)
         self._tabs.add(batch, text=batch_title, state="normal" if self._batch_submit else "disabled")
         self._picker_bar, self._folder_count, self._folder_all, self._folder_clear = self._selection_bar(
             batch, "文件夹", self._pick_folders, p)
@@ -194,10 +196,60 @@ class MiaomiaoDialog:
         win.bind("<Destroy>", self._destroyed, add="+")
         win.bind("<FocusIn>", self._check_login, add="+")
         self._reset_catalog()
-        win.minsize(p(626), p(572))
-        ui_theme.center_over(win, parent)
+        # Measure one fully usable row, including its heading and a horizontal
+        # scrollbar, rather than letting a multi-line status consume all rows.
+        self._tree.configure(height=1)
+        self._picker.configure(height=1)
+        win.update_idletasks()
+        self._batch_min_height = (
+            self._tabs.winfo_reqheight() + picker.horizontal_scrollbar.winfo_reqheight() + p(3)
+        )
+        body.rowconfigure(6, minsize=(
+            self._tree.winfo_reqheight() + table.horizontal_scrollbar.winfo_reqheight() + p(3)
+        ))
+        self._tree.configure(height=6)
+        self._picker.configure(height=4)
+        sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
+        area = primary_client_area(sw, sh, theme.scale) or ClientArea(
+            0, 0, sw - p(16), sh - p(48)
+        )
+        min_width, min_height = min(p(626), area.width), min(p(572), area.height)
+        win.minsize(min_width, min_height)
+        # Reserve the batch table's wider request before mapping the dialog.
+        # Change the viewport with the page, never the user's outer geometry.
+        if self._batch_submit:
+            self._tree.configure(show="tree headings")
+        win.update_idletasks()
+        width = max(min_width, min(win.winfo_reqwidth(), area.width))
+        height = max(min_height, min(win.winfo_reqheight(), area.height))
+        self._tree.configure(show="headings")
+        self._size_tab_content(False)
+        # Center the whole decorated window, not just the Tk client area.
+        # Leave room for the caption and Windows' usable-screen boundary.
+        x, y = ui_theme.centered_position(parent, width, height)
+        x = max(area.left, min(x, area.left + area.width - width))
+        y = max(area.top, min(y, area.top + area.height - height))
+        win.geometry(f"{width}x{height}+{x}+{y}")
         win.deiconify()
         self._bot_entry.focus_set()
+
+    def _size_tab_content(self, batch):
+        # ttk.Notebook otherwise requests the height of its tallest page.
+        # Give trial only its natural height; let both batch tables resize
+        # with the dialog, leaving the footer and status outside those rows.
+        self._tabs.configure(height=self._tab_pages[int(batch)].winfo_reqheight())
+        self._body.rowconfigure(3, weight=int(batch),
+                                minsize=self._batch_min_height if batch else 0)
+
+    def _fit_media_columns(self, batch):
+        # The flexible filename column can retain width gained in trial mode.
+        # Give the folder column its space when it reappears; on narrow
+        # windows the existing horizontal scrollbar still handles overflow.
+        tree = self._tree
+        fixed = ("#0", "message", "kind", "size") if batch else ("message", "kind", "size")
+        available = tree.winfo_width() - ui_theme.px(tree, 4)
+        width = available - sum(tree.column(name, "width") for name in fixed)
+        tree.column("name", width=max(tree.column("name", "minwidth"), width))
 
     @staticmethod
     def _selection_bar(parent, label, pick, p):
@@ -215,7 +267,9 @@ class MiaomiaoDialog:
         if self.busy or batch == self._batch:
             return
         self._batch = batch
+        self._size_tab_content(batch)
         self._tree.configure(show="tree headings" if batch else "headings")
+        self._fit_media_columns(batch)
         if batch:
             self._trial.grid_remove()
             self._media_bar.grid()

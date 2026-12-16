@@ -41,6 +41,8 @@ def dialog():
                  "_account_header", "_tabs", "_picker", "_folder_count", "_folder_clear", "_folder_all", "_media_clear",
                  "_media_all", "_media_bar", "_media_count", "_scan", "_restore", "_download"):
         setattr(d, attr, Mock())
+    d._size_tab_content = Mock()
+    d._fit_media_columns = Mock()
     d._generation = 0
     d._batch = d._confirming = False
     d._account_label = "测试账号"
@@ -212,6 +214,87 @@ def test_only_bot_tabs_have_equal_width(dpi):
                 if index is not None:
                     widths[index] += 1
             assert widths[0] == widths[1] > 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("dpi", [96, 144])
+@pytest.mark.parametrize("status_lines", [1, 3])
+def test_bot_tabs_keep_window_size_and_give_space_to_visible_tables(dpi, status_lines):
+    _, root = _tk_root()
+    try:
+        root.tk.call("tk", "scaling", dpi / 72)
+        from tgdl import ui_theme
+
+        root.geometry(f"520x240+80+{root.winfo_screenheight() - 270}")
+        root.update()
+        d = MiaomiaoDialog(root, "测试账号", Mock(), batch_submit=Mock())
+        d._tabs.tab(1, state="normal")
+        root.update()
+        assert d.window.winfo_rooty() + d.window.winfo_height() <= root.winfo_screenheight()
+        p = ui_theme.ensure_theme(root).px
+
+        def geometry():
+            return (d.window.winfo_x(), d.window.winfo_y(),
+                    d.window.winfo_width(), d.window.winfo_height())
+
+        def within(widget):
+            y = widget.winfo_rooty() - d.window.winfo_rooty()
+            assert widget.winfo_viewable() and y >= 0
+            assert y + widget.winfo_height() <= d.window.winfo_height()
+            assert widget.winfo_width() >= widget.winfo_reqwidth()
+
+        def compare_tabs(required_window=None):
+            d._tabs.select(0)
+            root.update()
+            before = geometry()
+            if required_window is not None:
+                assert before[2:] == required_window
+            single_h = d._tabs.winfo_height()
+            single_media_h = d._tree.winfo_height()
+            within(d._trial)
+            within(d._stop)
+            d._tabs.select(1)
+            root.update()
+            assert geometry() == before
+            batch_h = d._tabs.winfo_height()
+            assert single_h < batch_h - p(30)
+            assert d._tree.winfo_height() < single_media_h
+            d._status.configure(text="\n".join(f"合成扫描状态 {i}" for i in range(status_lines)))
+            root.update()
+            for widget in (d._scan, d._restore, d._download, d._stop, d._status):
+                within(widget)
+            for tree, count in ((d._picker, 44), (d._tree, 90)):
+                tree.delete(*tree.get_children())
+                for row in range(count):
+                    tree.insert("", "end", values=(row, "合成项", row))
+                tree.yview_moveto(0)
+                root.update()
+                assert tree.yview()[1] < 1
+                tree.yview_moveto(1)
+                root.update()
+                assert tree.yview()[1] == 1
+                _, row_top, _, row_height = tree.bbox(tree.get_children()[-1])
+                assert row_top >= 0 and row_top + row_height <= tree.winfo_height()
+            picker_h, media_h = d._picker.winfo_height(), d._tree.winfo_height()
+            d._tabs.select(0)
+            root.update()
+            assert geometry() == before
+            return picker_h, media_h
+
+        compare_tabs()
+        width, height = d.window.minsize()
+        d.window.geometry(f"{width}x{height}")
+        short = compare_tabs((width, height))
+        tall_h = min(height + p(150), root.winfo_screenheight() - p(48))
+        if tall_h > height + p(60):
+            d.window.geometry(f"{width}x{tall_h}")
+            root.update()
+            # Windows may clamp the requested height to its usable work area.
+            actual_tall = d.window.winfo_height()
+            assert actual_tall > height
+            tall = compare_tabs((width, actual_tall))
+            assert all(t > s for t, s in zip(tall, short))
     finally:
         root.destroy()
 
