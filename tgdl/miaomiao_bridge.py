@@ -1,4 +1,4 @@
-"""Account-bound bridge for the 妙妙屋 catalog, serial scans and confirmed transfers."""
+"""Account-bound bridge for the Bot catalog, serial scans and confirmed transfers."""
 from __future__ import annotations
 
 import asyncio
@@ -7,9 +7,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tgdl.accounts import DEFAULT_ACCOUNT
+from tgdl.bot_plugins import PluginPin
+from tgdl.bot_rules import PluginError
 from tgdl.disk_probe import finish_file_write
 from tgdl.errors import TGDLInputError
 from tgdl.miaomiao_bot import Catalog, Folder, Manifest, validate_bot_username
+from tgdl.miaomiao_preferences import BotPreferences
 from tgdl.paths import data_dir
 
 if TYPE_CHECKING:
@@ -67,6 +70,7 @@ class CatalogScope:
     generation: int
     output_dir: Path
     login: LoginPin = field(repr=False)
+    plugin_pin: PluginPin
     account_label: str = field(default="", repr=False)
 
     def require_current(self):
@@ -92,6 +96,8 @@ class BatchRequest:
     def validate(self, account):
         chosen = set(self.selected)
         if (self.scope.account_id != account or not chosen or not self.keywords
+                or not isinstance(self.scope.plugin_pin, PluginPin)
+                or self.scope.catalog.bot_id != int(self.scope.plugin_pin.default_bot_id)
                 or not all(word.strip() for word in self.keywords)
                 or len(chosen) != len(self.selected)
                 or self.selected != tuple(f for f in self.scope.catalog.folders if f in chosen)):
@@ -102,6 +108,7 @@ class BatchRequest:
         scope, manifest = self.scope, result.manifest
         prefix = self.selected[:len(result.folders)]
         if (result.account_id != scope.account_id or result.telegram_id != scope.telegram_id
+                or result.plugin_pin != scope.plugin_pin
                 or result.generation != scope.generation or result.selected != self.selected
                 or result.keywords != self.keywords or manifest.bot_id != scope.catalog.bot_id
                 or manifest.completed != prefix or len(prefix) != len(result.folders)
@@ -123,6 +130,7 @@ class BatchRequest:
         return prepare_download(
             manifest, items, account_id=scope.account_id, user_id=scope.telegram_id,
             bot_username=scope.bot_username, keywords=self.keywords, output_dir=scope.output_dir,
+            plugin_pin=scope.plugin_pin,
         )
 
 
@@ -148,6 +156,8 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
         if action != "scan" or manifest.completed == request.selected:
             raise TGDLInputError("没有需要继续扫描的文件夹。")
 
+    prefs = BotPreferences(data_dir(), account)
+    plugin = prefs.require(scope.plugin_pin)
     job = app._pin_manual_action()
     if (job is None or job.client is not scope.login.client or job.runtime is not scope.login.runtime
             or job.account != account):
@@ -164,10 +174,13 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
                 raise LoginChanged()
 
         async def prepare(client):
+            await finish_file_write(prefs.require, plugin.pin)
             if client is not scope.login.client or await telegram_id(client) != scope.telegram_id:
                 raise LoginChanged()
             validate_pinned_owner()
-            ready = await fill_legacy_dates(client, ticket, check=validate_pinned_owner)
+            ready = await fill_legacy_dates(client, ticket, check=validate_pinned_owner, plugin=plugin)
+            validate_pinned_owner()
+            await finish_file_write(prefs.require, plugin.pin)
             validate_pinned_owner()
             return pack_ticket(ready), naming_hints(ready)
 
@@ -176,7 +189,7 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
             len(ticket.selected_items), validate_pinned_owner, prepare,
         )
     # Keep the ordinary manual-job admission, cancellation and shutdown paths.
-    job.bot_label = "妙妙屋 Bot 批量清单"
+    job.bot_label = "Bot 批量清单"
 
     async def run(client, settings):
         def interrupted():
@@ -189,13 +202,14 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
             return (draining() or interrupted()
                     or app._selected_view_account() != account)
 
+        await finish_file_write(prefs.require, plugin.pin)
         if stopped():
             raise asyncio.CancelledError
         if action != "restore" and (await telegram_id(client) != scope.telegram_id or stopped()):
             raise LoginChanged()
         from tgdl.miaomiao_batch import restore_batch, scan_selected
 
-        options = dict(bot_username=scope.bot_username, catalog=scope.catalog,
+        options = dict(plugin=plugin, bot_username=scope.bot_username, catalog=scope.catalog,
                        selected=request.selected, keywords=request.keywords,
                        account_id=account, telegram_id=scope.telegram_id,
                        generation=scope.generation, checkpoint_dir=data_dir() / "miaomiao")
@@ -228,9 +242,14 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
 
 
 async def run_queued_batch(batch, queue, client, settings, **controls):
-    from tgdl.miaomiao_queue import download_confirmed, unpack_ticket
+    from tgdl.manual_queue import OrdinaryPaused
+    from tgdl.miaomiao_queue import DownloadReport, download_confirmed, unpack_ticket
 
-    ticket = unpack_ticket(batch)
-    return await download_confirmed(
-        client, settings, ticket, account_id=batch.account, queue=queue, batch=batch, **controls,
-    )
+    try:
+        ticket = unpack_ticket(batch)
+        return await download_confirmed(
+            client, settings, ticket, account_id=batch.account, queue=queue, batch=batch, **controls,
+        )
+    except (PluginError, OrdinaryPaused) as exc:
+        remaining = await finish_file_write(queue.remaining, batch)
+        return DownloadReport(0, 0, 0, len(remaining), f"待办已暂停：{exc}")

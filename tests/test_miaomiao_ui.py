@@ -7,8 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.bot_fixtures import DEMO, SMALL, enabled
+
 from tests.test_gui_smoke import _descendants, _tk_root, tk_window
-from tgdl.miaomiao_bot import Catalog, Folder, Item, Manifest
+from tgdl.miaomiao_bot import BotError, Catalog, Folder, Item, Manifest
 from tgdl.miaomiao_ui import MiaomiaoDialog
 from tgdl.miaomiao_bridge import CatalogScope
 from tgdl.miaomiao_batch import BatchResult
@@ -20,7 +22,7 @@ CATALOG = Catalog(70, FOLDERS)
 LOGIN = Mock(account_id="A", telegram_id=321)
 LOGIN.app._selected_view_account.return_value = "A"
 LOGIN.current.return_value = True
-SCOPE = CatalogScope(CATALOG, "A", 321, "@example_bot", 1, Path.cwd(), LOGIN)
+SCOPE = CatalogScope(CATALOG, "A", 321, "@example_bot", 1, Path.cwd(), LOGIN, SMALL.pin)
 MEDIA = (Item(FOLDERS[1], 301, None, 2048, "video", "lake.mp4", 9901),
          Item(FOLDERS[1], 302, None, None, "photo", "tree.jpg", 9902))
 MANIFEST = Manifest(70, MEDIA, 4, (FOLDERS[1],), received=35, filtered_groups=2)
@@ -358,7 +360,7 @@ def _result(count=2):
     first = Manifest(70, (), 8, FOLDERS[:1], 8, 1)
     manifest = replace(MANIFEST, completed=FOLDERS, received=43, filtered=12, filtered_groups=3)
     return BatchResult(manifest if count == 2 else first, (first, MANIFEST)[:count], "A", 321, 1,
-                       FOLDERS, ("赞助", "广告"), "digest", high=304)
+                       FOLDERS, ("赞助", "广告"), "digest", high=304, plugin_pin=SMALL.pin)
 
 
 def _batch(dialog):
@@ -538,6 +540,7 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
     from tgdl.slots import SlotCoordinator, make_plan
 
     state = tmp_path / "state"
+    monkeypatch.setattr("tgdl.gui.data_dir", lambda: state)
     monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: state)
     monkeypatch.setattr("tgdl.manual_queue_ui.data_dir", lambda: state)
     monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: state)
@@ -545,6 +548,7 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
     monkeypatch.setattr(miaomiao_bot, "_POLL_SECONDS", 0)
     monkeypatch.setattr(miaomiao_bot, "_REPLY_TIMEOUT", 1)
     app, owner, runtime, pump, _ = manual_app(tmp_path)
+    enabled(state, owner.id, DEMO)
     app._slots = SlotCoordinator()
     # This is the single-lane drain test; separate tests require three-way overlap.
     app._slots.configure(make_plan([(owner.id, 1, [])]))
@@ -617,7 +621,7 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
     async def scenario():
         dialog._start("folders")
         await finish_ui()
-        assert dialog._catalog == replace(SCRIPT, display_name="妙妙屋 【严】 选bot")
+        assert dialog._catalog == replace(SCRIPT, display_name="示例 测试 bot")
         dialog._tabs.index.return_value = 1
         dialog._change_tab()
         dialog._picker.selection.return_value = ("1", "0")
@@ -633,7 +637,7 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
         assert not transfers and not list(state.rglob("downloads-*.sqlite3"))
         await finish_transfer()
         assert len(list(state.rglob("downloads-*.sqlite3"))) == 1
-        dest = tmp_path / "b-download/妙妙屋/777/1-1/videos" / f"{NOW:%Y%m%d}_211.mp4"
+        dest = tmp_path / "b-download/Bot/777/1-1/videos" / f"{NOW:%Y%m%d}_211.mp4"
         if stop == "interrupt":
             assert transfers == [211] and not dest.exists()
             assert app._manual_queue.pending(owner.id)[0][-1] == 2
@@ -714,6 +718,7 @@ def test_queued_checkpoint_rechecks_before_sqlite_open(dialog, tmp_path, monkeyp
         get_entity=AsyncMock(), send_message=AsyncMock(), download_media=AsyncMock())
     login = LoginPin.capture(app, app._pin_manual_action(), 222)
     scope = replace(SCOPE, account_id=owner.id, telegram_id=222, login=login)
+    enabled(tmp_path, owner.id, SMALL)
     monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: tmp_path)
     monkeypatch.setattr("tgdl.miaomiao_ui.messagebox.askyesno", Mock(return_value=True))
     dialog._submit.return_value = _done(scope)
@@ -721,7 +726,7 @@ def test_queued_checkpoint_rechecks_before_sqlite_open(dialog, tmp_path, monkeyp
     dialog._batch_submit = lambda op, **kw: submit_batch(app, owner.id, op, **kw)
     request = dialog._selection()
     empty, path = batch._plan(scope.bot_username, scope.catalog, request.selected, request.keywords,
-                              owner.id, 222, scope.generation, tmp_path / "miaomiao")
+                              owner.id, 222, scope.generation, tmp_path / "miaomiao", SMALL)
     item = Item(FOLDERS[0], 11, None, 12, "video", "offline.mp4", 888)
     part = Manifest(70, (item,), 7, FOLDERS[:1], 8, 1)
     batch._save(path, empty, part, 12)
@@ -784,13 +789,12 @@ def test_queued_checkpoint_rechecks_before_sqlite_open(dialog, tmp_path, monkeyp
 
 def test_embedded_bot_adds_verified_folders_and_hands_off_once(tmp_path, tk_window):
     from tkinter import ttk
-    from tgdl.miaomiao_preferences import BotPreferences
 
     _tk, root = tk_window
     root.tk.call("tk", "scaling", 2.0)
     root.geometry("939x664")
     initial_rpc, batch_rpc, cancel = Mock(), Mock(), Mock()
-    prefs = BotPreferences(tmp_path, "A".lower())
+    prefs = enabled(tmp_path, "A".lower(), SMALL)
     prefs.remember("@example_bot")
     tabs = ttk.Notebook(root)
     tab = ttk.Frame(tabs)
@@ -825,7 +829,7 @@ def test_embedded_bot_adds_verified_folders_and_hands_off_once(tmp_path, tk_wind
         first = Manifest(70, (one,), 0, (folders[0],), 1)
         last = Manifest(70, (two, archive), 0, (folders[1],), 3, count_only=1)
         complete = Manifest(70, (one, two, archive), 0, folders, 4, count_only=1)
-        partial_result = BatchResult(first, (first,), "A", 321, d._generation, folders, ("赞助",), "plan")
+        partial_result = BatchResult(first, (first,), "A", 321, d._generation, folders, ("赞助",), "plan", plugin_pin=SMALL.pin)
         entire_result = replace(partial_result, manifest=complete, folders=(first, last))
         scanning = Future()
         batch_rpc.return_value = scanning
@@ -896,3 +900,59 @@ def test_embedded_selection_updates_incrementally_without_second_confirmation(di
     d._launch.assert_called_once_with("download", request=d._request, ticket=d._request.ticket.return_value)
     assert d._request.ticket.call_args.args[-1] == (item, photo, archive)
     d._ask.assert_not_called()
+
+
+def test_bot_plugin_settings_offline_and_version_pinned(tmp_path, tk_window, monkeypatch):
+    from tests.bot_fixtures import bundle, plugin
+    from tgdl.bot_plugin_ui import PluginDialog
+    from tgdl.miaomiao_preferences import BotPreferences
+
+    _tk, root = tk_window
+    root.geometry("939x664")
+    prefs = BotPreferences(tmp_path / "state", "a")
+    submit = Mock(side_effect=AssertionError("must not issue Telegram commands"))
+    d = MiaomiaoDialog(root, "Example account", submit, batch_submit=submit, embedded=True, preferences=prefs)
+    d.window.pack(fill="both", expand=True)
+    root.update()
+    assert d._load.instate(("disabled",)) and not d._bot.get()
+    assert d._plugin_button.cget("text") == "插件设置"
+    source = tmp_path / "fixture.zip"
+    source.write_bytes(bundle(list(zip(("manifest.json", "rules.json"), DEMO.files))))
+    monkeypatch.setattr("tgdl.bot_plugin_ui.filedialog.askopenfilename", lambda **_: str(source))
+    monkeypatch.setattr("tgdl.bot_plugin_ui.messagebox.askyesno", lambda *_, **kw: True)
+
+    def import_and_enable(dialog):
+        assert d._confirming and not dialog.table.get_children()
+        dialog.import_zip()
+        only, = dialog.table.get_children()
+        assert dialog.table.set(only, "status") == "未启用" and not prefs.selected()
+        dialog.table.selection_set(only)
+        dialog.select()
+        assert dialog.enable.instate(("!disabled",))
+        dialog.change(True)
+
+    monkeypatch.setattr(PluginDialog, "show", import_and_enable)
+    d._manage_plugins()
+    root.update()
+    assert not d._confirming and prefs.selected() == DEMO.pin
+    assert d._bot.get() == DEMO.username and d._load.instate(("!disabled",))
+    assert d._words.get() == "赞助"
+    prefs.store.install(plugin(plugin_version="1.1.0"))
+    assert prefs.selected() == DEMO.pin
+    monkeypatch.setattr(PluginDialog, "show", lambda dialog: dialog.change(False))
+    d._manage_plugins()
+    root.update()
+    assert not d._bot.get() and not prefs.selected() and d._load.instate(("disabled",))
+    submit.assert_not_called()
+
+
+def test_legacy_progress_notice_leaves_manual_scan_available_but_starts_nothing(dialog):
+    _batch(dialog)
+    future = dialog._batch_submit.return_value = Future()
+    future.set_exception(BotError("发现旧版扫描断点，无法确认原插件和规则。点击「扫描所选」从头重扫。"))
+    dialog._start("restore")
+    assert [c.args[0] for c in dialog._batch_submit.call_args_list] == ["restore"]
+    assert "旧版扫描断点" in dialog._status.configure.call_args.kwargs["text"]
+    assert dialog._scan.configure.call_args.kwargs["text"] == "扫描所选"
+    assert dialog._scan.configure.call_args.kwargs["state"] == "normal"
+    dialog._download.configure.assert_called_with(state="disabled")

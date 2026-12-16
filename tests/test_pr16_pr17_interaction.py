@@ -1,4 +1,4 @@
-"""Offline account deletion vs. Miaomiao's GUI, worker and on-disk ownership."""
+"""Offline account deletion vs. Bot's GUI, worker and on-disk ownership."""
 import asyncio
 from contextlib import closing
 from threading import Event
@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests.bot_fixtures import SMALL, enabled
 from tests.test_account_delete_lifecycle import _begin, _connected, _retained, _stopped
 from tests.test_miaomiao_ui import dialog
 from tests.test_parse_single_flight import SubmittedLoop
@@ -22,6 +23,8 @@ from tgdl.slots import SlotCoordinator
 @pytest.fixture
 def case(tmp_path, monkeypatch):
     c = _connected(tmp_path)
+    enabled(tmp_path, c.key, SMALL)
+    enabled(tmp_path, DEFAULT_ACCOUNT, SMALL)
     c.app.loop = SubmittedLoop()
     c.app._miaomiao_button = Mock()
     c.app._download_future = c.app._download_task = None
@@ -38,11 +41,11 @@ def _request(app):
     job = app._pin_manual_action()
     folder = Folder(1, "海", 1, 1)
     scope = CatalogScope(Catalog(70, (folder,)), job.account, 321, "@example_bot", 1,
-                         job.settings.download_dir, LoginPin.capture(app, job, 321))
+                         job.settings.download_dir, LoginPin.capture(app, job, 321), SMALL.pin)
     req = BatchRequest(scope, (folder,), ("赞助", "广告"))
     item = Item(folder, 100, None, 4, "video", "sea.mp4", 888, message_day="20261216", media_suffix=".mp4")
     part = Manifest(70, (item,), 0, (folder,), 1)
-    result = batch.BatchResult(part, (part,), job.account, 321, 1, req.selected, req.keywords, "hash")
+    result = batch.BatchResult(part, (part,), job.account, 321, 1, req.selected, req.keywords, "hash", plugin_pin=SMALL.pin)
     return req, result, req.ticket(result, (item,))
 
 
@@ -147,7 +150,7 @@ def test_embedded_idle_tab_does_not_block_delete_but_constructor_and_modal_do(ca
     request, _result, _ticket = _request(app)
     _select_bot_tab(app)
 
-    def open_dialog(parent, label, submit, *, interrupt, batch_submit, embedded, preferences):
+    def open_dialog(parent, label, submit, *, interrupt, batch_submit, embedded, preferences, account_current):
         app._confirm_delete_account(case.key, case.win)  # Tk may reenter during construction.
         assert embedded and preferences.path.name == "miaomiao.json"
         dialog._submit, dialog._batch_submit = submit, batch_submit
@@ -271,14 +274,14 @@ def test_other_accounts_confirmed_bot_transfer_survives_delete(case, tmp_path):
 def test_delete_keeps_bot_media_and_both_ledgers_without_adopting_them_on_readd(case, tmp_path):
     request, result, ticket = _request(case.app)
     item, = ticket.selected_items
-    clip = case.session.parent / "妙妙屋" / "70" / "1-1" / "videos" / item.file_name
+    clip = case.session.parent / "Bot" / "70" / "1-1" / "videos" / item.file_name
     clip.parent.mkdir(parents=True)
     clip.write_bytes(b"data")
     prefs = BotPreferences(tmp_path, case.key)
     prefs.remember("@example_bot")
     options = dict(bot_username=ticket.bot_username, catalog=request.scope.catalog,
                    selected=request.selected, keywords=request.keywords, account_id=case.key,
-                   telegram_id=ticket.user_id, generation=1, checkpoint_dir=tmp_path / "miaomiao")
+                   telegram_id=ticket.user_id, generation=1, checkpoint_dir=tmp_path / "miaomiao", plugin=SMALL)
     empty, path = batch._plan(**options)
     batch._save(path, empty, result.manifest, item.message_id)
     with closing(queue._Journal(ticket)) as ledger:
@@ -299,7 +302,7 @@ def test_delete_keeps_bot_media_and_both_ledgers_without_adopting_them_on_readd(
     assert batch.restore_batch(**options) is None
     new_ticket = queue.prepare_download(
         ticket.manifest, ticket.selected_items, account_id=added.id, user_id=ticket.user_id,
-        bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=ticket.output_dir)
+        bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=ticket.output_dir, plugin_pin=SMALL.pin)
     with closing(queue._Journal(new_ticket)) as ledger:
         ledger.enqueue(new_ticket)
         assert not ledger.saved(70, item)

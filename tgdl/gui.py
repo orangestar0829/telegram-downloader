@@ -3250,6 +3250,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 interrupt=self._interrupt_miaomiao_trial,
                 batch_submit=lambda action, **options: submit_batch(self, account, action, **options),
                 embedded=True, preferences=BotPreferences(data_dir(), account),
+                account_current=lambda: (not self._closing and self._selected_view_account() == account
+                                         and not self._manual_account_blocked(account)),
             )
             self._miaomiao_dialog.window.pack(fill="both", expand=True)
             self._miaomiao_dialog_account = account
@@ -3264,9 +3266,10 @@ class _App(LinkDownloadUI, ManualQueueUI):
             job.cancel()
 
     def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
-                               expected_bot_id, status, cancel, generation=0, scope=None):
+                               expected_bot_id, status, cancel, generation=0, scope=None, plugin_pin=None):
         from tgdl.miaomiao_bridge import CatalogScope, LoginPin, telegram_id
         from tgdl.miaomiao_bot import list_folders, scan_folders
+        from tgdl.miaomiao_preferences import BotPreferences
 
         def rejected(message):
             result = concurrent.futures.Future()
@@ -3285,8 +3288,14 @@ class _App(LinkDownloadUI, ManualQueueUI):
         if job.account != account or self._selected_view_account() != account:
             return rejected("当前账号已切换，请关闭此窗口后重新打开")
         job.stop = cancel
+        prefs = BotPreferences(data_dir(), account)
 
         async def run(client, _settings):
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            plugin = await finish_file_write(prefs.require, plugin_pin)
+            if scope is not None and scope.plugin_pin != plugin.pin:
+                raise TGDLInputError("插件已切换，请重新读取文件夹。")
             if cancel.is_set():
                 raise asyncio.CancelledError
             if action == "folders":
@@ -3295,9 +3304,10 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     raise asyncio.CancelledError
                 login = LoginPin.capture(self, job, user)
                 catalog = await list_folders(
-                    client, bot, progress=status, cancelled=lambda: cancel.is_set() or not login.current())
+                    client, bot, plugin=plugin, progress=status,
+                    cancelled=lambda: cancel.is_set() or not login.current())
                 result = CatalogScope(catalog, account, user, bot, generation, Path(_settings.download_dir),
-                                      login, account_identity.label(account))
+                                      login, plugin.pin, account_identity.label(account))
                 result.require_current()
                 return result
             if scope is not None:
@@ -3308,12 +3318,12 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     or scope.telegram_id != await telegram_id(client) or not job.current(self)):
                 raise TGDLInputError("账号或目录已改变，请重新读取文件夹。")
             return await scan_folders(
-                client, bot, folders, keywords, expected_bot_id=expected_bot_id,
+                client, bot, folders, keywords, expected_bot_id=expected_bot_id, plugin=plugin,
                 progress=status, cancelled=cancel.is_set,
             )
 
         return (self._submit_manual(job, self._miaomiao_button, run, return_result=True)
-                or rejected("已有妙妙屋 Bot 操作，或 TGD 正在关闭"))
+                or rejected("已有 Bot 操作，或 TGD 正在关闭"))
 
     def _manual_busy_notice(self):
         owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
@@ -5424,7 +5434,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         jobs = getattr(self, "_manual_jobs", {})
         trial = jobs.get(getattr(self, "_miaomiao_button", None))
         if trial is not None and trial.account == account_id:
-            affected.append(getattr(trial, "bot_label", "妙妙屋 Bot 试跑"))
+            affected.append(getattr(trial, "bot_label", "Bot 试跑"))
         if (any(job is not trial and job.account == account_id for job in jobs.values())
                 or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
                     and self._manual_transfer_busy() and not (trial and trial.transfer))):
@@ -5593,7 +5603,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         manual_jobs = tuple(jobs.values())
         trial = jobs.get(getattr(self, "_miaomiao_button", None))
         trial_active = trial is not None and not trial.transfer
-        trial_label = getattr(trial, "bot_label", "妙妙屋 Bot 试跑")
+        trial_label = getattr(trial, "bot_label", "Bot 试跑")
         downloading = manual_busy or monitor_busy or extra_busy or bool(link_jobs) or any(
             job.transfer for job in manual_jobs
         )

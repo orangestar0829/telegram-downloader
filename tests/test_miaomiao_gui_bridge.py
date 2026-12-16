@@ -6,8 +6,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests.bot_fixtures import SMALL, enabled
+
 from tgdl.gui import _App
 from tgdl.manual_action import ManualAction
+
+
+def bind(monkeypatch, root, account):
+    monkeypatch.setattr("tgdl.gui.data_dir", lambda: root)
+    monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: root)
+    enabled(root, account, SMALL)
 
 
 def options(**overrides):
@@ -114,7 +122,8 @@ def test_new_bot_admission_cannot_replace_unretired_job(tmp_path):
     asyncio.run(scenario())
 
 
-def test_approved_single_folder_uses_manual_action_without_transfer(monkeypatch):
+def test_approved_single_folder_uses_manual_action_without_transfer(monkeypatch, tmp_path):
+    bind(monkeypatch, tmp_path, "alpha")
     from tgdl import miaomiao_bot
 
     app = app_for_trial()
@@ -126,7 +135,7 @@ def test_approved_single_folder_uses_manual_action_without_transfer(monkeypatch)
     assert button is app._miaomiao_button and kwargs == {"return_result": True}
     assert asyncio.run(work(job.client, None)) == "manifest"
     scan.assert_awaited_once_with(
-        job.client, "@test_bot", ("one",), ("赞助",), expected_bot_id=70,
+        job.client, "@test_bot", ("one",), ("赞助",), expected_bot_id=70, plugin=SMALL,
         progress=opts["status"], cancelled=opts["cancel"].is_set,
     )
 
@@ -140,6 +149,7 @@ def test_interrupt_targets_only_the_current_trial_and_awaits_cleanup(tmp_path, m
 
     async def scenario():
         started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        bind(monkeypatch, tmp_path, owner.id)
 
         async def pending(*args, **kwargs):
             try:
@@ -182,6 +192,7 @@ def test_secondary_trial_error_logs_only_safe_details_for_its_owner(tmp_path, mo
     app, owner, _, pump, _ = manual_app(tmp_path)
     app._miaomiao_button = Mock()
     app._log_account = Mock()
+    bind(monkeypatch, tmp_path, owner.id)
     error = miaomiao_bot.BotError("菜单已变化") if expected else RuntimeError("private details")
     monkeypatch.setattr(miaomiao_bot, "scan_folders", AsyncMock(side_effect=error))
 
@@ -216,9 +227,9 @@ def test_trial_only_exit_and_account_cancel_never_claim_a_file_is_downloading():
     prompt = app.messagebox.askyesno
     prompt.return_value = False
     app._confirm_cancel_current_download()
-    assert "妙妙屋 Bot 试跑" in prompt.call_args.args[1] and "手动任务" not in prompt.call_args.args[1]
+    assert "Bot 试跑" in prompt.call_args.args[1] and "手动任务" not in prompt.call_args.args[1]
     app._on_close()
-    assert "停止妙妙屋 Bot 试跑" in prompt.call_args.args[1] and "下载" not in prompt.call_args.args[1]
+    assert "停止Bot 试跑" in prompt.call_args.args[1] and "下载" not in prompt.call_args.args[1]
     assert prompt.call_args.kwargs["default"] == "no"
     assert not app._closing and not trial.interrupted.is_set()
     prompt.return_value = True
@@ -237,7 +248,7 @@ def test_mixed_exit_warns_about_trial_but_preserves_download_choices(decision):
     app.messagebox.askyesnocancel.return_value = decision
     app._on_close()
     prompt = app.messagebox.askyesnocancel.call_args.args[1]
-    assert "停止妙妙屋 Bot 试跑" in prompt and "等待已开始的文件" in prompt
+    assert "停止Bot 试跑" in prompt and "等待已开始的文件" in prompt
     assert app._closing == trial.interrupted.is_set() == transfer.stop.is_set() == (decision is not None)
     assert transfer.interrupted.is_set() == (decision is False)
     app._finish_close.assert_not_called()
@@ -261,11 +272,12 @@ def test_bound_catalog_serial_scan_restore_and_confirmed_account_transfer(tmp_pa
     app._slots = object()
     app._miaomiao_button = Mock()
     folder = Folder(1, "海", 1, 1)
+    bind(monkeypatch, tmp_path, owner.id)
     catalog = Catalog(70, (folder,))
     item = Item(folder, 100, None, 1024, "photo", "a.jpg", 888, message_day="20261216", media_suffix=".jpg")
     manifest = Manifest(70, (item,), 0, (folder,), 1)
     result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 321, 8,
-                                        (folder,), ("赞助",), "hash")
+                                        (folder,), ("赞助",), "hash", plugin_pin=SMALL.pin)
     monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=catalog))
     scan = AsyncMock(return_value=result)
     restore = Mock(return_value=result)
@@ -344,12 +356,12 @@ def test_bound_catalog_serial_scan_restore_and_confirmed_account_transfer(tmp_pa
 def test_batch_transfer_exit_does_not_describe_itself_as_trial():
     app, job = exit_app()
     job.transfer = True
-    job.bot_label = "妙妙屋 Bot 下载"
+    job.bot_label = "Bot 下载"
     app._download_future = Future()
     app.messagebox.askyesno.return_value = False
     app._confirm_cancel_current_download()
     prompt = app.messagebox.askyesno.call_args.args[1]
-    assert "妙妙屋 Bot 下载" in prompt and "试跑" not in prompt and "手动任务" not in prompt
+    assert "Bot 下载" in prompt and "试跑" not in prompt and "手动任务" not in prompt
     app.messagebox.askyesnocancel.return_value = None
     app._on_close()
     prompt = app.messagebox.askyesnocancel.call_args.args[1]
@@ -367,6 +379,7 @@ def test_new_login_in_same_slot_cannot_restore_old_user_offline(tmp_path, monkey
     app, owner, runtime, pump, _ = manual_app(tmp_path)
     app._miaomiao_button = Mock()
     account = "default" if changed == "primary" else owner.id
+    bind(monkeypatch, tmp_path, account)
     host = app if changed == "primary" else runtime
     if changed == "primary":
         app._switch_main_account("default")
@@ -434,10 +447,11 @@ def test_transfer_graceful_runtime_drain_is_distinct_from_interrupt(tmp_path, mo
     app._slots = object()
     app._miaomiao_button = Mock()
     runtime.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=123)))
+    bind(monkeypatch, tmp_path, owner.id)
     folder = Folder(1, "folder", 1, 1)
     item = Item(folder, 10, None, 100, "video", "a.mp4", 111, message_day="20261216", media_suffix=".mp4")
     manifest = Manifest(70, (item,), 0, (folder,), 1)
-    result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 123, 5, (folder,), ("赞助",), "hash")
+    result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 123, 5, (folder,), ("赞助",), "hash", plugin_pin=SMALL.pin)
     monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=Catalog(70, (folder,))))
 
     async def check(batch, queue, client, settings, *, cancelled, interrupted, **kwargs):

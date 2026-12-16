@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from tests.bot_fixtures import DEMO
 from telethon import types as tl
 
 from tests.test_miaomiao_batch import Chat, FIRST, OTHER, SECOND, restore, run
@@ -185,10 +187,10 @@ def test_explicit_archive_ticket_native_publish_and_mutation_fences(tmp_path, mo
     bad.append(paid)
     for edited in bad:
         with pytest.raises(engine.BotError):
-            queue._verify(edited, BOT, item, ticket.keywords)
+            queue._verify(edited, BOT, item, ticket.keywords, DEMO.rules)
     assert session.run(ticket) == queue.DownloadReport(1, 0, 0, 0)
     assert session.transfers == [9]
-    assert (tmp_path / "output/妙妙屋/777/3-2/archives/archive_9.zip").read_bytes() == b"data"
+    assert (tmp_path / "output/Bot/777/3-2/archives/archive_9.zip").read_bytes() == b"data"
 
 
 def test_large_archive_counts_as_large_for_admission_without_allocating_it(tmp_path, monkeypatch):
@@ -229,7 +231,7 @@ def test_confirmation_calls_out_explicit_archive_count_and_size(tmp_path):
 
 
 def test_owned_bot_archive_stage_reclaims_only_after_unlock(tmp_path):
-    leaf = tmp_path / "妙妙屋/777/1-1/archives"
+    leaf = tmp_path / "Bot/777/1-1/archives"
     stage = temp_cleanup.temporary_root(leaf) / "tgdl-crashed"
     stage.mkdir(parents=True)
     final = leaf / "archive_9.zip"

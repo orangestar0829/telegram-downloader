@@ -14,10 +14,12 @@ import sqlite3
 import unicodedata
 
 from tgdl.disk_probe import finish_file_write
+from tgdl.accounts import _checked_directory, _plain_entry
+from tgdl.bot_plugins import LEGACY_PLUGIN_ID, BotPlugin, PluginPin
 from tgdl.downloader import ANIM_EXTS, IMAGE_EXTS, VIDEO_EXTS
 from tgdl.miaomiao_bot import (
     ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Catalog, Folder, Item, Manifest,
-    _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
+    _MAX_WINDOW, ScanBudget,
     _ScanStop, _Trial, _retained_manifest, _rpc, _scan_folder, resolve_bot, validate_bot_username,
 )
 
@@ -42,6 +44,7 @@ class BatchResult:
     high: int = 0
     error: str = ""
     failed: Folder | None = None
+    plugin_pin: PluginPin | None = None
     partial_received: int = 0  # Diagnostic only, never an offset for an automatic retry.
 
 
@@ -50,21 +53,22 @@ def _digest(value) -> str:
 
 
 def _plan(bot_username, catalog, selected, keywords, account_id, telegram_id, generation,
-          checkpoint_dir):
+          checkpoint_dir, plugin: BotPlugin):
+    limits = plugin.rules.limits
     handle = validate_bot_username(bot_username).casefold()
     selected = tuple(selected)
     words = tuple(k.strip() for k in keywords if k.strip())
     if (not isinstance(catalog, Catalog) or not catalog.folders
             or not isinstance(account_id, str) or not account_id.strip()
             or type(telegram_id) is not int or telegram_id <= 0
-            or type(catalog.bot_id) is not int or catalog.bot_id <= 0
+            or type(catalog.bot_id) is not int or catalog.bot_id != int(plugin.pin.default_bot_id)
             or type(generation) is not int or generation < 0):
         raise BotError("账号或目录不完整，请重新读取文件夹。")
     if not words:
         raise BotError("请至少填写一个广告关键词。")
-    if (not 1 <= len(selected) <= 44 or not all(isinstance(f, Folder) for f in selected)
+    if (not 1 <= len(selected) <= limits.folders or not all(isinstance(f, Folder) for f in selected)
             or len(set(selected)) != len(selected)):
-        raise BotError("请明确选择 1 至 44 个不重复的文件夹。")
+        raise BotError(f"请明确选择 1 至 {limits.folders} 个不重复的文件夹。")
     # A page-local number is not a durable folder ID. Two otherwise identical
     # entries may silently trade positions, even if only one was selected.
     positions = {(f.page, f.number) for f in catalog.folders}
@@ -74,18 +78,18 @@ def _plan(bot_username, catalog, selected, keywords, account_id, telegram_id, ge
 
     labels = Counter(map(label, catalog.folders))
     if (len(positions) != len(catalog.folders)
-            or any(f not in catalog.folders or not 1 <= f.page <= _MAX_PAGES or f.number < 1
-                   or not 1 <= f.count <= _MAX_BATCHES * (_MAX_WINDOW - 1)
+            or any(f not in catalog.folders or not 1 <= f.page <= limits.pages or f.number < 1
+                   or not 1 <= f.count <= limits.batches * (_MAX_WINDOW - 1)
                    or labels[label(f)] != 1 for f in selected)):
         raise BotError("所选目录缺失、为空、超出上限或无法唯一识别，请重新核对。")
-    owner = _digest([account_id, telegram_id, catalog.bot_id])
+    owner = _digest([account_id, telegram_id, catalog.bot_id, plugin.pin.plugin_id])
     # A generation is valid only in its originating dialog. Restoring requires
     # a newly loaded, matching catalog and an explicit user action, not that ID.
-    key = _digest([_SCHEMA, owner, handle, words,
+    key = _digest([_SCHEMA, owner, plugin.pin.record(), handle, words,
                    [(f.page, f.number, f.name, f.count) for f in catalog.folders],
                    [(f.page, f.number) for f in selected]])
     empty = BatchResult(Manifest(catalog.bot_id, (), 0, ()), (), account_id, telegram_id,
-                        generation, selected, words, key)
+                        generation, selected, words, key, plugin_pin=plugin.pin)
     return empty, Path(checkpoint_dir) / f"traversal-{owner}.sqlite3"
 
 
@@ -212,15 +216,45 @@ def _restore(empty, path):
     return result if result.folders else None
 
 
+def _legacy_checkpoint(empty, catalog, bot_username, directory):
+    """Detect source v2 evidence, never load its unpinned items or high-water mark."""
+    if empty.plugin_pin.plugin_id != LEGACY_PLUGIN_ID:
+        return False
+    old_owner = _digest([empty.account_id, empty.telegram_id, catalog.bot_id])
+    path = directory / f"traversal-{old_owner}.sqlite3"
+    old_scope = _digest([2, old_owner, validate_bot_username(bot_username).casefold(), empty.keywords,
+                         [(f.page, f.number, f.name, f.count) for f in catalog.folders],
+                         [(f.page, f.number) for f in empty.selected]])
+    try:
+        if not _checked_directory(directory) or not _plain_entry(path):
+            return False
+        # Old traversal databases use rollback journals, not WAL. A read-only
+        # hint must not create files, recover a journal, or change old evidence.
+        uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            row = db.execute("SELECT 1 FROM traversal WHERE scope=? AND position=0 LIMIT 1",
+                             (old_scope,)).fetchone()
+            return row is not None
+    except (OSError, sqlite3.Error):
+        raise BotError("旧版扫描断点无法安全核对，未接续。可点击「扫描所选」从头重扫。") from None
+
+
 def restore_batch(*, bot_username, catalog, selected, keywords, account_id, telegram_id,
-                  generation, checkpoint_dir) -> BatchResult | None:
+                  generation, checkpoint_dir, plugin: BotPlugin) -> BatchResult | None:
     """Read only; never contacts Telegram. Caller must supply a fresh catalog."""
-    return _restore(*_plan(bot_username, catalog, selected, keywords, account_id,
-                          telegram_id, generation, checkpoint_dir))
+    if isinstance(catalog, Catalog) and catalog.bot_id != int(plugin.pin.default_bot_id):
+        return None
+    empty, path = _plan(bot_username, catalog, selected, keywords, account_id,
+                        telegram_id, generation, checkpoint_dir, plugin)
+    restored = _restore(empty, path)
+    if restored is None and _legacy_checkpoint(empty, catalog, bot_username, path.parent):
+        raise BotError("发现旧版扫描断点，无法确认原插件和规则，已保留但未接续。点击「扫描所选」从头重扫。")
+    return restored
 
 
 async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
-                        keywords: Sequence[str] = ("赞助",), *, expected_bot_id: int,
+                        keywords: Sequence[str] | None = None, *, expected_bot_id: int, plugin: BotPlugin,
                         catalog: Catalog, account_id: str, telegram_id: int, generation: int,
                         checkpoint_dir: Path, progress=None, cancelled=None,
                         completed: BatchResult | None = None, on_checkpoint=None,
@@ -232,8 +266,11 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
     propagates; completed checkpoints remain recoverable through restore_batch.
     The cancellation predicate must also be safe on the checkpoint worker.
     """
+    budget = ScanBudget(plugin.rules)
+    if keywords is None:
+        keywords = plugin.rules.default_filters
     result, path = _plan(bot_username, catalog, selected, keywords, account_id, telegram_id,
-                         generation, checkpoint_dir)
+                         generation, checkpoint_dir, plugin)
     if expected_bot_id != catalog.bot_id:
         raise BotError("Bot 身份已变化，请重新读取目录。")
 
@@ -296,17 +333,18 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
         trial = None
         try:
             check()
-            me = await _rpc(client.get_me())
+            budget.check()
+            me = await budget.run(_rpc(client.get_me()))
             if getattr(me, "id", None) != telegram_id:
                 raise BotError("Telegram 账号已变化，请重新读取目录。")
             check()
-            bot = await resolve_bot(client, bot_username, expected_bot_id)
+            bot = await budget.run(resolve_bot(client, bot_username, expected_bot_id, plugin))
             check()
-            trial = _Trial(client, bot, report, cancelled, words)
+            trial = _Trial(client, bot, report, cancelled, words, plugin=plugin, budget=budget)
             trial.high = result.high
             note("开始扫描")
-            part, terminal = await _scan_folder(trial, folder, catalog,
-                                                previous_terminal=previous_terminal, on_batch=note)
+            part, terminal = await budget.run(_scan_folder(
+                trial, folder, catalog, previous_terminal=previous_terminal, on_batch=note))
             trial.phase = "保存进度"
             await finish_file_write(_save, path, result, part, trial.high)
             result = _append(result, part, trial.high)

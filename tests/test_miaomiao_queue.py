@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import threading
 
 import pytest
+
+from tests.bot_fixtures import DEMO, enabled, plugin
 from telethon import types as tl
 
 from tgdl import cache_budget, chunked, miaomiao_queue as queue, temp_cleanup
@@ -31,7 +33,7 @@ def _msg(mid, media_id=None, *, group=None, text="private-caption", bot=777, ext
 def test_queue_fails_closed_on_old_or_edited_manifest_entries(kind):
     original = _msg(8)
     if kind == "known-ad":
-        original = _msg(8, text="【妙妙屋】赞助奖励更新\n推广合集\n【赞助奖励获取请点击此处】")
+        original = _msg(8, text="【示例】赞助通知\n推广合集\n【赞助领取示例】")
     elif kind == "keyword":
         original = _msg(8, text="测试关键词")
     item = item_from_message(_FOLDER, original)
@@ -41,14 +43,15 @@ def test_queue_fails_closed_on_old_or_edited_manifest_entries(kind):
     elif kind == "edited":
         current = _msg(8, text="广告预告：解锁更多，请先验证。")
     with pytest.raises(BotError):
-        queue._verify(current, 777, item, ("测试关键词",))
+        queue._verify(current, 777, item, ("测试关键词",), DEMO.rules)
 
 
 class Session:
     def __init__(self, root):
         self.settings = Settings(42, "secret-hash", None, root / "output", media_retries=0)
         self.me = 123
-        self.bot = tl.User(777, username=_HANDLE[1:], bot=True, first_name="妙妙屋【严】选bot")
+        self.plugin = DEMO
+        self.bot = tl.User(777, username=_HANDLE[1:], bot=True, first_name="示例测试bot")
         self.slots = SlotCoordinator()
         self.payload = b"data"
         self.fetches = []
@@ -63,7 +66,7 @@ class Session:
                      album_members=tuple(i for i in items if i.grouped_id is not None)),
             items if select is None else tuple(items[i] for i in select),
             account_id=account, user_id=self.me, bot_username=_HANDLE, keywords=("赞助",),
-            output_dir=self.settings.download_dir,
+            output_dir=self.settings.download_dir, plugin_pin=self.plugin.pin,
         )
 
     async def get_me(self):
@@ -87,6 +90,7 @@ class Session:
 
     def run(self, ticket, **kwargs):
         self.account = ticket.account_id
+        enabled(queue.data_dir(), self.account, self.plugin)
         return asyncio.run(queue.download_confirmed(
             self, self.settings, ticket, account_id=self.account, slots=self.slots, **kwargs,
         ))
@@ -104,7 +108,7 @@ def test_explicit_subset_native_publish_and_restart_after_backup(session, tmp_pa
     assert not list(tmp_path.iterdir()) and session.fetches == []
     assert session.run(ticket) == queue.DownloadReport(1, 0, 0, 0)
     assert session.fetches == [9] and session.transfers == [400]
-    dest = session.settings.download_dir / "妙妙屋/777/3-2/videos/video_400.mp4"
+    dest = session.settings.download_dir / "Bot/777/3-2/videos/video_400.mp4"
     assert dest.read_bytes() == b"data"
     dest.unlink()  # Backup removed a successfully published source file.
     relaunched = Session(tmp_path)
@@ -135,11 +139,11 @@ def test_no_auto_enqueue_and_identity_fence(session, tmp_path):
         session.ticket(_msg(8), select=[])
     with pytest.raises(BotError):
         session.ticket(_msg(8, size=0))
-    assert session.fetches == [] and not list(tmp_path.iterdir())
+    assert session.fetches == [] and not (tmp_path / "state/miaomiao").exists() and not session.settings.download_dir.exists()
 
 
 def test_separate_scopes_and_never_clobber_same_sized_file(session, tmp_path):
-    dest = session.settings.download_dir / "妙妙屋/777/3-2/videos/video_8.mp4"
+    dest = session.settings.download_dir / "Bot/777/3-2/videos/video_8.mp4"
     dest.parent.mkdir(parents=True)
     dest.write_bytes(b"xxxx")
     assert session.run(session.ticket(_msg(8))).downloaded == 1
@@ -148,6 +152,7 @@ def test_separate_scopes_and_never_clobber_same_sized_file(session, tmp_path):
     assert session.run(session.ticket(_msg(8), account="b")).downloaded == 1
     session.me = 124
     assert session.run(session.ticket(_msg(8))).downloaded == 1
+    session.plugin = plugin(default_bot_id="778", plugin_version="2.0.0")
     session.bot.id = 778
     assert session.run(session.ticket(_msg(8, bot=778))).downloaded == 1
     assert len(list((tmp_path / "state/miaomiao").glob("downloads-*.sqlite3"))) == 4
@@ -248,7 +253,7 @@ def test_failed_validation_cannot_publish_or_silently_consume_item(session):
     ticket = session.ticket(_msg(8))
     session.payload = b"bad"
     assert session.run(ticket).remaining == 1
-    assert not (session.settings.download_dir / "妙妙屋/777/3-2/videos/video_8.mp4").exists()
+    assert not (session.settings.download_dir / "Bot/777/3-2/videos/video_8.mp4").exists()
     session.payload = b"data"
     assert session.run(ticket).downloaded == 1
 
@@ -258,7 +263,7 @@ def test_linked_download_subdirectory_rejected(session, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     try:
-        (session.settings.download_dir / "妙妙屋").symlink_to(elsewhere, target_is_directory=True)
+        (session.settings.download_dir / "Bot").symlink_to(elsewhere, target_is_directory=True)
     except OSError:
         pytest.skip("Creating a symbolic link requires extra permissions on this host")
     report = session.run(session.ticket(_msg(8)))
@@ -284,7 +289,7 @@ def test_duplicate_payload_album_member_cannot_hide_caption_change(session, chan
     all_items = tuple(item_from_message(_FOLDER, msg) for msg in rows)
     manifest = Manifest(777, all_items[:2], 0, (_FOLDER,), 3, 0, all_items[1:])
     options = dict(account_id="a", user_id=123, bot_username=_HANDLE,
-                   keywords=("赞助",), output_dir=session.settings.download_dir)
+                   keywords=("赞助",), output_dir=session.settings.download_dir, plugin_pin=DEMO.pin)
     choice = (all_items[1],)
     for proof in ((), all_items[1:2], (all_items[1], all_items[1])):
         with pytest.raises(BotError):
@@ -325,6 +330,7 @@ def test_cache_probe_never_holds_a_slot_or_trusts_stale_state(session, monkeypat
 
     async def run():
         session.account = "a"
+        enabled(queue.data_dir(), "a", DEMO)
         task = asyncio.create_task(queue.download_confirmed(
             session, session.settings, ticket, account_id="a", slots=session.slots,
             cancelled=drain.is_set, interrupted=cancel.is_set,
@@ -423,15 +429,15 @@ def test_next_file_cannot_read_another_login(session, monkeypatch):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_only_exact_owned_bot_cache_cleanup_and_live_markers(tmp_path, legacy):
     base = tmp_path / "downloads"
-    leaf = base / "妙妙屋/777/1-2/videos"
+    leaf = base / "Bot/777/1-2/videos"
     cache = leaf / ".tgdl-cache"
     stale = cache / "tgdl-publish-ab123456"
     active = cache / "tgdl-ab123457"
     raw = cache / "tgdl-ab123458"
     bad = cache / "tgdl-invalid"
-    excluded = (leaf / "tgdl-ab123459", base / "妙妙屋/777/1-2/files/.tgdl-cache/tgdl-z",
-                base / "妙妙屋/not-bot/1-2/photos/.tgdl-cache/tgdl-z",
-                base / "妙妙屋/777/2-a/videos/.tgdl-cache/tgdl-z",
+    excluded = (leaf / "tgdl-ab123459", base / "Bot/777/1-2/files/.tgdl-cache/tgdl-z",
+                base / "Bot/not-bot/1-2/photos/.tgdl-cache/tgdl-z",
+                base / "Bot/777/2-a/videos/.tgdl-cache/tgdl-z",
                 base / "other/777/2-1/videos/.tgdl-cache/tgdl-z")
     for path in (stale, active, raw, bad, *excluded):
         path.mkdir(parents=True)
@@ -449,9 +455,9 @@ def test_only_exact_owned_bot_cache_cleanup_and_live_markers(tmp_path, legacy):
         assert all((p / "data.mp4").read_bytes() == b"keep" for p in (active, raw, bad, *excluded))
 
 
-@pytest.mark.parametrize("component", ["妙妙屋", "777", "3-1", "photos", ".tgdl-cache", "tgdl-orphan"])
+@pytest.mark.parametrize("component", ["Bot", "777", "3-1", "photos", ".tgdl-cache", "tgdl-orphan"])
 def test_cleanup_never_follows_linked_bot_descendants(tmp_path, component):
-    parts = ["妙妙屋", "777", "3-1", "photos", ".tgdl-cache", "tgdl-orphan"]
+    parts = ["Bot", "777", "3-1", "photos", ".tgdl-cache", "tgdl-orphan"]
     cut = parts.index(component)
     base = tmp_path / "downloads"
     parent = base.joinpath(*parts[:cut])
@@ -471,7 +477,7 @@ def test_cleanup_never_follows_linked_bot_descendants(tmp_path, component):
 
 def test_cleanup_rejects_a_reparse_folder_before_discovery(tmp_path, monkeypatch):
     base = tmp_path / "downloads"
-    folder = base / "妙妙屋/777/3-1"
+    folder = base / "Bot/777/3-1"
     stage = folder / "photos/.tgdl-cache/tgdl-test"
     stage.mkdir(parents=True)
     with temp_cleanup.own_temporary(stage):

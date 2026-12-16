@@ -633,7 +633,14 @@ def _bot_stages(download_dir, errors):
     with _scan_at(base, errors):
         if not (_plain_directory(base) or is_registered_windows_mount(base)):
             return
+        yield from _bot_stages_in(base / "Bot", errors)
+        # Compatibility only: never migrate or rename previously saved media.
         namespace = base / "妙妙屋"
+        yield from _bot_stages_in(namespace, errors)
+
+
+def _bot_stages_in(namespace, errors):
+    with _scan_at(namespace, errors):
         if not _plain_directory(namespace):
             return
         for bot in namespace.iterdir():

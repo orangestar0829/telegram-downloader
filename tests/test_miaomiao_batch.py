@@ -9,6 +9,8 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+
+from tests.bot_fixtures import DEMO, plugin
 from telethon import types as tl, errors
 
 from tests.test_miaomiao_bot import (
@@ -82,7 +84,7 @@ class Chat(Client):
 def options(path, **changes):
     return dict(bot_username=HANDLE, catalog=CATALOG, selected=(FIRST, SECOND),
                 keywords=("赞助",), account_id="local-account", telegram_id=ME,
-                generation=3, checkpoint_dir=path) | changes
+                generation=3, checkpoint_dir=path, plugin=DEMO) | changes
 
 
 def run(chat, path, **changes):
@@ -243,10 +245,10 @@ def terminal_chat():
     chat.script[4][:9] = [photo(i, "赞助" if i == 137 else "", group=8) for i in range(129, 138)]
     end = chat.script[4][-1]
     jump, details, folder_list = end.reply_markup.rows[0].buttons
-    folder_list.text = "🗃️ 文件夹列表"
+    folder_list.text = "🗃️ 资料目录"
     end.reply_markup.rows = [
         tl.KeyboardInlineButtonRow([jump]),
-        tl.KeyboardInlineButtonRow([details, button("☆ 收藏", b"favorite")]),
+        tl.KeyboardInlineButtonRow([details, button("☆ 标记", b"favorite")]),
         tl.KeyboardInlineButtonRow([folder_list]),
     ]
     return chat
@@ -285,7 +287,7 @@ def test_uncertain_terminal_never_starts_next_folder(tmp_path, change):
     elif change == "new_action":
         rows[1].buttons.append(button("其他操作", b"other"))
     elif change == "duplicate":
-        rows[2].buttons.append(button("文件夹列表", b"other-list"))
+        rows[2].buttons.append(button("资料目录", b"other-list"))
     elif change == "url":
         rows[2].buttons[0].type = tl.InlineButtonTypeUrl("https://example.invalid/")
     elif change == "password":
@@ -293,7 +295,7 @@ def test_uncertain_terminal_never_starts_next_folder(tmp_path, change):
     elif change == "in_place":
         end.id = 128
     elif change == "wrong_range":
-        rows[0].buttons[0].text = "📍 26-35/35 跳转"
+        rows[0].buttons[0].text = "📍 26-35/35 定位"
     elif change == "missing_media":
         chat.script[4].pop(0)
     result = run(chat, tmp_path, selected=(SECOND, OTHER))
@@ -576,7 +578,7 @@ class PartialNoticeChat(Chat):
 def test_unknown_toast_with_exact_26_plus_9_can_continue_once_and_checkpoint(tmp_path):
     chat = PartialNoticeChat(SECOND, OTHER)
     panel = chat.script[3][-1]
-    panel.reply_markup.rows[0].buttons.insert(-1, button("☆ 收藏", b"favorite"))
+    panel.reply_markup.rows[0].buttons.insert(-1, button("☆ 标记", b"favorite"))
     # The first 26 already include a sponsor album; it must not end the folder.
     notes = []
     res = run(chat, tmp_path, selected=(SECOND, OTHER), progress=notes.append)
@@ -600,7 +602,7 @@ def test_unknown_toast_stops_if_partial_proof_is_not_exact(tmp_path, failure):
     if failure == "missing_jump":
         rows[0].buttons.pop(1)
     elif failure == "range":
-        rows[0].buttons[1].text = "📍 2-26/35 跳转"
+        rows[0].buttons[1].text = "📍 2-26/35 定位"
     elif failure == "count":
         chat.script[3].pop(0)
     elif failure == "password":
@@ -608,7 +610,7 @@ def test_unknown_toast_stops_if_partial_proof_is_not_exact(tmp_path, failure):
     elif failure == "url":
         rows[0].buttons[0].type = tl.InlineButtonTypeUrl("https://example.invalid/")
     elif failure == "duplicate":
-        rows[0].buttons.append(button("点击查看下一组", b"alt-data"))
+        rows[0].buttons.append(button("读取下一组", b"alt-data"))
     elif failure == "new_action":
         rows[0].buttons.append(button("其他操作", b"unexpected"))
     elif failure == "extra_panel_text":
@@ -634,7 +636,7 @@ def test_unknown_toast_stops_if_partial_proof_is_not_exact(tmp_path, failure):
 def test_single_folder_keeps_existing_stop_on_unknown_intermediate_toast():
     chat = PartialNoticeChat(SECOND)
     with pytest.raises(engine.BotError, match="未点击下一组"):
-        asyncio.run(engine.scan_folders(chat, HANDLE, (SECOND,), expected_bot_id=BOT))
+        asyncio.run(engine.scan_folders(chat, HANDLE, (SECOND,), plugin=DEMO, expected_bot_id=BOT))
     assert chat.actions[-1] == (101, b"show-data")
 
 
@@ -654,3 +656,39 @@ def test_v2_checkpoint_with_optional_dates_reads_old_rows_without_guessing(tmp_p
     legacy = restore(tmp_path, selected=(FIRST,))
     assert [i.media_id for i in legacy.manifest.items] == [i.media_id for i in live.manifest.items]
     assert all(i.message_day == "" and i.media_suffix == "" for i in legacy.manifest.items)
+
+
+def test_real_unpinned_v2_scope_prompts_without_replay_then_manual_rescan(tmp_path):
+    """Reproduce the old path/schema/hashes independently, not by editing a new row."""
+    def encode(data):
+        return json.dumps(data, separators=(",", ":"))
+
+    def digest(data):
+        return sha256(encode(data).encode()).hexdigest()
+
+    owner = digest(["local-account", ME, BOT])
+    path = tmp_path / f"traversal-{owner}.sqlite3"
+    scope = digest([2, owner, HANDLE.casefold(), ["赞助"],
+                    [[f.page, f.number, f.name, f.count] for f in CATALOG.folders],
+                    [[f.page, f.number] for f in (FIRST, SECOND)]])
+    rows = [[55 + i, None, 4, "video", 1401 + i, sha256(b"").hexdigest()] for i in range(FIRST.count)]
+    body = encode([2, 101, 0, 0, 0, rows])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE traversal(
+            scope TEXT, position INTEGER, high INTEGER, body TEXT, digest TEXT,
+            PRIMARY KEY(scope, position))""")
+        db.execute("INSERT INTO traversal VALUES(?,?,?,?,?)", (scope, 0, 101, body, digest([scope, 0, body])))
+    evidence = path.read_bytes()
+    legacy = plugin(plugin_id="miaomiao")
+    assert restore(tmp_path) is None  # Other plugin, same bot.
+    assert restore(tmp_path, plugin=legacy, telegram_id=ME+1) is None
+    assert restore(tmp_path, plugin=legacy, selected=(SECOND,)) is None
+    with pytest.raises(batch.BotError, match="旧版扫描断点.*扫描所选"):
+        restore(tmp_path, plugin=legacy)
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == evidence
+    chat = Chat(FIRST, SECOND)
+    fresh = run(chat, tmp_path, plugin=legacy)
+    assert not fresh.error and chat.starts == 2 and fresh.manifest.items[0].message_id == 102
+    restored = restore(tmp_path, plugin=legacy)
+    assert restored.plugin_pin == legacy.pin and restored.fingerprint == fresh.fingerprint
+    assert path.read_bytes() == evidence

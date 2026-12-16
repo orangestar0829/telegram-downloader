@@ -1,4 +1,4 @@
-"""Explicit, account-scoped manual downloads of a reviewed 妙妙屋 manifest.
+"""Explicit, account-scoped manual downloads of a reviewed Bot manifest.
 
 A Bot is not a monitored channel: private message IDs are local to the login.
 Keep a separate journal, but share the manual claim, publication and retry
@@ -22,6 +22,8 @@ import time
 from telethon import types as tl
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
+from tgdl.bot_plugins import LEGACY_PLUGIN_ID, PluginPin
+from tgdl.bot_rules import PluginError
 from tgdl.cache_budget import CacheBusy, GIB, MIN_FREE_BYTES
 from tgdl.disk_probe import finish_file_write, read_disk, read_ssd
 from tgdl.downloader import (
@@ -34,9 +36,10 @@ from tgdl.manual_queue import (
 )
 from tgdl.miaomiao_bot import (
     ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Folder, Item, Manifest, _check_prompt,
-    _has_paid_request, _is_manifest_ad, _rpc, _text, item_from_message, resolve_bot,
+    _has_paid_request, _is_manifest_ad, _restricted, _rpc, _text, item_from_message, resolve_bot,
     validate_bot_username,
 )
+from tgdl.miaomiao_preferences import BotPreferences
 from tgdl.paths import data_dir
 from tgdl.temp_cleanup import is_link_or_reparse_point
 
@@ -51,6 +54,7 @@ class DownloadTicket:
     keywords: tuple[str, ...]
     output_dir: Path
     digest: str
+    plugin_pin: PluginPin
 
 
 @dataclass(frozen=True)
@@ -85,13 +89,14 @@ def _valid_day(day):
 
 
 def prepare_download(manifest, selected_items, *, account_id, user_id, bot_username,
-                     keywords, output_dir) -> DownloadTicket:
+                     keywords, output_dir, plugin_pin) -> DownloadTicket:
     """Freeze exactly what Tk will ask the user to approve; no enqueue or I/O."""
     handle = validate_bot_username(bot_username)
     selected = tuple(selected_items)
     output = Path(output_dir)
     words = tuple(keywords)
     if (not isinstance(manifest, Manifest) or not isinstance(manifest.items, tuple)
+            or not isinstance(plugin_pin, PluginPin) or int(plugin_pin.default_bot_id) != manifest.bot_id
             or not isinstance(manifest.completed, tuple) or not selected
             or not _positive(user_id) or not _positive(manifest.bot_id)
             or not account_id or not output.is_absolute() or not any(w.strip() for w in words)):
@@ -122,16 +127,22 @@ def prepare_download(manifest, selected_items, *, account_id, user_id, bot_usern
                 or any(counts[group] < 2 for group in grouped)):
             raise BotError("相册成员核对信息不完整，请重新生成清单。")
     digest = _digest([asdict(manifest), [i.message_id for i in selected],
-                      account_id, user_id, handle, words, str(output)])
-    return DownloadTicket(manifest, selected, account_id, user_id, handle, words, output, digest)
+                      account_id, user_id, handle, words, str(output), plugin_pin.record()])
+    return DownloadTicket(manifest, selected, account_id, user_id, handle, words, output, digest, plugin_pin)
 
 
-SOURCE_KEY = "miaomiao"
+SOURCE_KEY = LEGACY_PLUGIN_ID
+
+
+def _identity(ticket, *parts):
+    """Preserve the original journal and frozen-name keys only for the legacy source."""
+    scope = [] if ticket.plugin_pin.plugin_id == SOURCE_KEY else [ticket.plugin_pin.plugin_id]
+    return _digest(scope + list(parts))
 
 
 def naming_hints(ticket):
     """Capture source-scoped identity and the verified Bot message day at consent."""
-    return tuple((_digest([ticket.user_id, ticket.manifest.bot_id, i.kind, i.media_id]),
+    return tuple((_identity(ticket, ticket.user_id, ticket.manifest.bot_id, i.kind, i.media_id),
                   f"{i.message_day}_{i.media_id}" if i.message_day else None)
                  for i in ticket.selected_items)
 
@@ -147,7 +158,8 @@ def pack_ticket(ticket):
 
     m = ticket.manifest
     return {
-        "version": 1, "bot_id": m.bot_id, "bot_username": ticket.bot_username,
+        "version": 2, "plugin": ticket.plugin_pin.record(),
+        "bot_id": m.bot_id, "bot_username": ticket.bot_username,
         "user_id": ticket.user_id, "output_dir": str(ticket.output_dir),
         "completed": [folder(f) for f in m.completed], "keywords": list(ticket.keywords),
         "items": [item(i) for i in m.items], "album_members": [item(i) for i in m.album_members],
@@ -177,7 +189,9 @@ def unpack_ticket(batch):
 
     d = batch.payload
     try:
-        if type(d["version"]) is not int or d["version"] != 1 or batch.source != SOURCE_KEY:
+        if type(d["version"]) is int and d["version"] == 1:
+            raise PluginError("该旧待办尚未绑定插件，请重新生成并确认清单。")
+        if type(d["version"]) is not int or d["version"] != 2 or batch.source != SOURCE_KEY:
             raise ValueError
         rows = tuple(map(item, d["items"]))
         by_id = {i.message_id: i for i in rows}
@@ -189,7 +203,9 @@ def unpack_ticket(batch):
                      d["count_only"])
         return prepare_download(m, selected, account_id=batch.account, user_id=d["user_id"],
                                 bot_username=d["bot_username"], keywords=d["keywords"],
-                                output_dir=d["output_dir"])
+                                output_dir=d["output_dir"], plugin_pin=PluginPin.parse(d["plugin"]))
+    except PluginError:
+        raise
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise BotError("下载待办已损坏，请重新生成清单。") from exc
 
@@ -209,7 +225,7 @@ class _Journal(DownloadHistory):
     """
 
     def __init__(self, ticket):
-        scope = _digest([ticket.account_id, ticket.user_id, ticket.manifest.bot_id])
+        scope = _identity(ticket, ticket.account_id, ticket.user_id, ticket.manifest.bot_id)
         path = data_dir() / "miaomiao" / f"downloads-{scope}.sqlite3"
         if is_link_or_reparse_point(path.parent) or is_link_or_reparse_point(path):
             raise BotError("清单下载记录目录不安全，请检查。")
@@ -264,7 +280,7 @@ def _destination(root, bot_id, item, check_space=True):
     dest = root
     # No remote label, caption, filename or free-form extension enters a path.
     leaf = {"photo": "photos", "archive": "archives"}.get(item.kind, "videos")
-    for part in ("妙妙屋", str(bot_id), f"{item.folder.page}-{item.folder.number}", leaf):
+    for part in ("Bot", str(bot_id), f"{item.folder.page}-{item.folder.number}", leaf):
         dest /= part
         if is_link_or_reparse_point(dest):
             raise BotError("下载子目录包含链接或重解析点，已停止。")
@@ -274,11 +290,13 @@ def _destination(root, bot_id, item, check_space=True):
     return dest
 
 
-def _verify(msg, bot_id, item, words):
+def _verify(msg, bot_id, item, words, rules):
     if (not isinstance(msg, tl.Message) or not isinstance(msg.peer_id, tl.PeerUser)
             or msg.peer_id.user_id != bot_id or msg.sender_id != bot_id or msg.out
             or msg.id != item.message_id or msg.reply_markup):
         raise BotError("媒体已失效或消息来源不符，请重新生成清单。")
+    if _restricted(msg):
+        raise BotError("Bot 消息访问受限，已停止。")
     if _has_paid_request(msg):
         raise BotError("Bot 请求付费，已停止。")
     _check_prompt(_text(msg), caption=True, source="下载前核对", message_id=msg.id)
@@ -289,7 +307,7 @@ def _verify(msg, bot_id, item, words):
             or current.archive_suffix != item.archive_suffix
             or (item.media_suffix and current.media_suffix != item.media_suffix)
             or current.caption_digest != item.caption_digest
-            or _is_manifest_ad(msg, words)):
+            or _is_manifest_ad(msg, words, rules)):
         raise BotError("媒体或广告标记已变化，请重新生成清单。")
     if current.kind != "archive":
         _, suffix = _media_variant(msg)
@@ -297,10 +315,10 @@ def _verify(msg, bot_id, item, words):
             raise BotError("不是允许的图片或视频扩展名，已停止。")
 
 
-async def _fetch(client, bot, ticket, item):
+async def _fetch(client, bot, ticket, item, rules):
     if item.grouped_id is None:
         message = await _rpc(client.get_messages(bot, ids=item.message_id))
-        _verify(message, bot.id, item, ticket.keywords)
+        _verify(message, bot.id, item, ticket.keywords, rules)
         return message
     # A new sponsor caption on a different member invalidates this album too.
     album = [i for i in ticket.manifest.album_members if i.grouped_id == item.grouped_id]
@@ -308,17 +326,19 @@ async def _fetch(client, bot, ticket, item):
     if not messages or len(messages) != len(album):
         raise BotError("相册消息缺失，请重新生成清单。")
     for expected, message in zip(album, messages):
-        _verify(message, bot.id, expected, ticket.keywords)
+        _verify(message, bot.id, expected, ticket.keywords, rules)
     return messages[album.index(item)]
 
 
-async def fill_legacy_dates(client, ticket, *, check):
+async def fill_legacy_dates(client, ticket, *, check, plugin):
     """Read only the pinned original IDs needed to turn old rows into explicit consent."""
+    if plugin.pin != ticket.plugin_pin:
+        raise PluginError("插件与确认时不符，请重新读取。")
     missing = {item.message_id: item for item in ticket.selected_items if not item.message_day}
     if not missing:
         return ticket
     check()
-    bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id)
+    bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id, plugin)
     check()
     groups = {item.grouped_id for item in missing.values() if item.grouped_id is not None}
     evidence = dict(missing)
@@ -336,7 +356,7 @@ async def fill_legacy_dates(client, ticket, *, check):
             raise BotError("旧清单消息无法完整回读，未加入下载队列。")
         for mid, row in zip(ids, rows):
             expected = evidence[mid]
-            _verify(row, bot.id, expected, ticket.keywords)
+            _verify(row, bot.id, expected, ticket.keywords, plugin.rules)
             if mid in missing:
                 item = item_from_message(expected.folder, row)
                 if not item.message_day:
@@ -347,12 +367,12 @@ async def fill_legacy_dates(client, ticket, *, check):
     return prepare_download(
         replace(ticket.manifest, items=update(ticket.manifest.items), album_members=update(ticket.manifest.album_members)),
         update(ticket.selected_items), account_id=ticket.account_id, user_id=ticket.user_id,
-        bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=ticket.output_dir,
+        bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=ticket.output_dir, plugin_pin=ticket.plugin_pin,
     )
 
 
 async def _one(client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress, *,
-               on_saved=None, freeze_name=None, volumes=None, progress_label="妙妙屋"):
+               check_plugin, on_saved=None, freeze_name=None, volumes=None, progress_label="Bot"):
     account = ticket.account_id
     key = bot.id, item.message_id
     slot_key = (0, item.media_id)
@@ -363,7 +383,9 @@ async def _one(client, settings, ticket, bot, ledger, item, slots, check, progre
 
     async def refetch():
         check(permit.started)
-        message = await _fetch(client, bot, ticket, item)
+        package = await check_plugin()
+        check(permit.started)
+        message = await _fetch(client, bot, ticket, item, package.rules)
         check(permit.started)
         return message
 
@@ -382,6 +404,8 @@ async def _one(client, settings, ticket, bot, ledger, item, slots, check, progre
         await read_disk(_destination, ticket.output_dir, bot.id, item, path=ticket.output_dir)
         check(permit.started)
         permit.workers()
+        await check_plugin()
+        check(permit.started)
         attempts += 1
         permit.attempt_started = False
 
@@ -444,14 +468,24 @@ async def download_confirmed(client, settings, ticket, *, account_id, slots, can
     check()
     if (not isinstance(ticket, DownloadTicket) or ticket != prepare_download(
             ticket.manifest, ticket.selected_items, account_id=account_id, user_id=ticket.user_id,
-            bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=settings.download_dir,
+            bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=settings.download_dir, plugin_pin=ticket.plugin_pin,
     )):
         raise BotError("账号、清单或下载位置已变化，请重新确认。")
+    prefs = BotPreferences(data_dir(), account_id)
+
+    async def check_plugin():
+        try:
+            return await finish_file_write(prefs.require, ticket.plugin_pin)
+        except (PluginError, OSError) as exc:
+            raise _Deferred("插件版本不可用、已变更或已停用，待办已暂停。") from exc
+
+    plugin = await check_plugin()
+    check()
     me = await _rpc(client.get_me())
     check()
     if getattr(me, "id", None) != ticket.user_id:
         raise BotError("登录身份已变化，请重新生成清单。")
-    bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id)
+    bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id, plugin)
     check()
     durable = queue is not None and batch is not None
     if not durable:
@@ -466,13 +500,15 @@ async def download_confirmed(client, settings, ticket, *, account_id, slots, can
             await finish_file_write(ledger.enqueue, ticket)
 
             async def download(position, freeze_name):
+                await check_plugin()
+                check()
                 item = ticket.selected_items[position]
                 if await finish_file_write(ledger.saved, bot.id, item):
                     return False
                 return await _one(
                     client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress,
-                    on_saved=on_saved, freeze_name=freeze_name, volumes=volumes,
-                    progress_label=batch.display if durable else "妙妙屋",
+                    check_plugin=check_plugin, on_saved=on_saved, freeze_name=freeze_name, volumes=volumes,
+                    progress_label=batch.display if durable else "Bot",
                 )
 
             await counts.run(

@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from tgdl import ui_theme
+from tgdl.bot_rules import PluginError
 from tgdl.cache_budget import GIB, MIN_FREE_BYTES
 from tgdl.errors import TGDLInputError
 from tgdl.miaomiao_bot import Manifest, validate_bot_username
@@ -55,7 +56,7 @@ def _range(catalog, folders):
 def _confirmation(request, ticket, label):
     items = ticket.selected_items
     catalog = request.scope.catalog
-    target = ticket.output_dir / "妙妙屋" / str(catalog.bot_id)
+    target = ticket.output_dir / "Bot" / str(catalog.bot_id)
     archives = tuple(item for item in items if item.kind == "archive")
     archive_note = f"其中压缩包 {len(archives)} 个，大小 {_size(archives)}\n" if archives else ""
     return (f"账号：{label}（Telegram ID：{ticket.user_id}）\n"
@@ -72,13 +73,16 @@ class MiaomiaoDialog:
     """No Bot requests on open, no file transfers from listing, scanning or restoring."""
 
     def __init__(self, parent: tk.Misc, account_label: str, submit, *, interrupt=None,
-                 batch_submit=None, embedded=False, preferences=None):
+                 batch_submit=None, embedded=False, preferences=None, account_current=None):
         self._submit = submit
         self._batch_submit = batch_submit if batch_submit and _batch_available() else None
         self._account_label = account_label
         self._interrupt = interrupt
         self._embedded = embedded
         self._preferences = preferences
+        self._account_current = account_current or (lambda: True)
+        self._plugin = self._plugin_button = None
+        self._plugin_warning = ""
         self._busy_action = None
         self._rendered_items = ()
         self._submitted_selection = None
@@ -95,7 +99,7 @@ class MiaomiaoDialog:
         win = self.window = ttk.Frame(parent) if embedded else tk.Toplevel(parent)
         if not embedded:
             win.withdraw()
-            win.title("妙妙屋 Bot")
+            win.title("Bot")
             win.transient(parent)
         theme = ui_theme.ensure_theme(parent)
         p = theme.px
@@ -117,6 +121,9 @@ class MiaomiaoDialog:
 
         header = ttk.Frame(body)
         header.grid(row=0, column=0, sticky="ew")
+        if preferences is not None:
+            self._plugin_button = ttk.Button(header, text="插件设置", command=self._manage_plugins)
+            self._plugin_button.pack(side="right", padx=(p(8), 0))
         self._identity = ttk.Label(header, style="Muted.TLabel")
         self._identity.pack(side="right")
         self._account_header = ttk.Label(header, text=f"当前账号：{account_label}",
@@ -132,7 +139,7 @@ class MiaomiaoDialog:
         form.columnconfigure(1, weight=1)
         for row, label in enumerate(("Bot 用户名", "广告关键词")):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, p(10)))
-        self._bot = tk.StringVar(win, value=preferences.username() if preferences else "")
+        self._bot = tk.StringVar(win)
         self._bot_entry = ttk.Entry(form, textvariable=self._bot, width=12)
         self._bot_entry.grid(row=0, column=1, sticky="ew", pady=p(3))
         self._load = ttk.Button(form, text="读取文件夹", command=lambda: self._start("folders"))
@@ -145,7 +152,7 @@ class MiaomiaoDialog:
             self._save_alias = ttk.Button(form, text="保存名称", command=self._remember_alias)
             self._save_alias.grid(row=3, column=2, sticky="e", padx=(p(8), 0))
             self._alias_entry.bind("<Return>", lambda _event: self._remember_alias() or "break")
-        self._words = tk.StringVar(win, value="赞助")
+        self._words = tk.StringVar(win, value="" if preferences else "赞助")
         self._word_entry = ttk.Entry(form, textvariable=self._words, width=12)
         self._word_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=p(3))
         ttk.Label(form, text="多个词用逗号分隔，命中相册中的一条就过滤整组。",
@@ -243,7 +250,10 @@ class MiaomiaoDialog:
             win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Destroy>", self._destroyed, add="+")
         win.bind("<FocusIn>", self._check_login, add="+")
-        self._reset_catalog()
+        if preferences:
+            self._refresh_plugin(force=True)
+        else:
+            self._reset_catalog()
         # Measure one fully usable row, including its heading and a horizontal
         # scrollbar, rather than letting a multi-line status consume all rows.
         self._tree.configure(height=1)
@@ -395,11 +405,41 @@ class MiaomiaoDialog:
                                 minsize=self._batch_min_height if batch else 0)
         self._queue_content_fit()
 
+    def _refresh_plugin(self, *, force=False):
+        before, old_warning = self._plugin, self._plugin_warning
+        self._plugin_warning = ""
+        try:
+            self._plugin = self._preferences.require() if self._preferences.selected() else None
+        except (OSError, PluginError):
+            self._plugin = None
+            self._plugin_warning = "当前插件版本不可用，请在「插件设置」中检查。"
+        if force or self._plugin != before or old_warning != self._plugin_warning:
+            self._bot.set((self._preferences.username() or self._plugin.username) if self._plugin else "")
+            self._words.set(", ".join(self._plugin.rules.default_filters) if self._plugin else "")
+            self._reset_catalog()
+
+    def _manage_plugins(self):
+        from tgdl.bot_plugin_ui import PluginDialog
+
+        if self.busy or self._closing or self._confirming or not self._account_current():
+            return
+        self._confirming = True
+        self._controls()
+        try:
+            PluginDialog(self.window, self._preferences, self._account_label,
+                         lambda: not self._closing and self._account_current()).show()
+        finally:
+            self._confirming = False
+            if not self._closing and self.window.winfo_exists():
+                self._refresh_plugin()
+                self._controls()
+
     def _remember_alias(self):
         if not self._preferences or self.busy or not self._scope or not self._check_login():
             return
         try:
-            text = self._preferences.set_alias(self._catalog.bot_id, self._alias.get())
+            text = self._preferences.set_alias(self._catalog.bot_id, self._alias.get(),
+                                               expected=self._scope.plugin_pin)
             self._bot_display_name = text or self._catalog.display_name or self._scope.bot_username
             self._alias.set(self._bot_display_name)
         except (TGDLInputError, OSError, ValueError) as exc:
@@ -490,7 +530,8 @@ class MiaomiaoDialog:
     def _reset_catalog(self, *_):
         self._generation += 1
         self._scope = self._catalog = None
-        self._identity.configure(text="")
+        package = getattr(self, "_plugin", None)
+        self._identity.configure(text=f"{package.name[:14]} · {package.pin.plugin_version}" if package else "")
         if getattr(self, "_embedded", False):
             self._bot_display_name = ""
             self._alias.set("")
@@ -505,8 +546,12 @@ class MiaomiaoDialog:
         self._submitted_selection = None
         self._tree.delete(*self._tree.get_children())
         self._summary.configure(text="媒体清单")
-        if self._catalog is None:
-            message = "请填写 Bot 的 @用户名，不要填写分享链接或分享码。"
+        if getattr(self, "_preferences", None) and not self._plugin:
+            message = self._plugin_warning or "当前账号未启用插件，请先打开「插件设置」导入并启用。"
+        elif self._catalog is None:
+            message = ("请核对 Bot 用户名，点击「读取文件夹」后才会联系 Bot。"
+                       if getattr(self, "_plugin", None) and self._bot.get().strip()
+                       else "请填写 Bot 的 @用户名，不要填写分享链接或分享码。")
         elif not _keywords(self._words.get()):
             message = "请至少填写一个广告关键词。"
         elif self._batch:
@@ -551,6 +596,10 @@ class MiaomiaoDialog:
             alias_state = state if self._catalog is not None else "disabled"
             self._alias_entry.configure(state=alias_state)
             self._save_alias.configure(state=alias_state)
+        if getattr(self, "_plugin_button", None) is not None:
+            self._plugin_button.configure(state=state)
+            if not self._plugin:
+                state = "disabled"
         self._bot_entry.configure(state=state)
         self._word_entry.configure(state=state)
         self._load.configure(state=state if self._bot.get().strip() else "disabled")
@@ -586,7 +635,7 @@ class MiaomiaoDialog:
         if embedded:
             archives = tuple(i for i in items if i.kind == "archive")
             warning = f" · 含压缩包 {len(archives)} 个，{_size(archives)}" if archives else ""
-            target = self._scope.output_dir / "妙妙屋" / str(self._scope.catalog.bot_id) if self._scope else ""
+            target = self._scope.output_dir / "Bot" / str(self._scope.catalog.bot_id) if self._scope else ""
             self._target.configure(text=f"保存至：{target}{warning}" if target else "")
             self._download.configure(
                 text=f"加入下载队列 · {len(items)} 个 · {_size(items)}" if items else "加入下载队列",
@@ -642,6 +691,8 @@ class MiaomiaoDialog:
     def _start(self, action):
         if self.busy or self._confirming or self._closing:
             return
+        if getattr(self, "_preferences", None) and (not self._plugin or not self._account_current()):
+            return
         if action != "folders" and not self._check_login():
             return
         if action == "folders":
@@ -691,7 +742,8 @@ class MiaomiaoDialog:
                 future = self._submit(
                     action, bot=validate_bot_username(self._bot.get()), folders=folders,
                     keywords=_keywords(self._words.get()), expected_bot_id=self._catalog.bot_id if folders else None,
-                    status=progress.append, cancel=self._cancel, generation=self._generation, scope=self._scope)
+                    status=progress.append, cancel=self._cancel, generation=self._generation, scope=self._scope,
+                    **({"plugin_pin": self._plugin.pin} if getattr(self, "_plugin", None) else {}))
         except Exception as exc:
             self._failed(exc)
             return
@@ -756,6 +808,10 @@ class MiaomiaoDialog:
                 or result.bot_username != self._bot.get().strip()):
             raise TGDLInputError("目录已变化，请重新读取文件夹。")
         result.require_current()
+        if getattr(self, "_preferences", None):
+            if not self._plugin or result.plugin_pin != self._plugin.pin:
+                raise PluginError("插件已切换，请重新读取。")
+            self._preferences.require(result.plugin_pin)
         if not result.catalog.folders:
             raise TGDLInputError("未找到可试跑的文件夹。")
         self._scope, self._catalog = result, result.catalog
@@ -766,7 +822,7 @@ class MiaomiaoDialog:
             display = result.catalog.display_name or result.bot_username
             try:
                 if self._preferences:
-                    self._preferences.remember(result.bot_username)
+                    self._preferences.remember(result.bot_username, expected=result.plugin_pin)
                     display = self._preferences.alias(result.catalog.bot_id) or display
             except (TGDLInputError, OSError, ValueError):
                 pass
@@ -850,6 +906,8 @@ class MiaomiaoDialog:
 
     def _failed(self, exc):
         self.busy = False
+        if isinstance(exc, PluginError) and getattr(self, "_preferences", None):
+            self._refresh_plugin(force=True)
         if isinstance(exc, LoginChanged):
             self._reset_catalog()
             self._account_header.configure(text="账号已变化，请重新读取文件夹。")
