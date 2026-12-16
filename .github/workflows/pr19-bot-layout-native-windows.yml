@@ -1,0 +1,106 @@
+name: PR 19 Bot layout and download pending Windows checks
+on:
+  push:
+    branches: ["ci/pr19-bot-layout-90e40083-windows"]
+permissions:
+  contents: read
+jobs:
+  windows-offline:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      SOURCE_SHA: "01560c41c7a4aec0561189a4fbdbdc2370716517"
+      SOURCE_TREE: "90e400832e956b0da285f7f912d4d3726d8ce7ed"
+      PENDING_SHA: "986c3d16f56ebe2021519eced0bcd905d389430e"
+      PENDING_TREE: "c6eb4f56a01c5a012f995e5d3721e35c685bdec5"
+      BASE_SHA: "2756dc535849fe4c43ac66cb58e6d56f21970905"
+      BASE_TREE: "19468d040f0071a2bc71009314995e30cf0681d8"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify source, both commits, and exact path fences
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Read-Git([string[]] $GitArgs) {
+            $result = @(& git @GitArgs)
+            if ($LASTEXITCODE -ne 0) { throw "git verification command failed" }
+            return $result
+          }
+          function Require-Equal($Actual, $Expected, $Label) {
+            if (($Actual -join "`n") -cne ($Expected -join "`n")) {
+              throw "${Label}: expected $Expected, got $Actual"
+            }
+            Write-Host "${Label}: $Actual"
+          }
+          Require-Equal (Read-Git @("rev-parse", "HEAD")) $env:SOURCE_SHA "Candidate SHA"
+          Require-Equal (Read-Git @("rev-parse", "HEAD^{tree}")) $env:SOURCE_TREE "Candidate tree"
+          Require-Equal (Read-Git @("show", "-s", "--format=%P", "HEAD")) $env:PENDING_SHA "Candidate exact parent"
+          Require-Equal (Read-Git @("rev-parse", "$env:PENDING_SHA^{tree}")) $env:PENDING_TREE "Pending-dialog tree"
+          Require-Equal (Read-Git @("show", "-s", "--format=%P", $env:PENDING_SHA)) $env:BASE_SHA "Pending exact parent"
+          Require-Equal (Read-Git @("rev-parse", "$env:BASE_SHA^{tree}")) $env:BASE_TREE "PR baseline tree"
+          $pendingPaths = @(Read-Git @("diff", "--name-only", $env:BASE_SHA, $env:PENDING_SHA))
+          $layoutPaths = @(Read-Git @("diff", "--name-only", $env:PENDING_SHA, $env:SOURCE_SHA))
+          Require-Equal $pendingPaths @("tests/test_gui_smoke.py", "tgdl/manual_queue_ui.py") "Pending-dialog paths"
+          Require-Equal $layoutPaths @("docs/miaomiao-bot-trial.md", "tests/test_bot_page_layout.py", "tests/test_miaomiao_ui.py", "tgdl/gui.py", "tgdl/miaomiao_ui.py") "Bot layout paths"
+          $dirty = @(Read-Git @("status", "--porcelain"))
+          if ($dirty.Count -ne 0) { throw "Source checkout is not clean" }
+          Write-Host "Clean source checkout"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install locked Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Prove native Windows Tk and run required UI cases without skips
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import tkinter
+          root = tkinter.Tk()
+          try:
+              root.update()
+              assert root.tk.call("tk", "windowingsystem") == "win32"
+              print("Native Windows Tk:", root.tk.call("info", "patchlevel"))
+          finally:
+              root.destroy()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $native = @(
+            "tests/test_bot_page_layout.py::test_bot_main_tab_fixed_footer_and_shared_download_pane[100-percent]",
+            "tests/test_bot_page_layout.py::test_bot_main_tab_fixed_footer_and_shared_download_pane[150-percent]",
+            "tests/test_bot_page_layout.py::test_bot_main_tab_keeps_scan_and_enqueue_actions_distinct",
+            "tests/test_gui_smoke.py::test_download_pending_entry_centers_dialog_on_moved_main_window[100-percent]",
+            "tests/test_gui_smoke.py::test_download_pending_entry_centers_dialog_on_moved_main_window[150-percent]",
+            "tests/test_gui_smoke.py::test_main_window_bot_tab_reuses_theme_and_opens_plugin_settings",
+            "tests/test_miaomiao_ui.py::test_embedded_bot_adds_verified_folders_and_hands_off_once",
+            "tests/test_miaomiao_ui.py::test_bot_plugin_settings_offline_and_version_pinned"
+          )
+          $privateTempResult = Join-Path $env:RUNNER_TEMP "tgdl-native-ui.xml"
+          python -m pytest -vv -rA --junitxml=$privateTempResult @native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$result = Get-Content -LiteralPath $privateTempResult -Raw
+          $testcases = @($result.SelectNodes("//testcase"))
+          if ($testcases.Count -ne $native.Count) { throw "Native UI result count differs from required cases" }
+          foreach ($node in $native) {
+            $expectedName = ($node -split "::")[-1]
+            $match = @($testcases | Where-Object { $_.GetAttribute("name") -ceq $expectedName })
+            if ($match.Count -ne 1 -or $null -ne $match[0].SelectSingleNode("skipped | failure | error")) {
+              throw "Required UI case did not pass: $node"
+            }
+            Write-Host "Native Tk PASSED: $node"
+          }
+      - name: Run full offline regression suite
+        shell: pwsh
+        run: python -m pytest -q -ra
