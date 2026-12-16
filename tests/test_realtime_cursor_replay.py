@@ -132,11 +132,30 @@ def test_reconnect_replays_committed_but_unfinished_push_only_under_claim(
 
 def test_cursor_replay_cannot_reopen_saved_files_history_or_account_backoff(tmp_path, monkeypatch):
     async def run(history):
+        loop = asyncio.get_running_loop()
+        published = asyncio.Event()
+        wire = asyncio.Event()
+        commit = DownloadHistory.commit_published
+
+        def observe_commit(db, job, *args, **kwargs):
+            result = commit(db, job, *args, **kwargs)
+            if (job.peer_id, job.message_id) == (PEER, 7) and result[1] is not None:
+                loop.call_soon_threadsafe(published.set)
+            return result
+
+        monkeypatch.setattr(DownloadHistory, "commit_published", observe_commit)
+
+        class Client(OfflineTelegram):
+            async def download_media(self, message, **kwargs):
+                if message.id == 7:
+                    wire.set()
+                return await super().download_media(message, **kwargs)
+
         slots = SlotCoordinator()
         slots.configure(make_plan([(ACCOUNT, 1, [LIVE])], extras={ACCOUNT: 0}))
         permit = slots.acquire(ACCOUNT, 1, PEER, file_key=(PEER, 99), realtime_item=LIVE)
         assert permit is not None
-        client = OfflineTelegram({})
+        client = Client({})
         async with worker(tmp_path, monkeypatch, history, client, ACCOUNT, slots) as ready:
             await eventually(lambda: PEER in ready)
             await deliver(client, post(5))
@@ -148,10 +167,11 @@ def test_cursor_replay_cannot_reopen_saved_files_history_or_account_backoff(tmp_
             token = history.try_claim(ACCOUNT, PEER, 6)
             assert token is not None
             assert history.finish_unreadable_claim(ACCOUNT, PEER, 6, token=token).delay_seconds == 3600
+            previous_context = ready.lookup_context(PEER)
             reconnect(client)
             for mid in (3, 5, 6):  # Before enrollment, already saved, real one-hour cooldown.
                 await deliver(client, post(mid))
-            await eventually(lambda: PEER in ready)
+            await eventually(lambda: PEER in ready and ready.lookup_context(PEER) is not previous_context)
             assert not ready.candidates()
             assert ready.current_push((PEER, 3)) is None
             # Have the scheduler actually claim a different item, not just sit idle.
@@ -160,7 +180,11 @@ def test_cursor_replay_cannot_reopen_saved_files_history_or_account_backoff(tmp_
             client.server[7] = post(7)
             slots.release(permit)
             ready.queued.set()
-            await eventually(lambda: history.contains(PEER, 7))
+            # Wait for both the wire and the actual publication commit rather
+            # than giving reconnect, scheduling and disk one polling budget.
+            await asyncio.wait_for(wire.wait(), 4)
+            await asyncio.wait_for(published.wait(), 4)
+            assert history.contains(PEER, 7)
             assert client.downloads == client.lookups == [7]
             assert history.contains(PEER, 5) and history.pending_count() == 1
             assert not history.pending_for_peer(PEER, account_id=ACCOUNT)

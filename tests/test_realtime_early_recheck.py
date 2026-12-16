@@ -28,7 +28,9 @@ GET_MESSAGE = functions.channels.GetMessagesRequest.CONSTRUCTOR_ID
 @pytest.fixture
 def advance(monkeypatch):
     # Freeze only receipt age and the ledger's own timestamps, not asyncio timeouts.
-    wall, mono = time.time(), time.monotonic()
+    # A fractional origin can make (mono + 600) - mono slightly exceed
+    # 600 exactly when the integer addition crosses a binary exponent.
+    wall, mono = int(time.time()), int(time.monotonic())
     offset = 0
     clock = SimpleNamespace(time=lambda: wall + offset, monotonic=lambda: mono + offset)
     for module in (ledger, realtime, runtime):
@@ -101,11 +103,25 @@ def test_recent_push_can_become_readable_without_an_hour_of_delay(
                 await push(client, ready)
             else:
                 await queued(client, ready)  # receipt outlives retained file credentials
+            receipt = ready.receipts[KEY]
+            offered = asyncio.Event()
+            offer = ready.offer_recheck
+
+            def observe_offer(*args):
+                accepted = offer(*args)
+                if accepted:
+                    offered.set()  # The miss committed and the actual probe was scheduled.
+                return accepted
+
+            monkeypatch.setattr(ready, "offer_recheck", observe_offer)
             start = advance(age)
+            assert runtime.time.monotonic() - receipt.received == age
             release()
             await eventually(lambda: unreadable(history, owner))
             assert unreadable(history, owner) == (1, start + 3600)
             assert not history.active_claims() and not client.refs
+            await asyncio.wait_for(offered.wait(), 5)
+            assert ready.rechecks[KEY].due == runtime.time.monotonic() + 90
             client.server[5] = media(5, b"new")
             advance(89)
             await settle(ready, history, owner, monkeypatch)
