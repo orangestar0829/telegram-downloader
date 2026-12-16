@@ -184,6 +184,38 @@ def test_themed_trial_tk_150_percent_narrow_layout_and_reset():
         root.destroy()
 
 
+@pytest.mark.parametrize("dpi", [96, 144])
+def test_only_bot_tabs_have_equal_width(dpi):
+    _, root = _tk_root()
+    try:
+        root.tk.call("tk", "scaling", dpi / 72)
+        from tkinter import TclError, ttk
+
+        dialog = MiaomiaoDialog(root, "测试账号", Mock(), batch_submit=Mock())
+        dialog._tabs.tab(1, state="normal")
+        style = ttk.Style(root)
+        assert style.lookup("TNotebook", "mintabwidth") in ("", 0, "0")
+        tabs = dialog._tabs
+
+        def name_at(x):
+            try:
+                return tabs.index(f"@{x},8")
+            except TclError:
+                return None
+
+        for state in (0, 1):
+            tabs.select(state)
+            root.update()
+            widths = [0, 0]
+            for x in range(tabs.winfo_width()):
+                index = name_at(x)
+                if index is not None:
+                    widths[index] += 1
+            assert widths[0] == widths[1] > 0
+    finally:
+        root.destroy()
+
+
 def _result(count=2):
     first = Manifest(70, (), 8, FOLDERS[:1], 8, 1)
     manifest = replace(MANIFEST, completed=FOLDERS, received=43, filtered=12, filtered_groups=3)

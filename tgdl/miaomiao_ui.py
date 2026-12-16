@@ -84,7 +84,8 @@ class MiaomiaoDialog:
         win.withdraw()
         win.title("妙妙屋 Bot")
         win.transient(parent)
-        p = ui_theme.ensure_theme(parent).px
+        theme = ui_theme.ensure_theme(parent)
+        p = theme.px
         body = ui_theme.dialog_frame(win)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(6, weight=1)
@@ -117,16 +118,22 @@ class MiaomiaoDialog:
         ttk.Label(form, text="多个词用逗号分隔，命中相册中的一条就过滤整组。",
                   style="Muted.TLabel").grid(row=2, column=1, columnspan=2, sticky="w")
 
-        self._tabs = ttk.Notebook(body)
+        single_title, batch_title = "单文件夹试跑", "批量清单"
+        # Size both headers for the longer label at the current Tk scale.
+        # Include the shared tab padding, focus ring and border.
+        tab_style = "Miaomiao.TNotebook"
+        tab_width = max(theme.fonts["base"].measure(title) for title in (single_title, batch_title)) + p(36)
+        ttk.Style(win).configure(tab_style, mintabwidth=tab_width)
+        self._tabs = ttk.Notebook(body, style=tab_style)
         self._tabs.grid(row=3, column=0, sticky="ew", pady=(p(8), 0))
         single = ttk.Frame(self._tabs, padding=p(8))
-        self._tabs.add(single, text="单文件夹试跑")
+        self._tabs.add(single, text=single_title)
         self._folder = ttk.Combobox(single, height=12, width=12, state="disabled")
         self._folder.pack(fill="x")
         ttk.Label(single, text="只试跑一个文件夹，不会继续下一个。", style="Muted.TLabel").pack(
             anchor="w", pady=(p(5), 0))
         batch = ttk.Frame(self._tabs, padding=p(6))
-        self._tabs.add(batch, text="批量清单", state="normal" if self._batch_submit else "disabled")
+        self._tabs.add(batch, text=batch_title, state="normal" if self._batch_submit else "disabled")
         self._picker_bar, self._folder_count, self._folder_all, self._folder_clear = self._selection_bar(
             batch, "文件夹", self._pick_folders, p)
         self._picker_bar.pack(fill="x", pady=(0, p(4)))

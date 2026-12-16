@@ -190,10 +190,24 @@ def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(tk_win
     assert app.monitor_tree.xview()[1] < 1
     app.monitor_tree.xview_moveto(1)
     assert app.monitor_tree.xview()[1] == 1
+    button = app.monitor_button
+    # A focused button's ancestors also receive FocusIn; do not try to
+    # scroll the entire page into view when only the button received focus.
+    app._main_account_selector.focus_force()
+    root.update()
+    canvas.yview_moveto(0)
+    root.update()
+    origin = canvas.canvasy(0)
+    button.focus_force()
+    root.update()
+    assert root.focus_get() is button
+    assert canvas.canvasy(0) == origin
+
+    app._main_account_selector.focus_force()
+    root.update()
     canvas.yview_moveto(1)
     root.update()
-    button = app.monitor_button
-    button.event_generate("<FocusIn>")
+    button.focus_force()
     root.update()
     button_top = button.winfo_rooty() - canvas.winfo_rooty()
     assert 0 <= button_top

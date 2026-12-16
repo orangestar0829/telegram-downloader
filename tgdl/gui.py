@@ -928,6 +928,11 @@ class _App(LinkDownloadUI):
 
         def ensure_focused_control_visible(event):
             child = event.widget
+            # Tk also delivers FocusIn to ancestors along the focus path.
+            # Treating the whole content frame as the target scrolled it to
+            # the bottom even when the clicked control was already visible.
+            if child in (page, canvas, content) or str(self.root.tk.call("focus")) != str(child):
+                return
             y = 0
             while child is not content:
                 if child is page or not getattr(child, "master", None):
