@@ -87,7 +87,19 @@ class MiaomiaoDialog:
         win.transient(parent)
         theme = ui_theme.ensure_theme(parent)
         p = theme.px
-        body = self._body = ui_theme.dialog_frame(win)
+        shell = ui_theme.dialog_frame(win)
+        shell.columnconfigure(0, weight=1)
+        shell.rowconfigure(0, weight=1)
+        canvas = self._content_canvas = tk.Canvas(
+            shell, width=1, height=1, borderwidth=0, highlightthickness=0,
+            background=ui_theme.BG, yscrollincrement=0,
+        )
+        canvas.grid(row=0, column=0, sticky="nsew")
+        body = self._body = ttk.Frame(canvas)
+        self._content_window = canvas.create_window((0, 0), window=body, anchor="nw")
+        self._content_scrollbar = ttk.Scrollbar(shell, orient="vertical", command=self._scroll_content)
+        canvas.configure(yscrollcommand=self._content_scrollbar.set)
+        self._content_fit_pending = self._content_focus_pending = None
         body.columnconfigure(0, weight=1)
         body.rowconfigure(6, weight=2)
 
@@ -158,6 +170,7 @@ class MiaomiaoDialog:
         table, self._tree = ui_theme.scrolled(body, lambda frame: ttk.Treeview(
             frame, columns=tuple(key for key, _, _ in columns), show="headings", height=6,
             selectmode="browse"), horizontal=True)
+        self._media_frame = table
         table.grid(row=6, column=0, sticky="nsew")
         self._tree.heading("#0", text="文件夹", anchor="w")
         self._tree.column("#0", width=p(138), minwidth=p(60), stretch=False)
@@ -167,10 +180,13 @@ class MiaomiaoDialog:
             self._tree.column(key, width=p(width), minwidth=p(96 if key == "name" else width),
                               stretch=key == "name", anchor=anchor)
 
-        self._status = ttk.Label(body, style="Muted.TLabel", wraplength=p(576), justify="left")
-        self._status.grid(row=7, column=0, sticky="w", pady=p(8))
-        buttons = ttk.Frame(body)
-        buttons.grid(row=8, column=0, sticky="ew")
+        footer = self._footer = ttk.Frame(shell)
+        footer.columnconfigure(0, weight=1)
+        footer.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self._status = ttk.Label(footer, style="Muted.TLabel", wraplength=p(576), justify="left")
+        self._status.grid(row=0, column=0, sticky="w", pady=p(8))
+        buttons = ttk.Frame(footer)
+        buttons.grid(row=1, column=0, sticky="ew")
         buttons.columnconfigure(1, weight=1)
         self._stop = ttk.Button(buttons, text="取消本次", command=self.cancel)
         self._stop.grid(row=0, column=0)
@@ -204,9 +220,10 @@ class MiaomiaoDialog:
         self._batch_min_height = (
             self._tabs.winfo_reqheight() + picker.horizontal_scrollbar.winfo_reqheight() + p(3)
         )
-        body.rowconfigure(6, minsize=(
+        self._media_min_height = (
             self._tree.winfo_reqheight() + table.horizontal_scrollbar.winfo_reqheight() + p(3)
-        ))
+        )
+        body.rowconfigure(6, minsize=self._media_min_height)
         self._tree.configure(height=6)
         self._picker.configure(height=4)
         sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
@@ -220,8 +237,10 @@ class MiaomiaoDialog:
         if self._batch_submit:
             self._tree.configure(show="tree headings")
         win.update_idletasks()
-        width = max(min_width, min(win.winfo_reqwidth(), area.width))
-        height = max(min_height, min(win.winfo_reqheight(), area.height))
+        requested_width = max(body.winfo_reqwidth(), footer.winfo_reqwidth()) + 2 * p(18)
+        requested_height = body.winfo_reqheight() + footer.winfo_reqheight() + 2 * p(14)
+        width = max(min_width, min(requested_width, area.width))
+        height = max(min_height, min(requested_height, area.height))
         self._tree.configure(show="headings")
         self._size_tab_content(False)
         # Center the whole decorated window, not just the Tk client area.
@@ -230,8 +249,101 @@ class MiaomiaoDialog:
         x = max(area.left, min(x, area.left + area.width - width))
         y = max(area.top, min(y, area.top + area.height - height))
         win.geometry(f"{width}x{height}+{x}+{y}")
+        canvas.bind("<Configure>", self._queue_content_fit, add="+")
+        body.bind("<Configure>", self._queue_content_fit, add="+")
+        # Row requests can change without changing the canvas or its embedded
+        # frame size; a wrapped summary still needs a fresh scroll extent.
+        self._summary.bind("<Configure>", self._queue_content_fit, add="+")
+        win.bind("<FocusIn>", self._reveal_content_focus, add="+")
+        win.bind("<MouseWheel>", self._scroll_content_wheel, add="+")
         win.deiconify()
         self._bot_entry.focus_set()
+
+    def _queue_content_fit(self, _event=None):
+        if self._content_fit_pending is None:
+            self._content_fit_pending = self.window.after_idle(self._fit_content_viewport)
+
+    def _fit_content_viewport(self):
+        self._content_fit_pending = None
+        canvas, body = self._content_canvas, self._body
+        # First use each table's normal ability to shrink; scroll the outer
+        # body only when the usable viewport cannot fit even those minima.
+        needed = body.winfo_reqheight() - max(
+            0, self._media_frame.winfo_reqheight() - self._media_min_height
+        )
+        if self._batch:
+            needed -= max(0, self._tabs.winfo_reqheight() - self._batch_min_height)
+        width, viewport = canvas.winfo_width(), canvas.winfo_height()
+        height = max(viewport, needed)
+        if height > viewport:
+            self._content_scrollbar.grid(row=0, column=1, sticky="ns")
+        else:
+            self._content_scrollbar.grid_remove()
+        old_size = tuple(int(canvas.itemcget(self._content_window, dim)) for dim in ("width", "height"))
+        if old_size != (width, height):
+            canvas.itemconfigure(self._content_window, width=width, height=height)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            if height > viewport and self._content_focus_pending is None:
+                # The embedded frame's child geometry settles after the
+                # canvas height is assigned. Re-check the focus at that time.
+                self._content_focus_pending = self.window.after_idle(self._reveal_current_focus)
+        if height <= viewport and canvas.canvasy(0) != 0:
+            canvas.yview_moveto(0)
+
+    def _reveal_current_focus(self):
+        self._content_focus_pending = None
+        try:
+            widget = self.window.focus_get()
+        except (KeyError, tk.TclError):
+            # Native combo popdowns are not always Tkinter widget objects.
+            return
+        if widget is not None:
+            self._reveal_content_widget(widget)
+
+    def _reveal_content_focus(self, event):
+        self._reveal_content_widget(event.widget)
+
+    def _reveal_content_widget(self, child):
+        canvas = self._content_canvas
+        if (not isinstance(child, tk.Misc) or child is self._body or not child.winfo_viewable()
+                or str(canvas.tk.call("focus")) != str(child)):
+            return
+        y = 0
+        widget = child
+        while widget is not self._body:
+            if widget is canvas or not getattr(widget, "master", None):
+                return
+            y += widget.winfo_y()
+            widget = widget.master
+        top = canvas.canvasy(0)
+        viewport = canvas.winfo_height()
+        height = int(canvas.itemcget(self._content_window, "height"))
+        if not height:
+            return
+        bottom = y + min(child.winfo_height(), viewport)
+        if y < top:
+            canvas.yview_moveto(y / height)
+        elif bottom > top + viewport:
+            canvas.yview_moveto((bottom - viewport) / height)
+
+    def _scroll_content(self, *args):
+        # An explicit scrollbar or wheel action takes priority over an idle
+        # focus adjustment that was queued during a size change.
+        if self._content_focus_pending is not None:
+            self.window.after_cancel(self._content_focus_pending)
+            self._content_focus_pending = None
+        self._content_canvas.yview(*args)
+
+    def _scroll_content_wheel(self, event):
+        target = event.widget
+        # The tables and the combobox retain their native wheel behavior.
+        while getattr(target, "master", None) and target is not self._body:
+            if target.winfo_class() in ("Treeview", "TCombobox", "TScrollbar"):
+                return
+            target = target.master
+        if target is self._body and self._content_scrollbar.winfo_manager() and event.delta:
+            self._scroll_content("scroll", -1 if event.delta > 0 else 1, "units")
+            return "break"
 
     def _size_tab_content(self, batch):
         # ttk.Notebook otherwise requests the height of its tallest page.
@@ -240,6 +352,7 @@ class MiaomiaoDialog:
         self._tabs.configure(height=self._tab_pages[int(batch)].winfo_reqheight())
         self._body.rowconfigure(3, weight=int(batch),
                                 minsize=self._batch_min_height if batch else 0)
+        self._queue_content_fit()
 
     def _fit_media_columns(self, batch):
         # The flexible filename column can retain width gained in trial mode.
@@ -603,6 +716,12 @@ class MiaomiaoDialog:
     def _destroyed(self, event):
         if event.widget is self.window:
             self._closing = True
+            if self._content_fit_pending is not None:
+                self.window.after_cancel(self._content_fit_pending)
+                self._content_fit_pending = None
+            if self._content_focus_pending is not None:
+                self.window.after_cancel(self._content_focus_pending)
+                self._content_focus_pending = None
             self._request_stop()
             self._scope = self._catalog = self._request = self._result = None
             for var, trace in self._traces:

@@ -252,6 +252,7 @@ def test_bot_tabs_keep_window_size_and_give_space_to_visible_tables(dpi, status_
                 assert before[2:] == required_window
             single_h = d._tabs.winfo_height()
             single_media_h = d._tree.winfo_height()
+            single_scrolls = bool(d._content_scrollbar.winfo_manager())
             within(d._trial)
             within(d._stop)
             d._tabs.select(1)
@@ -259,7 +260,8 @@ def test_bot_tabs_keep_window_size_and_give_space_to_visible_tables(dpi, status_
             assert geometry() == before
             batch_h = d._tabs.winfo_height()
             assert single_h < batch_h - p(30)
-            assert d._tree.winfo_height() < single_media_h
+            if not single_scrolls and not d._content_scrollbar.winfo_manager():
+                assert d._tree.winfo_height() < single_media_h
             d._status.configure(text="\n".join(f"合成扫描状态 {i}" for i in range(status_lines)))
             root.update()
             for widget in (d._scan, d._restore, d._download, d._stop, d._status):
@@ -295,6 +297,59 @@ def test_bot_tabs_keep_window_size_and_give_space_to_visible_tables(dpi, status_
             assert actual_tall > height
             tall = compare_tabs((width, actual_tall))
             assert all(t > s for t, s in zip(tall, short))
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("height", [480, 600, 664])
+def test_short_bot_work_area_keeps_footer_and_reveals_keyboard_targets(height, monkeypatch):
+    from tgdl import miaomiao_ui as ui
+
+    _, root = _tk_root()
+    try:
+        root.tk.call("tk", "scaling", 2.0)
+        monkeypatch.setattr(ui, "primary_client_area", lambda *_: ui.ClientArea(0, 0, 950, height))
+        d = MiaomiaoDialog(root, "测试账号", Mock(), batch_submit=Mock())
+        d._tabs.tab(1, state="normal")
+        root.update()
+        before = (d.window.winfo_width(), d.window.winfo_height())
+        assert before[1] == height
+        d._tabs.select(1)
+        root.update()
+        d._status.configure(text="已核对目录\n等待清单\n可以取消")
+        root.update()
+        canvas = d._content_canvas
+        assert d._content_scrollbar.winfo_manager() == "grid"
+        assert canvas.winfo_pixels(canvas.cget("yscrollincrement")) == 0
+        old_extent = int(canvas.itemcget(d._content_window, "height"))
+        d._summary.configure(text="媒体清单\n摘要变为两行")
+        root.update()
+        assert int(canvas.itemcget(d._content_window, "height")) > old_extent
+        for w in (d._status, d._stop, d._scan, d._download, d._restore):
+            y = w.winfo_rooty() - d.window.winfo_rooty()
+            assert w.winfo_viewable() and 0 <= y <= height - w.winfo_height()
+
+        def focus_visible(widget):
+            widget.focus_force()
+            root.update()
+            assert root.focus_get() is widget
+            y = widget.winfo_rooty() - canvas.winfo_rooty()
+            assert 0 <= y <= canvas.winfo_height() - widget.winfo_height()
+
+        for widget, count in ((d._picker, 44), (d._tree, 90)):
+            rows = [widget.insert("", "end", values=(row, "合成", row)) for row in range(count)]
+            root.update()
+            focus_visible(widget)
+            widget.yview_moveto(1)
+            _, y, _, h = widget.bbox(rows[-1])
+            assert 0 <= y <= widget.winfo_height() - h
+        assert canvas.yview()[0] > 0
+        focus_visible(d._bot_entry)
+        focus_visible(d._tabs)
+        d._tabs.select(0)
+        root.update()
+        focus_visible(d._word_entry)
+        assert (d.window.winfo_width(), d.window.winfo_height()) == before
     finally:
         root.destroy()
 
@@ -453,6 +508,9 @@ def test_batch_tk_150_percent_selection_layout_and_keyboard(monkeypatch):
         d.window.geometry(f"{width}x{height}")
         root.update()
         for widget in (d._load, d._picker, d._tree, d._scan, d._restore, d._stop, d._download):
+            if widget in (d._picker, d._tree) and d._content_scrollbar.winfo_manager():
+                widget.focus_force()
+                root.update()
             assert widget.winfo_viewable() and widget.winfo_height() > 1
             assert widget.winfo_rootx() + widget.winfo_width() <= d.window.winfo_rootx() + width
             assert widget.winfo_rooty() + widget.winfo_height() <= d.window.winfo_rooty() + height
