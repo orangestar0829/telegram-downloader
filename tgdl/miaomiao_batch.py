@@ -238,6 +238,10 @@ async def scan_selected(client, bot_username: str, selected: Sequence[Folder],
         reason = ""
         if isinstance(error, _ScanStop):
             reason = f" 来源={error.source} 类别={error.category}"
+            if error.word:
+                reason += f" 触发词={error.word}"
+            if error.message_id is not None:
+                reason += f" 消息={error.message_id}"
         elif error is not None:
             reason = " 来源=扫描流程 类别=其他检查"
         try:

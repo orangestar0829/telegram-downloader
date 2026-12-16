@@ -67,9 +67,13 @@ class BotError(TGDLInputError):
 class _ScanStop(BotError):
     """Keep the user-facing explanation separate from fixed diagnostic labels."""
 
-    def __init__(self, message, *, source, category):
+    def __init__(self, message, *, source, category, word=None, message_id=None):
         self.source, self.category = source, category
-        super().__init__(message)
+        self.word, self.message_id = word, message_id
+        details = [f"触发词「{word}」"] if word else []
+        if message_id is not None:
+            details.append(f"消息 ID {message_id}")
+        super().__init__(message + ("（" + "，".join(details) + "）" if details else ""))
 
 
 class _CallbackSender:
@@ -174,7 +178,7 @@ def _title(msg) -> str:
     return _label(_text(msg).partition("\n")[0])
 
 
-def _check_prompt(text: str, *, caption=False, source="媒体说明"):
+def _check_prompt(text: str, *, caption=False, source="媒体说明", message_id=None):
     # The welcome message includes an informational balance, not a charge.
     text = re.sub(r"(?m)^\s*💰?\s*您的银币余额\s*[:：]\s*\d+\s*$", "", text)
     text = unicodedata.normalize("NFKC", text)
@@ -192,7 +196,8 @@ def _check_prompt(text: str, *, caption=False, source="媒体说明"):
             category = "人工操作"
         else:
             category = "支付或币值"
-        raise _ScanStop("Bot 提示付费、验证或其他人工操作，已停止。", source=source, category=category)
+        raise _ScanStop("Bot 提示付费、验证或其他人工操作，已停止。",
+                        source=source, category=category, word=word, message_id=message_id)
 
 
 def _sponsor_label(text):
@@ -237,6 +242,63 @@ def _sponsor_notice(msg) -> str | None:
     if any(line not in {"", "【点击跳转】"} and not _REWARD_LINE.fullmatch(line)
            for line in compact[1:-1]):
         return text
+    return "\n".join((lines[0], lines[-1]))
+
+
+_SPONSOR_WEAK_TERMS = re.compile(r"银币|解锁")
+_SPONSOR_EXTERNAL_JOIN = re.compile(
+    r"点击(?:下方|以下|活动|推广)?链接(?:进群|入群|加群|加入群组)"
+    r"(?=解锁(?:其他|更多|完整版|专题|独立|活动))"
+)
+_SPONSOR_NO_CHARGE = re.compile(r"(?:无需|不需要|不用)付费[。！!]?\Z")
+_SPONSOR_MEDIA_GATE = re.compile(
+    r"请先|先(?:完成|解锁|验证|授权|付款|加群|入群|进群|加入|点击)|须|必需|务必|需要|"
+    r"否则|才(?:能|可)|方可|继续|下一(?:组|批)|余下|剩余|限时加入|仅限|只限|"
+    r"(?:当前|本|此|该)(?:目录|文件夹|批(?:次)?|组|资源|内容|附件)|"
+    r"关注|订阅|充值|扣币|交易|手续费|券码|验证码|扫码|"
+    r"\d+(?:\.\d+)?银币|解锁(?:价格|费用)?[:：]?\d|"
+    r"captcha|verif(?:y|ication)|purchase|checkout|unlockaccess|paywall|buy|join|subscribe",
+    re.I,
+)
+
+
+def _has_paid_request(msg) -> bool:
+    return bool(isinstance(msg.media, (tl.MessageMediaInvoice, tl.MessageMediaPaidMedia))
+                or getattr(msg, "paid_message_stars", None)
+                or getattr(msg, "paid_suggested_post_stars", None)
+                or getattr(msg, "paid_suggested_post_ton", None))
+
+
+def _sponsor_media_prompt(msg, text, notice):
+    """Project only weak words in a recognized, non-interactive media ad.
+
+    The unchanged batch protocol must still prove each next/final panel and
+    its media count. A custom filter word alone cannot select this branch.
+    """
+    if notice != text:
+        return notice or text
+    lines = text.splitlines()
+    body_lines = [unicodedata.normalize("NFKC", line).strip() for line in lines[1:-1]]
+    body = "\n".join(line for line in body_lines if not _SPONSOR_NO_CHARGE.fullmatch(line))
+    body = re.sub(r"[\s\u200b-\u200f\u2060\ufeff]+", "", body)
+    weak = _SPONSOR_WEAK_TERMS.search(body)
+    if weak is None:
+        return text
+    if msg.media.ttl_seconds or not (
+            isinstance(getattr(msg.media, "photo", None), tl.Photo)
+            or isinstance(getattr(msg.media, "document", None), tl.Document)):
+        return text
+    if msg.reply_markup is not None:
+        raise _ScanStop("广告附件包含未核实的按钮，已停止。",
+                        source="媒体附件", category="交互按钮", message_id=msg.id)
+    # Check obligations and references to this batch *before* stripping any
+    # external invitation. A promotional-looking link may still be a gate.
+    # Check the whole rest of the caption, not the first weak word.
+    non_invite = _SPONSOR_EXTERNAL_JOIN.sub("", body)
+    _check_prompt(_SPONSOR_WEAK_TERMS.sub("", non_invite), source="广告媒体说明", message_id=msg.id)
+    if _SPONSOR_MEDIA_GATE.search(body) or re.search(r"(?:加|进|入)群|加入", non_invite):
+        raise _ScanStop("广告附件包含需要核对的条件，已停止。",
+                        source="广告媒体说明", category="人工操作", message_id=msg.id)
     return "\n".join((lines[0], lines[-1]))
 
 
@@ -410,11 +472,19 @@ def _group(msg):
     return ("album", msg.grouped_id) if msg.grouped_id is not None else ("message", msg.id)
 
 
+def _is_manifest_ad(msg, keywords):
+    # These are the existing filter rules. An ad admitted by the weak-word
+    # exception has a sponsor notice and is never downloadable, even with
+    # custom keywords that do not match it.
+    text = _text(msg)
+    return (_sponsor_notice(msg) is not None
+            or _passive_ad_links(msg, _sponsor_label(text))
+            or any(k.strip().casefold() in text.casefold() for k in keywords if k.strip()))
+
+
 def _ad_groups(messages, keywords):
     # An album's only caption may be on its last member, even in a later batch.
-    return {_group(m) for m in messages
-            if _sponsor_notice(m) is not None or _passive_ad_links(m, _sponsor_label(_text(m)))
-            or any(k in _text(m).casefold() for k in keywords)}
+    return {_group(m) for m in messages if _is_manifest_ad(m, keywords)}
 
 
 def _retained_manifest(bot_id, folder, retained, filtered, received, groups):
@@ -471,8 +541,9 @@ class _Trial:
         if (not isinstance(msg, tl.Message) or not isinstance(msg.peer_id, tl.PeerUser)
                 or msg.peer_id.user_id != self.bot.id or msg.sender_id != self.bot.id or msg.out):
             raise BotError("Bot 私聊出现其他操作或消息来源不符，已停止。")
-        if isinstance(msg.media, (tl.MessageMediaInvoice, tl.MessageMediaPaidMedia)):
-            raise _ScanStop("Bot 请求付费，已停止。", source="消息附件", category="付费媒体或账单")
+        if _has_paid_request(msg):
+            raise _ScanStop("Bot 请求付费，已停止。", source="消息附件",
+                            category="付费媒体或账单", message_id=msg.id)
 
     async def _current(self, message_id, *, waiting=False):
         msg = await _rpc(self.client.get_messages(self.bot, ids=message_id))
@@ -586,7 +657,9 @@ class _Trial:
                 if isinstance(msg.media, (tl.MessageMediaDocument, tl.MessageMediaPhoto)):
                     if collect is None:
                         raise BotError("目录操作收到意外附件，已停止。")
-                    _check_prompt(notice or text, caption=True, source="广告媒体说明" if ad else "媒体说明")
+                    prompt = _sponsor_media_prompt(msg, text, notice) if ad else text
+                    _check_prompt(prompt, caption=True, source="广告媒体说明" if ad else "媒体说明",
+                                  message_id=msg.id)
                     if msg.reply_markup and not _passive_ad_links(msg, ad):
                         raise _ScanStop("批次中出现需要核对的交互附件，已停止。",
                                         source="媒体附件", category="交互按钮")

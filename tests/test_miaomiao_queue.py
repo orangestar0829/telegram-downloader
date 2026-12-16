@@ -27,6 +27,23 @@ def _msg(mid, media_id=None, *, group=None, text="private-caption", bot=777, ext
                       media=tl.MessageMediaDocument(document=doc))
 
 
+@pytest.mark.parametrize("kind", ["known-ad", "keyword", "metadata", "edited"])
+def test_queue_fails_closed_on_old_or_edited_manifest_entries(kind):
+    original = _msg(8)
+    if kind == "known-ad":
+        original = _msg(8, text="【妙妙屋】赞助奖励更新\n推广合集\n【赞助奖励获取请点击此处】")
+    elif kind == "keyword":
+        original = _msg(8, text="测试关键词")
+    item = item_from_message(_FOLDER, original)
+    current = original
+    if kind == "metadata":
+        current.paid_message_stars = 5
+    elif kind == "edited":
+        current = _msg(8, text="广告预告：解锁更多，请先验证。")
+    with pytest.raises(BotError):
+        queue._verify(current, 777, item, ("测试关键词",))
+
+
 class Session:
     def __init__(self, root):
         self.settings = Settings(42, "secret-hash", None, root / "output", media_retries=0)

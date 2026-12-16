@@ -463,6 +463,116 @@ def test_linked_sponsor_before_13_message_terminal_is_neither_action_nor_attachm
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 5
 
 
+def sponsor_caption(body):
+    return ("【妙妙屋】赞助奖励更新\n【点击跳转】\n" + body
+            + "\n👉【赞助奖励获取请点击此处】👈")
+
+
+@pytest.mark.parametrize("body", [
+    "摄影专题预览：解锁更多回顾。另有银币活动。",
+    "插画预览：解锁多张海报。\n无需付费。",
+    "星空主题预告，点击以下链接加入群组解锁专题图库！",
+])
+@pytest.mark.parametrize("media", [photo, video])
+def test_passive_sponsor_uses_verified_batch_not_weak_caption_words(body, media):
+    ad = media(37, sponsor_caption(body))
+    first = [video(i) for i in range(12, 37)]
+    last = [video(i) for i in range(41, 50)]
+    c = Client([page()], [detail()], [*first, ad, partial()], [*last, terminal()])
+    result = scan(c, keywords=("无关词",))
+    assert result.completed == (FOLDER,) and result.received == 35
+    assert result.filtered == result.filtered_groups == 1
+    assert [item.message_id for item in result.items] == [m.id for m in first + last]
+    assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1"), (11, b"show-data"),
+                         (40, b"next-data")]
+
+
+@pytest.mark.parametrize("panel, count, error", [
+    (None, 26, "等待 Bot 回复超时"),
+    ("partial", 25, "报告发送 26 条，核实到 25 条媒体"),
+    ("range", 26, "跳转范围与本批发送进度不一致"),
+])
+def test_passive_sponsor_cannot_make_up_for_missing_batch_evidence(panel, count, error, monkeypatch):
+    monkeypatch.setattr(engine, "_REPLY_TIMEOUT", 0.05)
+    ad = photo(37, sponsor_caption("摄影专题预览：解锁更多回顾。"))
+    rows = [*[video(i) for i in range(12, 11 + count)], ad]
+    if panel:
+        rows += [partial(start=2 if panel == "range" else 1)]
+    c = Client([page()], [detail()], rows)
+    with pytest.raises(engine.BotError, match=error):
+        scan(c)
+    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
+
+
+@pytest.mark.parametrize("condition, diagnosis", [
+    ("支付 5 银币解锁", "支付"), ("先加群才能继续", "人工操作"),
+    ("请验证身份", "验证"), ("请授权后继续", "授权"),
+    ("解锁：5", "人工操作"), ("请先解锁才能领取", "人工操作"),
+    ("Purchase access to proceed", "人工操作"), ("本批内容需扫码", "人工操作"),
+    ("不是不需要付费", "付费"),
+    ("须点击下方链接进群解锁本目录", "人工操作"),
+    ("点击下方链接进群解锁完整版内容以继续当前目录", "人工操作"),
+    ("点击下方链接进群解锁本文件夹", "人工操作"),
+    ("点击以下链接加入群组解锁专题后，才可获取余下文件", "人工操作"),
+])
+def test_explicit_sponsor_gate_stops_even_with_complete_batch(condition, diagnosis):
+    ad = photo(37, sponsor_caption("展览预告，解锁更多花絮。\n" + condition))
+    c = Client([page()], [detail()], [*[video(i) for i in range(12, 37)], ad, partial()])
+    with pytest.raises(engine.BotError, match="已停止") as stop:
+        scan(c, keywords=("赞助", "解锁", "加群", "验证", "授权"))
+    assert diagnosis in (stop.value.word, stop.value.category)
+    assert stop.value.message_id == 37 and condition not in str(stop.value)
+    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
+
+
+@pytest.mark.parametrize("guard", [
+    "plain-text", "ordinary-caption", "url-button", "callback", "invoice", "paid-media",
+    "paid-message-stars", "paid-suggested-stars", "paid-suggested-ton", "forwarded", "verification-toast",
+])
+def test_sponsor_weak_word_exception_requires_ordinary_media_and_no_interaction(guard):
+    text = sponsor_caption("活动预告：解锁更多花絮。")
+    ad = photo(37, text)
+    if guard == "plain-text":
+        ad = msg(37, text)
+    elif guard == "ordinary-caption":
+        ad = photo(37, "推广报告：解锁更多花絮。")
+    elif guard == "url-button":
+        ad.reply_markup = msg(99, "", tl.KeyboardInlineButton(
+            "请先加群再继续", tl.InlineButtonTypeUrl("https://example.invalid/"))).reply_markup
+    elif guard == "callback":
+        ad.reply_markup = msg(99, "", button("活动入口", b"do-not-click")).reply_markup
+    elif guard == "invoice":
+        ad.media = tl.MessageMediaInvoice("示例账单", "测试", "XTR", 5, "")
+    elif guard == "paid-media":
+        ad.media = tl.MessageMediaPaidMedia(stars_amount=5, extended_media=[])
+    elif guard == "paid-message-stars":
+        ad.paid_message_stars = 5
+    elif guard == "paid-suggested-stars":
+        ad.paid_suggested_post_stars = True
+    elif guard == "paid-suggested-ton":
+        ad.paid_suggested_post_ton = True
+    elif guard == "forwarded":
+        ad.fwd_from = tl.MessageFwdHeader(NOW)
+    steps = ([page()], [detail()], [*[video(i) for i in range(12, 37)], ad, partial()])
+    c = (ContentNoticeClient(*steps, answer=tl.messages.BotCallbackAnswer(0, message="请验证"))
+         if guard == "verification-toast" else Client(*steps))
+    with pytest.raises(engine.BotError, match="已停止"):
+        scan(c, keywords=("赞助", "推广", "解锁"))
+    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
+
+
+def test_late_sponsor_caption_filters_whole_album_but_preserves_reported_media_count():
+    first = [video(i) for i in range(12, 37)]
+    head = photo(37, group=200)
+    tail = photo(41, sponsor_caption("摄影专题预告：解锁更多花絮。"), group=200)
+    last = [video(i) for i in range(42, 50)]
+    c = Client([page()], [detail()], [*first, head, partial()], [tail, *last, terminal()])
+    result = scan(c, keywords=("无关词",))
+    assert result.completed == (FOLDER,) and result.received == 35
+    assert result.filtered == 2 and result.filtered_groups == 1
+    assert [item.message_id for item in result.items] == [m.id for m in first + last]
+
+
 @pytest.mark.parametrize("notice", ["", "正在推送本组内容"])
 def test_sponsor_media_counts_toward_13_before_filtering_and_deduplication(notice):
     content = [*thirteen_items()[:11], video(23, media_id=21), photo(24, "赞助")]

@@ -29,7 +29,7 @@ from tgdl.downloader import (
 )
 from tgdl.history import DownloadHistory
 from tgdl.miaomiao_bot import (
-    BotError, Item, Manifest, _check_prompt, _rpc, _text, item_from_message,
+    BotError, Item, Manifest, _check_prompt, _has_paid_request, _is_manifest_ad, _rpc, _text, item_from_message,
     resolve_bot, validate_bot_username,
 )
 from tgdl.paths import data_dir
@@ -183,12 +183,14 @@ def _verify(msg, bot_id, item, words):
             or msg.peer_id.user_id != bot_id or msg.sender_id != bot_id or msg.out
             or msg.id != item.message_id or msg.reply_markup):
         raise BotError("媒体已失效或消息来源不符，请重新生成清单。")
-    _check_prompt(_text(msg), caption=True)
+    if _has_paid_request(msg):
+        raise BotError("Bot 请求付费，已停止。")
+    _check_prompt(_text(msg), caption=True, source="下载前核对", message_id=msg.id)
     current = item_from_message(item.folder, msg)
     if (current is None or (current.kind, current.media_id, current.size, current.grouped_id)
             != (item.kind, item.media_id, item.size, item.grouped_id)
             or current.caption_digest != item.caption_digest
-            or any(w.strip().casefold() in _text(msg).casefold() for w in words if w.strip())):
+            or _is_manifest_ad(msg, words)):
         raise BotError("媒体或广告标记已变化，请重新生成清单。")
     _, suffix = _media_variant(msg)
     if not suffix or suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS:
