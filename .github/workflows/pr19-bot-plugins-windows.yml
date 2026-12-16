@@ -1,0 +1,57 @@
+name: PR19 Bot plugins Windows offline validation
+on:
+  push:
+    branches: [ci/pr19-bot-plugins-831025db-windows]
+permissions:
+  contents: read
+jobs:
+  windows-offline:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      EXPECTED_SOURCE: 966db6d8a0f6d24f8cf8f742faeacd3ed243a14d
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 966db6d8a0f6d24f8cf8f742faeacd3ed243a14d
+          persist-credentials: false
+      - name: Verify source
+        shell: pwsh
+        run: |
+          $resolved = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $resolved -ne $env:EXPECTED_SOURCE) { throw 'Unexpected source commit' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -ne '831025dbab78474ce7f60451d649cbace73bc46c') { throw 'Unexpected source tree' }
+          $parents = @(git cat-file -p HEAD | Where-Object { $_ -match '^parent [0-9a-f]{40}$' })
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 1 -or $parents[0] -ne 'parent bec45f45229efde5245761254c994e0cee91d6a5') { throw 'Unexpected candidate parent' }
+          Write-Host "Verified candidate source $resolved tree $tree"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+      - name: Install locked Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Compile and check native Tk availability
+        shell: pwsh
+        run: |
+          python -m compileall -q tgdl tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from pathlib import Path; p = Path('packaging/tgdl.spec'); compile(p.read_bytes(), str(p), 'exec')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import tkinter as tk; root = tk.Tk(); print('Native Tcl/Tk', root.tk.call('info', 'patchlevel')); root.destroy()"
+      - name: Run entire offline suite and require both native Bot Tk smokes
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'pr19-bot-plugins-junit.xml'
+          python -m pytest -q -rs --junitxml $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import sys, xml.etree.ElementTree as e; root = e.parse(sys.argv[1]); required = ('test_embedded_bot_adds_verified_folders_and_hands_off_once', 'test_bot_plugin_settings_offline_and_version_pinned'); cases = {name: [case for case in root.iter('testcase') if case.get('name') == name] for name in required}; bad = [name for name, rows in cases.items() if len(rows) != 1 or any(rows[0].find(t) is not None for t in ('skipped', 'failure', 'error'))]; sys.exit('Native Bot Tk test absent or unsuccessful: ' + ','.join(bad) if bad else 0)" $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Native Bot handoff and plugin settings both passed without skip."
