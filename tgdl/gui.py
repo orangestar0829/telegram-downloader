@@ -63,6 +63,7 @@ from tgdl.history import DownloadHistory
 from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.manual_action import ManualAction
+from tgdl.manual_queue_ui import ManualQueueUI
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
@@ -236,7 +237,7 @@ def run_gui() -> None:
         messagebox.showinfo("已在运行", str(exc))
 
 
-class _App(LinkDownloadUI):
+class _App(LinkDownloadUI, ManualQueueUI):
     # Tk publishes path edits; the asyncio thread publishes authorized settings.
     # Only immutable snapshots are exchanged under this lock, never file/network I/O.
     _default_settings_lock = threading.Lock()
@@ -638,6 +639,7 @@ class _App(LinkDownloadUI):
                 ("高级解析", self._build_parse_tab),
             )
         ]
+        self._install_bot_page(nb)
         nb.select(pages[2][0])
 
         # Progress and both logs share one notebook; its tools sit on the tab row.
@@ -966,6 +968,8 @@ class _App(LinkDownloadUI):
         controls = ttk.Frame(frame)
         controls.pack(side="bottom", fill="x", pady=(p(8), 0))
         self._build_progress_actions(controls)
+        ttk.Button(controls, text="下载待办…", command=self._open_manual_queue).pack(
+            side="left", padx=(p(6), 0))
         ttk.Label(controls, text="当前账号 · 选中监控文件后操作", style="Muted.TLabel").pack(
             side="left", padx=(p(12), 0))
         table = ttk.Frame(frame)
@@ -3111,8 +3115,8 @@ class _App(LinkDownloadUI):
                 or account in getattr(self, "_account_cleanup_pending", ())
                 or account in getattr(self, "_removed_account_ids", ()))
 
-    def _pin_manual_action(self):
-        account = self._selected_view_account()
+    def _pin_manual_action(self, account=None, *, quiet=False):
+        account = account if account is not None else self._selected_view_account()
         if self._manual_account_blocked(account):
             return None
         if account == DEFAULT_ACCOUNT:
@@ -3120,13 +3124,15 @@ class _App(LinkDownloadUI):
         runtime = self._extra_runtimes.get(account)
         if (runtime is None or runtime.client is None or not runtime.status.startswith("已连接")
                 or runtime.stop_event.is_set()):
-            self.messagebox.showinfo("当前账号未连接", "请先恢复当前账号的 Telegram 登录。")
+            if not quiet:
+                self.messagebox.showinfo("当前账号未连接", "请先恢复当前账号的 Telegram 登录。")
             return None
         try:
             settings = load_settings(env_path=self._account_registry.env_path(account),
                                      session_path=self._account_registry.session_path(account))
         except (ValueError, OSError) as exc:
-            self.messagebox.showwarning("当前账号设置", str(exc))
+            if not quiet:
+                self.messagebox.showwarning("当前账号设置", str(exc))
             return None
         return ManualAction(account, runtime.client, runtime, settings)
 
@@ -3139,14 +3145,15 @@ class _App(LinkDownloadUI):
         jobs = getattr(self, "_manual_jobs", None)
         if jobs is None:
             jobs = self._manual_jobs = {}
-        if return_result and button in jobs:
+        job_key = button if button is not None else object()
+        if return_result and job_key in jobs:
             # A completed Bot future can still have a Tk retirement pending.
             return
         if transfer:
             self._stop_download = job.stop
             self._download_owner = job.account
         job.transfer = transfer
-        jobs[button] = job
+        jobs[job_key] = job
 
         async def run():
             task = job.task = asyncio.current_task()
@@ -3180,51 +3187,71 @@ class _App(LinkDownloadUI):
         try:
             future = self._run_task(run(), button, error_owner=job.account if return_result else None)
         except BaseException:
-            jobs.pop(button, None)
+            jobs.pop(job_key, None)
             raise
         if future is None:
-            jobs.pop(button, None)
+            jobs.pop(job_key, None)
             return
         if transfer:
             self._download_future = future
 
         def finished(_future):
             def retire():
-                if jobs.get(button) is job:
-                    jobs.pop(button)
+                if jobs.get(job_key) is job:
+                    jobs.pop(job_key)
                 if getattr(self, "_closing", False):
                     self._finish_close()
             self.root.after(0, retire)
         future.add_done_callback(finished)
         return future
 
-    def _open_miaomiao_trial(self):
+    def _install_bot_page(self, notebook):
+        # Static composition: no network operation, discovery or third-party plugins.
+        from tgdl.miaomiao_bridge import run_queued_batch
+        from tgdl.miaomiao_queue import SOURCE_KEY
+
+        self._register_download_source(SOURCE_KEY, run_queued_batch)
+        self._bot_page = self.ttk.Frame(notebook)
+        notebook.insert(3, self._bot_page, text="Bot")
+        # A private task owner for the existing button-based scan lifecycle.
+        # No launcher is shown in the link download page.
+        self._miaomiao_button = self.ttk.Button(self._bot_page)
+        notebook.bind("<<NotebookTabChanged>>", self._open_miaomiao_trial, add="+")
+
+    def _open_miaomiao_trial(self, _event=None):
         from tgdl.miaomiao_ui import MiaomiaoDialog
         from tgdl.miaomiao_bridge import submit_batch
+        from tgdl.miaomiao_preferences import BotPreferences
 
         account = self._selected_view_account()
-        if (getattr(self, "_closing", False) or self._manual_account_blocked(account)
+        page = getattr(self, "_bot_page", None)
+        if (page is None or self.feature_tabs.select() != str(page)
+                or getattr(self, "_closing", False) or self._manual_account_blocked(account)
                 or getattr(self, "_miaomiao_opening", None) is not None):
             return
-        # Centering or destroying a Toplevel can run nested Tk events. Protect
-        # the opening account before there is a catalog or even a window.
         self._miaomiao_opening = account
         try:
             current = getattr(self, "_miaomiao_dialog", None)
             if current is not None and current.window.winfo_exists():
-                if self._miaomiao_dialog_account == account or current.busy or current._confirming:
-                    current.window.lift()
+                if self._miaomiao_dialog_account == account:
                     return
-                # Its callbacks are permanently bound to the previous account.
+                if current._confirming:
+                    self.root.after(100, self._open_miaomiao_trial)
+                    return
                 current.close()
+                if current.window.winfo_exists():
+                    self.root.after(100, self._open_miaomiao_trial)
+                    return
             if self._selected_view_account() != account or self._closing:
                 return
             self._miaomiao_dialog = MiaomiaoDialog(
-                self.root, account_identity.label(account),
+                page, account_identity.label(account),
                 lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
                 interrupt=self._interrupt_miaomiao_trial,
                 batch_submit=lambda action, **options: submit_batch(self, account, action, **options),
+                embedded=True, preferences=BotPreferences(data_dir(), account),
             )
+            self._miaomiao_dialog.window.pack(fill="both", expand=True)
             self._miaomiao_dialog_account = account
         finally:
             self._miaomiao_opening = None
@@ -3647,8 +3674,9 @@ class _App(LinkDownloadUI):
         dialog = getattr(self, "_miaomiao_dialog", None)
         if (getattr(self, "_miaomiao_opening", None) == account_id
                 or (dialog is not None and getattr(self, "_miaomiao_dialog_account", None) == account_id
-                    and dialog.window.winfo_exists())):
-            return "请先关闭这个账号的妙妙屋 Bot 窗口，等任务结束后再删除。"
+                    and dialog.window.winfo_exists()
+                    and (not getattr(dialog, "_embedded", False) or dialog.busy or dialog._confirming))):
+            return "请先结束这个账号的 Bot 操作，再删除账号。"
         if account_id in getattr(self, "_account_dialog_fetches", ()):
             return "这个账号正在加载频道列表，请稍后再试。"
         runtime = self._extra_runtimes.get(account_id)
@@ -3661,6 +3689,13 @@ class _App(LinkDownloadUI):
                 or (getattr(self, "_download_owner", None) == account_id
                     and (self._manual_transfer_busy() or getattr(self, "_download_task", None) is not None))):
             return "这个账号还有手动下载、浏览媒体或解析任务。请等它完成或先取消。"
+        queue = getattr(self, "_manual_queue", None)
+        if queue is not None:
+            try:
+                if queue.pending(account_id):
+                    return "这个账号还有下载待办，请在「下载待办」继续下载或取消剩余，再删除账号。"
+            except TGDLInputError:
+                return "无法核实这个账号的下载待办，请先检查本地数据目录。"
         client = getattr(runtime, "client", None)
         if ((runtime is None) != (future is None)
                 or getattr(getattr(runtime, "account", None), "id", account_id) != account_id
@@ -3906,6 +3941,8 @@ class _App(LinkDownloadUI):
         dialog = getattr(self, "_miaomiao_dialog", None)
         if dialog is not None and dialog.window.winfo_exists():
             dialog._check_login()
+        if getattr(self, "_bot_page", None) is not None:
+            self._open_miaomiao_trial()
         self._refresh_main_account_choices()
         setup = getattr(self, "_setup_frame", None)
         if setup is not None:

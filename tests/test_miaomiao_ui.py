@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.test_gui_smoke import _descendants, _tk_root
+from tests.test_gui_smoke import _descendants, _tk_root, tk_window
 from tgdl.miaomiao_bot import Catalog, Folder, Item, Manifest
 from tgdl.miaomiao_ui import MiaomiaoDialog
 from tgdl.miaomiao_bridge import CatalogScope
@@ -526,25 +526,29 @@ def test_batch_tk_150_percent_selection_layout_and_keyboard(monkeypatch):
 
 @pytest.mark.parametrize("stop", ["none", "drain-retry", "drain-reference", "interrupt"])
 def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog, tmp_path, monkeypatch, stop):
-    """Use production routing, parsing, journal, slots and publish; mock only Tk, space and Telegram."""
+    """Use production routing, parser, persistent queue, ledger, slots and native publication."""
     import asyncio
     from types import SimpleNamespace
 
     from tests.test_manual_account_actions import manual_app
     from tests.test_miaomiao_batch import CATALOG as SCRIPT, Chat, FIRST, SECOND
-    from tests.test_miaomiao_bot import HANDLE, page
+    from tests.test_miaomiao_bot import HANDLE, NOW, page
     from tgdl import miaomiao_bot, miaomiao_queue
-    from tgdl.miaomiao_bridge import submit_batch
-    from tgdl.slots import SlotCoordinator
+    from tgdl.miaomiao_bridge import run_queued_batch, submit_batch
+    from tgdl.slots import SlotCoordinator, make_plan
 
     state = tmp_path / "state"
     monkeypatch.setattr("tgdl.miaomiao_bridge.data_dir", lambda: state)
+    monkeypatch.setattr("tgdl.manual_queue_ui.data_dir", lambda: state)
     monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: state)
     monkeypatch.setattr(miaomiao_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=20 * 1024**3))
     monkeypatch.setattr(miaomiao_bot, "_POLL_SECONDS", 0)
     monkeypatch.setattr(miaomiao_bot, "_REPLY_TIMEOUT", 1)
     app, owner, runtime, pump, _ = manual_app(tmp_path)
     app._slots = SlotCoordinator()
+    # This is the single-lane drain test; separate tests require three-way overlap.
+    app._slots.configure(make_plan([(owner.id, 1, [])]))
+    app._register_download_source(miaomiao_queue.SOURCE_KEY, run_queued_batch)
     app._miaomiao_button = Mock()
     runtime.client = chat = Chat(FIRST, SECOND, start=200)
     chat.base = 100
@@ -552,13 +556,14 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
         [page(101, n, len(SCRIPT.folders), 2,
               [(f.number, f.name, f.count) for f in SCRIPT.folders if f.page == n])]
         for n in (1, 2)]
-    transfers = []
+    transfers, marks = [], []
 
     async def write_synthetic_bytes(media, *, file, progress_callback):
         assert app._slots.base_in_use(owner.id) == 1
         transfers.append(media.document.id)
         if stop != "none" and len(transfers) == 1:
-            job = app._manual_jobs[app._miaomiao_button]
+            job, = app._queued_active.values()
+            assert job.transfer and app._miaomiao_button not in app._manual_jobs
             if stop == "interrupt":
                 job.cancel()
                 await asyncio.sleep(0.05)
@@ -577,60 +582,78 @@ def test_offline_dialog_to_synthetic_bot_then_durable_confirmed_transfer(dialog,
         return file
 
     chat.download_media = write_synthetic_bytes
+    dialog._embedded = True
+    dialog._preferences = None
+    dialog._rendered_items = ()
+    dialog._submitted_selection = None
+    for name in ("_alias", "_alias_entry", "_save_alias", "_target"):
+        setattr(dialog, name, Mock())
+    dialog._tree.selection.side_effect = lambda: tuple(marks)
+    dialog._tree.selection_set.side_effect = lambda rows: marks.__setitem__(slice(None), rows)
+    dialog._tree.delete.side_effect = lambda *_: marks.clear()
     dialog._account_label = "fixture"
     dialog._bot.get.return_value = HANDLE
     dialog._words.get.return_value = "赞助"
     dialog._submit = lambda action, **kw: app._submit_miaomiao_trial(owner.id, action, **kw)
     dialog._batch_submit = lambda action, **kw: submit_batch(app, owner.id, action, **kw)
     dialog._interrupt = app._interrupt_miaomiao_trial
-    confirmation = Mock(side_effect=[False, True, True])
-    monkeypatch.setattr("tgdl.miaomiao_ui.messagebox.askyesno", confirmation)
+    dialog._ask = Mock(side_effect=AssertionError("an extra transfer confirmation appeared"))
 
-    async def finish():
+    async def finish_ui():
         await app.loop.drain()
         pump()
         _, poll, *args = dialog.window.after.call_args.args
         poll(*args)
-        assert not dialog.busy and not app._manual_jobs
+        assert not dialog.busy
+
+    async def finish_transfer():
+        await finish_ui()
+        assert app._manual_transfer_busy()
+        assert "已加入 TGD 下载队列" in dialog._status.configure.call_args.kwargs["text"]
+        await app.loop.drain()
+        pump()
+        assert not app._manual_jobs and not app._queued_active
 
     async def scenario():
         dialog._start("folders")
-        await finish()
-        assert dialog._catalog == SCRIPT
+        await finish_ui()
+        assert dialog._catalog == replace(SCRIPT, display_name="妙妙屋 【严】 选bot")
         dialog._tabs.index.return_value = 1
         dialog._change_tab()
         dialog._picker.selection.return_value = ("1", "0")
         dialog._start("scan")
-        await finish()
+        await finish_ui()
         assert dialog._complete() and chat.starts == 3
         assert dialog._result.manifest.completed == (FIRST, SECOND)
         assert len(dialog._result.manifest.items) == 44 and dialog._result.manifest.filtered == 4
-        assert not list(state.rglob("downloads-*.sqlite3"))
+        assert not list(state.rglob("downloads-*.sqlite3")) and not app._manual_queue.pending(owner.id)
         callbacks = list(chat.actions)
-        dialog._tree.selection.return_value = ("9",) if stop == "none" else ("9", "10")
+        marks[:] = ["9"] if stop == "none" else ["9", "10"]
         dialog._confirm_download()
         assert not transfers and not list(state.rglob("downloads-*.sqlite3"))
-        dialog._confirm_download()
-        await finish()
+        await finish_transfer()
         assert len(list(state.rglob("downloads-*.sqlite3"))) == 1
-        dest = tmp_path / "b-download/妙妙屋/777/1-1/videos/video_211.mp4"
+        dest = tmp_path / "b-download/妙妙屋/777/1-1/videos" / f"{NOW:%Y%m%d}_211.mp4"
         if stop == "interrupt":
             assert transfers == [211] and not dest.exists()
+            assert app._manual_queue.pending(owner.id)[0][-1] == 2
             return
         if stop.startswith("drain-"):
             assert transfers == [211, 211] and dest.read_bytes() == b"X" * 10
-            assert not (dest.parent / "video_212.mp4").exists()
+            assert not (dest.parent / f"{NOW:%Y%m%d}_212.mp4").exists()
+            assert app._manual_queue.pending(owner.id)[0][-1] == 1
             return
         assert transfers == [211], (dialog._status.configure.call_args, app.logs)
         assert dest.read_bytes() == b"X" * 10
-        dialog._tree.selection.return_value = ()
+        assert not app._manual_queue.pending(owner.id)
+        marks.clear()
         dialog._start("restore")
-        await finish()
-        assert dialog._complete() and not dialog._selected_items()
-        dialog._tree.selection.return_value = ("9",)
+        await finish_ui()
+        assert dialog._complete() and len(marks) == 44
+        marks[:] = ["9"]
         dialog._confirm_download()
-        await finish()
-        assert "已跳过 1" in dialog._status.configure.call_args.kwargs["text"]
+        await finish_transfer()
+        assert any("已跳过 1" in line for account, line in app.logs if account == owner.id)
         assert chat.actions == callbacks and transfers == [211]
 
     asyncio.run(scenario())
@@ -757,3 +780,119 @@ def test_queued_checkpoint_rechecks_before_sqlite_open(dialog, tmp_path, monkeyp
             assert "重新读取文件夹" in dialog._status.configure.call_args.kwargs["text"]
 
     asyncio.run(scenario())
+
+
+def test_embedded_bot_adds_verified_folders_and_hands_off_once(tmp_path, tk_window):
+    from tkinter import ttk
+    from tgdl.miaomiao_preferences import BotPreferences
+
+    _tk, root = tk_window
+    root.tk.call("tk", "scaling", 2.0)
+    root.geometry("939x664")
+    initial_rpc, batch_rpc, cancel = Mock(), Mock(), Mock()
+    prefs = BotPreferences(tmp_path, "A".lower())
+    prefs.remember("@example_bot")
+    tabs = ttk.Notebook(root)
+    tab = ttk.Frame(tabs)
+    tabs.add(tab, text="Bot")
+    tabs.pack(fill="both", expand=True)
+    d = MiaomiaoDialog(tab, "测试账号", initial_rpc, batch_submit=batch_rpc,
+                     interrupt=cancel, embedded=True, preferences=prefs)
+    d.window.pack(fill="both", expand=True)
+    root.update()
+    try:
+        assert d._bot.get() == "@example_bot" and d._batch
+        initial_rpc.assert_not_called()
+        batch_rpc.assert_not_called()
+        folders = (Folder(1, "one", 1, 1), Folder(2, "two", 3, 1))
+        scope = replace(SCOPE, generation=d._generation,
+                        catalog=Catalog(70, folders, "验证后的默认 Bot"), output_dir=tmp_path / "out")
+        d._accept_catalog(scope)
+        d._alias.set("我的资源")
+        d._remember_alias()
+        assert prefs.alias(70) == "我的资源"
+        root.update()
+        d._picker.selection_set(("0", "1"))
+        root.update()
+        request = d._selection()
+        assert request.selected == folders
+        one = Item(folders[0], 103, None, 4, "video", "private.mp4", 101,
+                   message_day="20261216", media_suffix=".mp4")
+        two = Item(folders[1], 104, None, 4, "photo", "private.jpg", 102,
+                   message_day="20261216", media_suffix=".jpg")
+        archive = Item(folders[1], 105, None, 5, "archive", "private.zip", 103,
+                       archive_suffix=".zip", message_day="20261216", media_suffix=".zip")
+        first = Manifest(70, (one,), 0, (folders[0],), 1)
+        last = Manifest(70, (two, archive), 0, (folders[1],), 3, count_only=1)
+        complete = Manifest(70, (one, two, archive), 0, folders, 4, count_only=1)
+        partial_result = BatchResult(first, (first,), "A", 321, d._generation, folders, ("赞助",), "plan")
+        entire_result = replace(partial_result, manifest=complete, folders=(first, last))
+        scanning = Future()
+        batch_rpc.return_value = scanning
+        d._start("scan")
+        batch_rpc.call_args.kwargs["on_checkpoint"](partial_result)
+        d.window.after_cancel(d._timer)
+        d._poll(scanning, [], "scan", (), request, [partial_result])
+        assert d._tree.get_children() == ("0",) and d._tree.selection() == ("0",)
+        assert str(d._download.cget("state")) == "disabled"
+        d._tree.selection_remove("0")
+        scanning.set_result(entire_result)
+        d.window.after_cancel(d._timer)
+        d._poll(scanning, [], "scan", (), request, [])
+        root.update()
+        assert d._tree.get_children() == ("0", "1", "2") and d._tree.selection() == ("1",)
+        d._media_all.invoke()
+        assert d._tree.selection() == ("0", "1", "2") and d._download.winfo_viewable()
+        assert "3 个" in str(d._download.cget("text")) and "压缩包 1 个" in str(d._target.cget("text"))
+        d._ask = Mock(side_effect=AssertionError("second consent dialog was opened"))
+        batch_rpc.return_value = _done(object())
+        d._download.invoke()
+        d._download.invoke()
+        assert [call.args[0] for call in batch_rpc.call_args_list] == ["scan", "download"]
+        accepted = batch_rpc.call_args.kwargs
+        assert accepted["display"] == "我的资源" and [item.media_id for item in accepted["ticket"].selected_items] == [101, 102, 103]
+        d.close()
+        cancel.assert_not_called()
+    finally:
+        if d.window.winfo_exists():
+            d.close()
+
+
+def test_embedded_selection_updates_incrementally_without_second_confirmation(dialog):
+    d = dialog
+    d._embedded = d._batch = True
+    d._rendered_items, d._submitted_selection = (), None
+    d._busy_action = "scan"
+    d._insert_row = Mock()
+    d._check_login = Mock(return_value=True)
+    d._launch = Mock()
+    d._ask = Mock(side_effect=AssertionError("second consent dialog was opened"))
+    d._selection = Mock()
+    d._request = d._selection.return_value
+    item = MEDIA[0]
+    photo = replace(item, message_id=302, kind="photo", media_id=9902)
+    archive = replace(item, message_id=303, kind="archive", media_id=9903, archive_suffix=".zip")
+    unknown = replace(item, message_id=304, size=None, media_id=9904)
+    selected = []
+    d._tree.selection.side_effect = lambda: tuple(selected)
+    d._tree.selection_set.side_effect = lambda rows: selected.__setitem__(slice(None), rows)
+    first = replace(MANIFEST, items=(item,))
+    final = replace(first, items=(item, photo, archive, unknown))
+    d._display_incremental(first)
+    assert selected == ["0"]
+    selected.clear()
+    d._display_incremental(final)
+    assert selected == ["1"] and d._insert_row.call_count == 4
+    d._result = Mock(manifest=final)
+    d._complete = Mock(return_value=False)
+    d._controls = Mock()
+    d._pick_media(True)
+    assert selected == ["0", "1", "2"]
+    d._controls.assert_called_once()
+    d._confirm_download()
+    d._launch.assert_not_called()
+    d._complete.return_value = True
+    d._confirm_download()
+    d._launch.assert_called_once_with("download", request=d._request, ticket=d._request.ticket.return_value)
+    assert d._request.ticket.call_args.args[-1] == (item, photo, archive)
+    d._ask.assert_not_called()

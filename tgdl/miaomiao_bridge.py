@@ -127,7 +127,7 @@ class BatchRequest:
 
 
 def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
-                 completed=None, on_checkpoint=None, ticket=None):
+                 completed=None, on_checkpoint=None, ticket=None, display=None):
     """Called on Tk's thread. Only a frozen, explicitly approved ticket is a transfer."""
     if app._selected_view_account() != account:
         raise TGDLInputError("当前账号已切换，请关闭此窗口后重新打开。")
@@ -153,35 +153,46 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
             or job.account != account):
         raise LoginChanged()
     job.stop = cancel
+    if transfer:
+        from tgdl.miaomiao_queue import SOURCE_KEY, fill_legacy_dates, naming_hints, pack_ticket
+        if Path(job.settings.download_dir) != ticket.output_dir:
+            raise TGDLInputError("下载目录已改变，请重新读取并确认清单。")
+        def validate_pinned_owner():
+            # The click already checked the current tab and immutable ticket.
+            # A later view change must not revoke consent or change its owner.
+            if not scope.login.current() or job.stop.is_set() or job.interrupted.is_set():
+                raise LoginChanged()
+
+        async def prepare(client):
+            if client is not scope.login.client or await telegram_id(client) != scope.telegram_id:
+                raise LoginChanged()
+            validate_pinned_owner()
+            ready = await fill_legacy_dates(client, ticket, check=validate_pinned_owner)
+            validate_pinned_owner()
+            return pack_ticket(ready), naming_hints(ready)
+
+        return app._accept_download_batch(
+            job, SOURCE_KEY, display or scope.catalog.display_name or scope.bot_username,
+            len(ticket.selected_items), validate_pinned_owner, prepare,
+        )
     # Keep the ordinary manual-job admission, cancellation and shutdown paths.
-    job.bot_label = "妙妙屋 Bot 下载" if transfer else "妙妙屋 Bot 批量清单"
+    job.bot_label = "妙妙屋 Bot 批量清单"
 
     async def run(client, settings):
         def interrupted():
-            return job.interrupted.is_set() or not scope.login.current(draining=transfer)
+            return job.interrupted.is_set() or not scope.login.current()
 
         def draining():
             return job.stop.is_set() or (job.runtime is not None and job.runtime.stop_event.is_set())
 
         def stopped():
             return (draining() or interrupted()
-                    or (not transfer and app._selected_view_account() != account))
+                    or app._selected_view_account() != account)
 
         if stopped():
             raise asyncio.CancelledError
         if action != "restore" and (await telegram_id(client) != scope.telegram_id or stopped()):
             raise LoginChanged()
-        if transfer:
-            from tgdl.miaomiao_queue import download_confirmed
-
-            if Path(settings.download_dir) != ticket.output_dir:
-                raise TGDLInputError("下载目录已改变，请重新读取并确认清单。")
-            return await download_confirmed(
-                client, settings, ticket, account_id=account, slots=app._slots,
-                cancelled=draining, interrupted=interrupted, progress=status,
-                on_progress=app._manual_progress(account),
-            )
-
         from tgdl.miaomiao_batch import restore_batch, scan_selected
 
         options = dict(bot_username=scope.bot_username, catalog=scope.catalog,
@@ -210,7 +221,16 @@ def submit_batch(app, account, action, *, request: BatchRequest, status, cancel,
             diagnostic=lambda text: app._log_account(account, text),
         )
 
-    future = app._submit_manual(job, app._miaomiao_button, run, transfer=transfer, return_result=True)
+    future = app._submit_manual(job, app._miaomiao_button, run, return_result=True)
     if future is None:
         raise TGDLInputError("已有手动任务正在执行，或 TGD 正在关闭。")
     return future
+
+
+async def run_queued_batch(batch, queue, client, settings, **controls):
+    from tgdl.miaomiao_queue import download_confirmed, unpack_ticket
+
+    ticket = unpack_ticket(batch)
+    return await download_confirmed(
+        client, settings, ticket, account_id=batch.account, queue=queue, batch=batch, **controls,
+    )

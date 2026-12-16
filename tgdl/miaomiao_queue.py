@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
+from datetime import date
 from pathlib import Path
 import re
 import shutil
@@ -28,8 +29,11 @@ from tgdl.downloader import (
     _download_with_retry, _media_variant, _unsafe_download_root, manual_history_scope,
 )
 from tgdl.history import DownloadHistory
+from tgdl.manual_queue import (
+    DestinationBudget, DestinationSpaceBusy, OrdinaryAdmission, OrdinaryBatch, OrdinaryPaused,
+)
 from tgdl.miaomiao_bot import (
-    ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Item, Manifest, _check_prompt,
+    ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Folder, Item, Manifest, _check_prompt,
     _has_paid_request, _is_manifest_ad, _rpc, _text, item_from_message, resolve_bot,
     validate_bot_username,
 )
@@ -66,6 +70,20 @@ def _positive(value):
     return type(value) is int and 0 < value < 2 ** 63
 
 
+def _valid_day(day):
+    if not isinstance(day, str):
+        return False
+    if not day:
+        return True  # A legacy row is enriched before the queue accepts it.
+    if not re.fullmatch(r"[0-9]{8}", day):
+        return False
+    try:
+        date.fromisoformat(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+    except ValueError:
+        return False
+    return True
+
+
 def prepare_download(manifest, selected_items, *, account_id, user_id, bot_username,
                      keywords, output_dir) -> DownloadTicket:
     """Freeze exactly what Tk will ask the user to approve; no enqueue or I/O."""
@@ -85,7 +103,7 @@ def prepare_download(manifest, selected_items, *, account_id, user_id, bot_usern
             or any(i.folder not in manifest.completed or not _positive(i.folder.page)
                    or not _positive(i.folder.number) or not _positive(i.message_id)
                    or not _positive(i.media_id) or not _positive(i.size)
-                   or i.kind not in BOT_ITEM_KINDS
+                   or not _valid_day(i.message_day) or i.kind not in BOT_ITEM_KINDS
                    or (i.archive_suffix not in ARCHIVE_SUFFIXES if i.kind == "archive"
                        else bool(i.archive_suffix)) for i in selected)):
         raise BotError("清单中有重复、未完成、大小未知或未经确认的项目，请重新核对。")
@@ -106,6 +124,81 @@ def prepare_download(manifest, selected_items, *, account_id, user_id, bot_usern
     digest = _digest([asdict(manifest), [i.message_id for i in selected],
                       account_id, user_id, handle, words, str(output)])
     return DownloadTicket(manifest, selected, account_id, user_id, handle, words, output, digest)
+
+
+SOURCE_KEY = "miaomiao"
+
+
+def naming_hints(ticket):
+    """Capture source-scoped identity and the verified Bot message day at consent."""
+    return tuple((_digest([ticket.user_id, ticket.manifest.bot_id, i.kind, i.media_id]),
+                  f"{i.message_day}_{i.media_id}" if i.message_day else None)
+                 for i in ticket.selected_items)
+
+
+def pack_ticket(ticket):
+    """Persist only the validated attachment coordinates, not raw Bot text or remote names."""
+    def folder(f):
+        return [f.page, f.number, f.count]
+
+    def item(i):
+        return [folder(i.folder), i.message_id, i.grouped_id, i.size, i.kind,
+                i.media_id, i.caption_digest, i.archive_suffix, i.message_day, i.media_suffix]
+
+    m = ticket.manifest
+    return {
+        "version": 1, "bot_id": m.bot_id, "bot_username": ticket.bot_username,
+        "user_id": ticket.user_id, "output_dir": str(ticket.output_dir),
+        "completed": [folder(f) for f in m.completed], "keywords": list(ticket.keywords),
+        "items": [item(i) for i in m.items], "album_members": [item(i) for i in m.album_members],
+        "selection": [i.message_id for i in ticket.selected_items],
+        "received": m.received, "filtered": m.filtered, "filtered_groups": m.filtered_groups,
+        "count_only": m.count_only,
+    }
+
+
+def unpack_ticket(batch):
+    def folder(row):
+        p, n, count = row
+        if not all(_positive(v) for v in (p, n, count)):
+            raise ValueError
+        return Folder(n, "", count, p)
+
+    def item(row):
+        f, mid, group, size, kind, ident, caption, suffix, day, media_suffix = row
+        if not _valid_day(day):
+            raise ValueError
+        if not isinstance(caption, str) or not re.fullmatch(r"[a-f0-9]{64}", caption):
+            raise ValueError
+        allowed = ARCHIVE_SUFFIXES if kind == "archive" else IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS
+        if not isinstance(media_suffix, str) or (media_suffix and media_suffix not in allowed):
+            raise ValueError
+        return Item(folder(f), mid, group, size, kind, "", ident, caption, suffix, day, media_suffix)
+
+    d = batch.payload
+    try:
+        if type(d["version"]) is not int or d["version"] != 1 or batch.source != SOURCE_KEY:
+            raise ValueError
+        rows = tuple(map(item, d["items"]))
+        by_id = {i.message_id: i for i in rows}
+        selected = tuple(by_id[mid] for mid in d["selection"])
+        if len(selected) != batch.count or len(by_id) != len(rows):
+            raise ValueError
+        m = Manifest(d["bot_id"], rows, d["filtered"], tuple(map(folder, d["completed"])),
+                     d["received"], d["filtered_groups"], tuple(map(item, d["album_members"])),
+                     d["count_only"])
+        return prepare_download(m, selected, account_id=batch.account, user_id=d["user_id"],
+                                bot_username=d["bot_username"], keywords=d["keywords"],
+                                output_dir=d["output_dir"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise BotError("下载待办已损坏，请重新生成清单。") from exc
+
+
+def _basename(message, item):
+    day = message.date.strftime("%Y%m%d") if getattr(message, "date", None) is not None else ""
+    if not re.fullmatch(r"[0-9]{8}", day) or (item.message_day and day != item.message_day):
+        raise BotError("消息日期缺失或已变化，请重新生成清单。")
+    return f"{day}_{item.media_id}"
 
 
 class _Journal(DownloadHistory):
@@ -160,8 +253,8 @@ class _Journal(DownloadHistory):
             return False
 
 
-class _Deferred(BotError):
-    """An admission pause, not a failed transfer."""
+class _Deferred(OrdinaryPaused, BotError):
+    """A Bot download pause; preserve the source error contract as well."""
 
 
 def _destination(root, bot_id, item, check_space=True):
@@ -192,7 +285,9 @@ def _verify(msg, bot_id, item, words):
     current = item_from_message(item.folder, msg)
     if (current is None or (current.kind, current.media_id, current.size, current.grouped_id)
             != (item.kind, item.media_id, item.size, item.grouped_id)
+            or (item.message_day and current.message_day != item.message_day)
             or current.archive_suffix != item.archive_suffix
+            or (item.media_suffix and current.media_suffix != item.media_suffix)
             or current.caption_digest != item.caption_digest
             or _is_manifest_ad(msg, words)):
         raise BotError("媒体或广告标记已变化，请重新生成清单。")
@@ -217,41 +312,65 @@ async def _fetch(client, bot, ticket, item):
     return messages[album.index(item)]
 
 
-async def _one(client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress):
+async def fill_legacy_dates(client, ticket, *, check):
+    """Read only the pinned original IDs needed to turn old rows into explicit consent."""
+    missing = {item.message_id: item for item in ticket.selected_items if not item.message_day}
+    if not missing:
+        return ticket
+    check()
+    bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id)
+    check()
+    groups = {item.grouped_id for item in missing.values() if item.grouped_id is not None}
+    evidence = dict(missing)
+    for member in ticket.manifest.album_members:
+        if member.grouped_id in groups:
+            evidence[member.message_id] = member
+    identities = sorted(evidence)
+    refreshed = {}
+    for offset in range(0, len(identities), 64):
+        ids = identities[offset:offset + 64]
+        check()
+        rows = await _rpc(client.get_messages(bot, ids=ids))
+        check()
+        if not rows or len(rows) != len(ids):
+            raise BotError("旧清单消息无法完整回读，未加入下载队列。")
+        for mid, row in zip(ids, rows):
+            expected = evidence[mid]
+            _verify(row, bot.id, expected, ticket.keywords)
+            if mid in missing:
+                item = item_from_message(expected.folder, row)
+                if not item.message_day:
+                    raise BotError("旧清单消息日期不可验证，未加入下载队列。")
+                refreshed[mid] = replace(expected, message_day=item.message_day, media_suffix=item.media_suffix)
+    def update(rows):
+        return tuple(refreshed.get(row.message_id, row) for row in rows)
+    return prepare_download(
+        replace(ticket.manifest, items=update(ticket.manifest.items), album_members=update(ticket.manifest.album_members)),
+        update(ticket.selected_items), account_id=ticket.account_id, user_id=ticket.user_id,
+        bot_username=ticket.bot_username, keywords=ticket.keywords, output_dir=ticket.output_dir,
+    )
+
+
+async def _one(client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress, *,
+               on_saved=None, freeze_name=None, volumes=None, progress_label="妙妙屋"):
     account = ticket.account_id
     key = bot.id, item.message_id
     slot_key = (0, item.media_id)
     stats = DownloadStats()
-    token = None
-    started = attempt_started = False
     attempts = 0
-
-    def workers():
-        limit = slots.account_limit(account, settings.media_concurrency)
-        if not slots.ordinary_capacity(account, limit):
-            raise _Deferred("没有可用的普通下载名额，已保留清单，未占用实时名额。")
-        return limit
-
-    def permit_network():
-        nonlocal started, attempt_started
-        check(started)
-        if not attempt_started:
-            if not slots.begin_manual_transport(token, account, workers(), file_key=slot_key):
-                raise _Deferred("普通下载名额已变化，已暂停，请稍后重新确认。")
-            started = attempt_started = True
+    permit = OrdinaryAdmission(slots, account, settings.media_concurrency, slot_key, check,
+                               volumes=volumes, progress=progress)
 
     async def refetch():
-        check(started)
+        check(permit.started)
         message = await _fetch(client, bot, ticket, item)
-        check(started)
+        check(permit.started)
         return message
 
     async def recheck(cache):
-        nonlocal attempts, attempt_started
-        # The native budget is charged but no bytes have been preallocated
-        # yet. Recheck the physical floor once per attempt, never per chunk.
-        check(started)
-        workers()
+        nonlocal attempts
+        check(permit.started)
+        permit.workers()
         if getattr(await _rpc(client.get_me()), "id", None) != ticket.user_id:
             raise BotError("登录身份已变化，请重新生成清单。")
         if cache is not None or attempts:
@@ -261,23 +380,16 @@ async def _one(client, settings, ticket, bot, ledger, item, slots, check, progre
             if space.free < MIN_FREE_BYTES + item.size:
                 raise _Deferred("SSD 缓存空间不足，请腾出空间再确认。")
         await read_disk(_destination, ticket.output_dir, bot.id, item, path=ticket.output_dir)
-        check(started)
-        workers()
+        check(permit.started)
+        permit.workers()
         attempts += 1
-        attempt_started = False
+        permit.attempt_started = False
 
     @asynccontextmanager
     async def admit(cache):
-        nonlocal token
-        await recheck(cache)
-        token = slots.acquire(account, workers(), file_key=slot_key)
-        if token is None:
-            raise _Deferred("普通名额已被占用，未开始新文件，请稍后重新确认。")
-        try:
-            yield lambda: recheck(cache)
-        finally:
-            slots.release(token)
-            token = None
+        dest = await read_disk(_destination, ticket.output_dir, bot.id, item, False, path=ticket.output_dir)
+        async with permit.hold(dest, item.size, cache, recheck=lambda: recheck(cache)) as current:
+            yield current
 
     async def transfer(**claim):
         # A second reviewed run may have rebound an unclaimed, re-sent item.
@@ -297,47 +409,37 @@ async def _one(client, settings, ticket, bot, ledger, item, slots, check, progre
         message = await refetch()
         dest = await read_disk(_destination, ticket.output_dir, bot.id, item, False, path=ticket.output_dir)
         check()
+        base = _basename(message, item) if freeze_name is not None else f"{item.kind}_{item.media_id}"
+        if freeze_name is not None:
+            base = await freeze_name(base)
         # Never adopt an arbitrary pre-existing file by name or size. The
         # native publisher has an exclusive no-clobber and verified intent.
         await _download_with_retry(
-            client, message, dest, f"{item.kind}_{item.media_id}", stats,
+            client, message, dest, base, stats,
             skip_existing=False, retries=settings.media_retries,
             chunk_concurrency=settings.chunk_concurrency, history=ledger, peer_id=bot.id,
             temp_download_dir=settings.temp_download_dir, on_progress=on_progress,
-            refresh_message=refetch, progress_source="妙妙屋", manual_admission=admit, **claim,
+            on_saved=on_saved, refresh_message=refetch, progress_source=progress_label, manual_admission=admit, **claim,
         )
 
-    # Wait for potential capacity without borrowing a lane or occupying SSD.
-    # The actual token is acquired only after all later admission checks.
-    if not slots.available(account, workers(), file_key=slot_key):
-        if progress:
-            progress("正在等待普通下载名额，不占用实时名额。")
-        while not slots.available(account, workers(), file_key=slot_key):
-            check()
-            await asyncio.sleep(0.2)
-    job = asyncio.create_task(_claimed_manual_file(ledger, account, key, stats, transfer, permit_network))
-    try:
-        while not job.done():
-            await asyncio.wait({job}, timeout=0.2)
-            if not job.done():
-                # Also interrupt a blocked cache probe or RPC before dispatch.
-                check(started)
-        job.result()
-    finally:
-        if not job.done():
-            job.cancel()
-        await asyncio.gather(job, return_exceptions=True)
+    await permit.wait()
+    await permit.watch(_claimed_manual_file(ledger, account, key, stats, transfer, permit.begin))
     if not await finish_file_write(ledger.saved, bot.id, item):
         raise BotError("文件未能确认保存，或仍有下载在处理，请稍后重试。")
     return bool(stats.saved)
 
 
 async def download_confirmed(client, settings, ticket, *, account_id, slots, cancelled=None, interrupted=None,
-                             progress=None, on_progress=None) -> DownloadReport:
-    """Called only by the affirmative confirmation branch of the pinned GUI job."""
+                             progress=None, on_progress=None, on_saved=None, queue=None, batch=None,
+                             volumes=None):
+    """Consume a reviewed Bot snapshot; the application owns scheduling and persistence."""
+    expected_user = getattr(ticket, "user_id", None)
+
     def check(started=False):
         if (interrupted and interrupted()) or (not started and cancelled and cancelled()):
             raise asyncio.CancelledError
+        if getattr(client, "_self_id", expected_user) != expected_user:
+            raise BotError("登录身份已变化，请重新生成清单。")
 
     check()
     if (not isinstance(ticket, DownloadTicket) or ticket != prepare_download(
@@ -351,33 +453,41 @@ async def download_confirmed(client, settings, ticket, *, account_id, slots, can
         raise BotError("登录身份已变化，请重新生成清单。")
     bot = await resolve_bot(client, ticket.bot_username, ticket.manifest.bot_id)
     check()
-    total = len(ticket.selected_items)
-    downloaded = skipped = 0
+    durable = queue is not None and batch is not None
+    if not durable:
+        queue = batch = None
+    counts = await OrdinaryBatch.load(len(ticket.selected_items), queue, batch)
     error = ""
+    if durable and volumes is None:
+        volumes = DestinationBudget()
     try:
         async with manual_history_scope(lambda: _Journal(ticket), offload=True) as ledger:
             check()
             await finish_file_write(ledger.enqueue, ticket)
-            for index, item in enumerate(ticket.selected_items, 1):
-                check()
+
+            async def download(position, freeze_name):
+                item = ticket.selected_items[position]
                 if await finish_file_write(ledger.saved, bot.id, item):
-                    skipped += 1
-                    continue
-                if progress:
-                    progress(f"按清单下载 {index}/{total}，已保存 {downloaded}，已跳过 {skipped}")
-                if await _one(client, settings, ticket, bot, ledger, item, slots, check,
-                              progress, on_progress):
-                    downloaded += 1
-                else:
-                    skipped += 1
-    except (_Deferred, CacheBusy) as exc:
-        return DownloadReport(downloaded, skipped, 0, total - downloaded - skipped, str(exc))
+                    return False
+                return await _one(
+                    client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress,
+                    on_saved=on_saved, freeze_name=freeze_name, volumes=volumes,
+                    progress_label=batch.display if durable else "妙妙屋",
+                )
+
+            await counts.run(
+                download, check=check, slots=slots, account=account_id, fallback=settings.media_concurrency,
+                stopped=lambda: bool((cancelled and cancelled()) or (interrupted and interrupted())),
+                queue=queue, batch=batch, progress=progress,
+            )
+    except (OrdinaryPaused, CacheBusy, DestinationSpaceBusy) as exc:
+        return DownloadReport(counts.downloaded, counts.skipped, 0, counts.remaining, str(exc))
     except BotError as exc:
         error = str(exc)
     except (FloodWaitError, FloodPremiumWaitError) as exc:
         error = f"Telegram 限流，请至少等待 {exc.seconds} 秒后再试。"
     except (OSError, sqlite3.Error):
-        error = "文件或下载记录无法安全读写，已停止，请检查目录和剩余空间。"
+        error = "清单下载记录无法安全读写，已停止，请检查目录和剩余空间。"
     except Exception:
         error = "清单下载未完成，请检查账号、连接及下载目录。"
-    return DownloadReport(downloaded, skipped, int(bool(error)), total - downloaded - skipped, error)
+    return DownloadReport(counts.downloaded, counts.skipped, int(bool(error)), counts.remaining, error)

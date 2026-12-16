@@ -71,11 +71,18 @@ def _confirmation(request, ticket, label):
 class MiaomiaoDialog:
     """No Bot requests on open, no file transfers from listing, scanning or restoring."""
 
-    def __init__(self, parent: tk.Misc, account_label: str, submit, *, interrupt=None, batch_submit=None):
+    def __init__(self, parent: tk.Misc, account_label: str, submit, *, interrupt=None,
+                 batch_submit=None, embedded=False, preferences=None):
         self._submit = submit
         self._batch_submit = batch_submit if batch_submit and _batch_available() else None
         self._account_label = account_label
         self._interrupt = interrupt
+        self._embedded = embedded
+        self._preferences = preferences
+        self._busy_action = None
+        self._rendered_items = ()
+        self._submitted_selection = None
+        self._bot_display_name = ""
         self._generation = 0
         self._catalog = self._scope = None
         self._result = self._request = None
@@ -85,10 +92,11 @@ class MiaomiaoDialog:
         self._timer = None
         self._closing = False
 
-        win = self.window = tk.Toplevel(parent)
-        win.withdraw()
-        win.title("妙妙屋 Bot")
-        win.transient(parent)
+        win = self.window = ttk.Frame(parent) if embedded else tk.Toplevel(parent)
+        if not embedded:
+            win.withdraw()
+            win.title("妙妙屋 Bot")
+            win.transient(parent)
         theme = ui_theme.ensure_theme(parent)
         p = theme.px
         shell = ui_theme.dialog_frame(win)
@@ -124,11 +132,19 @@ class MiaomiaoDialog:
         form.columnconfigure(1, weight=1)
         for row, label in enumerate(("Bot 用户名", "广告关键词")):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, p(10)))
-        self._bot = tk.StringVar(win)
+        self._bot = tk.StringVar(win, value=preferences.username() if preferences else "")
         self._bot_entry = ttk.Entry(form, textvariable=self._bot, width=12)
         self._bot_entry.grid(row=0, column=1, sticky="ew", pady=p(3))
         self._load = ttk.Button(form, text="读取文件夹", command=lambda: self._start("folders"))
         self._load.grid(row=0, column=2, sticky="e", padx=(p(8), 0))
+        self._alias = tk.StringVar(win)
+        if embedded:
+            ttk.Label(form, text="显示名称").grid(row=3, column=0, sticky="w")
+            self._alias_entry = ttk.Entry(form, textvariable=self._alias, width=12)
+            self._alias_entry.grid(row=3, column=1, sticky="ew", pady=p(3))
+            self._save_alias = ttk.Button(form, text="保存名称", command=self._remember_alias)
+            self._save_alias.grid(row=3, column=2, sticky="e", padx=(p(8), 0))
+            self._alias_entry.bind("<Return>", lambda _event: self._remember_alias() or "break")
         self._words = tk.StringVar(win, value="赞助")
         self._word_entry = ttk.Entry(form, textvariable=self._words, width=12)
         self._word_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=p(3))
@@ -166,7 +182,7 @@ class MiaomiaoDialog:
         self._summary = ttk.Label(body, wraplength=p(576))
         self._summary.grid(row=4, column=0, sticky="w", pady=(p(8), p(5)))
         self._media_bar, self._media_count, self._media_all, self._media_clear = self._selection_bar(
-            body, "媒体", self._pick_media, p)
+            body, "" if embedded else "媒体", self._pick_media, p)
         self._media_bar.grid(row=5, column=0, sticky="ew", pady=(0, p(4)))
         self._media_bar.grid_remove()
         columns = (("message", "消息 ID", 96), ("kind", "类型", 66),
@@ -194,17 +210,28 @@ class MiaomiaoDialog:
         buttons.columnconfigure(1, weight=1)
         self._stop = ttk.Button(buttons, text="取消本次", command=self.cancel)
         self._stop.grid(row=0, column=0)
-        ttk.Button(buttons, text="关闭", command=self.close).grid(row=0, column=5)
+        if not embedded:
+            ttk.Button(buttons, text="关闭", command=self.close).grid(row=0, column=5)
         self._trial = ui_theme.primary_button(
             buttons, "试跑并生成清单", command=lambda: self._start("preview"))
         self._trial.grid(row=0, column=4, padx=(0, p(8)))
         self._restore = ttk.Button(buttons, text="恢复清单", command=lambda: self._start("restore"))
         self._scan = ui_theme.primary_button(
             buttons, "扫描所选", command=lambda: self._start("scan"), width=9)
-        self._download = ttk.Button(buttons, text="下载所选…", command=self._confirm_download)
-        for i, btn in enumerate((self._restore, self._scan, self._download), start=2):
+        self._download = ttk.Button(
+            footer if embedded else buttons, text="加入下载队列" if embedded else "下载所选…",
+            command=self._confirm_download,
+        )
+        for i, btn in enumerate((self._restore, self._scan), start=2):
             btn.grid(row=0, column=i, padx=(0, p(8)))
             btn.grid_remove()
+        if embedded:
+            self._target = ttk.Label(footer, style="Muted.TLabel", wraplength=p(460))
+            self._target.grid(row=2, column=0, sticky="w", pady=(p(4), 0))
+            self._download.grid(row=3, column=0, sticky="w", pady=(p(4), 0))
+        else:
+            self._download.grid(row=0, column=4, padx=(0, p(8)))
+        self._download.grid_remove()
 
         self._traces = [(var, var.trace_add("write", handler)) for var, handler in (
             (self._bot, self._reset_catalog), (self._words, self._reset_preview))]
@@ -212,7 +239,8 @@ class MiaomiaoDialog:
         self._tabs.bind("<<NotebookTabChanged>>", self._change_tab)
         self._picker.bind("<<TreeviewSelect>>", self._change_folders)
         self._tree.bind("<<TreeviewSelect>>", self._media_changed)
-        win.protocol("WM_DELETE_WINDOW", self.close)
+        if not embedded:
+            win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Destroy>", self._destroyed, add="+")
         win.bind("<FocusIn>", self._check_login, add="+")
         self._reset_catalog()
@@ -230,29 +258,30 @@ class MiaomiaoDialog:
         body.rowconfigure(6, minsize=self._media_min_height)
         self._tree.configure(height=6)
         self._picker.configure(height=4)
-        sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
-        area = primary_client_area(sw, sh, theme.scale) or ClientArea(
-            0, 0, sw - p(16), sh - p(48)
-        )
-        min_width, min_height = min(p(626), area.width), min(p(572), area.height)
-        win.minsize(min_width, min_height)
-        # Reserve the batch table's wider request before mapping the dialog.
-        # Change the viewport with the page, never the user's outer geometry.
-        if self._batch_submit:
-            self._tree.configure(show="tree headings")
-        win.update_idletasks()
-        requested_width = max(body.winfo_reqwidth(), footer.winfo_reqwidth()) + 2 * p(18)
-        requested_height = body.winfo_reqheight() + footer.winfo_reqheight() + 2 * p(14)
-        width = max(min_width, min(requested_width, area.width))
-        height = max(min_height, min(requested_height, area.height))
-        self._tree.configure(show="headings")
-        self._size_tab_content(False)
-        # Center the whole decorated window, not just the Tk client area.
-        # Leave room for the caption and Windows' usable-screen boundary.
-        x, y = ui_theme.centered_position(parent, width, height)
-        x = max(area.left, min(x, area.left + area.width - width))
-        y = max(area.top, min(y, area.top + area.height - height))
-        win.geometry(f"{width}x{height}+{x}+{y}")
+        if not embedded:
+            sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
+            area = primary_client_area(sw, sh, theme.scale) or ClientArea(
+                0, 0, sw - p(16), sh - p(48)
+            )
+            min_width, min_height = min(p(626), area.width), min(p(572), area.height)
+            win.minsize(min_width, min_height)
+            # Reserve the batch table's wider request before mapping the dialog.
+            # Change the viewport with the page, never the user's outer geometry.
+            if self._batch_submit:
+                self._tree.configure(show="tree headings")
+            win.update_idletasks()
+            requested_width = max(body.winfo_reqwidth(), footer.winfo_reqwidth()) + 2 * p(18)
+            requested_height = body.winfo_reqheight() + footer.winfo_reqheight() + 2 * p(14)
+            width = max(min_width, min(requested_width, area.width))
+            height = max(min_height, min(requested_height, area.height))
+            self._tree.configure(show="headings")
+            self._size_tab_content(False)
+            # Center the whole decorated window, not just the Tk client area.
+            # Leave room for the caption and Windows' usable-screen boundary.
+            x, y = ui_theme.centered_position(parent, width, height)
+            x = max(area.left, min(x, area.left + area.width - width))
+            y = max(area.top, min(y, area.top + area.height - height))
+            win.geometry(f"{width}x{height}+{x}+{y}")
         canvas.bind("<Configure>", self._queue_content_fit, add="+")
         body.bind("<Configure>", self._queue_content_fit, add="+")
         # Row requests can change without changing the canvas or its embedded
@@ -260,8 +289,16 @@ class MiaomiaoDialog:
         self._summary.bind("<Configure>", self._queue_content_fit, add="+")
         win.bind("<FocusIn>", self._reveal_content_focus, add="+")
         win.bind("<MouseWheel>", self._scroll_content_wheel, add="+")
-        win.deiconify()
-        self._bot_entry.focus_set()
+        if embedded:
+            for widget in (self._bot_entry, self._word_entry, self._alias_entry,
+                           self._tabs, self._picker, self._tree):
+                widget.bind("<FocusIn>", self._reveal_content_focus, add="+")
+            if self._batch_submit:
+                self._tabs.select(1)
+                self._change_tab()
+        else:
+            win.deiconify()
+            self._bot_entry.focus_set()
 
     def _queue_content_fit(self, _event=None):
         if self._content_fit_pending is None:
@@ -358,6 +395,16 @@ class MiaomiaoDialog:
                                 minsize=self._batch_min_height if batch else 0)
         self._queue_content_fit()
 
+    def _remember_alias(self):
+        if not self._preferences or self.busy or not self._scope or not self._check_login():
+            return
+        try:
+            text = self._preferences.set_alias(self._catalog.bot_id, self._alias.get())
+            self._bot_display_name = text or self._catalog.display_name or self._scope.bot_username
+            self._alias.set(self._bot_display_name)
+        except (TGDLInputError, OSError, ValueError) as exc:
+            self._failed(exc)
+
     def _fit_media_columns(self, batch):
         # The flexible filename column can retain width gained in trial mode.
         # Give the folder column its space when it reappears; on narrow
@@ -404,6 +451,16 @@ class MiaomiaoDialog:
             self._picker.selection_set(self._picker.get_children() if all_items else ())
 
     def _pick_media(self, all_items):
+        if getattr(self, "_embedded", False):
+            if not self._confirming and self._result is not None and (
+                    not self.busy or self._busy_action == "scan"):
+                items = self._result.manifest.items
+                self._tree.selection_set(tuple(str(i) for i, item in enumerate(items)
+                                               if all_items and item.size and item.size > 0))
+                # Tk emits TreeviewSelect via the event queue. Keep the
+                # one-click consent text in sync as soon as this action returns.
+                self._controls()
+            return
         if not self.busy and not self._confirming and self._complete():
             selected = set(self._tree.selection()) if all_items else set()
             # An existing explicit archive choice survives "全选媒体", but it
@@ -421,12 +478,22 @@ class MiaomiaoDialog:
 
     def _media_changed(self, *_):
         if self._batch:
+            if getattr(self, "_embedded", False) and self._result is not None:
+                items = self._result.manifest.items
+                ignored = [row for row in self._tree.selection()
+                           if not row.isdecimal() or int(row) >= len(items)
+                           or not items[int(row)].size or items[int(row)].size <= 0]
+                if ignored:
+                    self._tree.selection_remove(*ignored)
             self._controls()
 
     def _reset_catalog(self, *_):
         self._generation += 1
         self._scope = self._catalog = None
         self._identity.configure(text="")
+        if getattr(self, "_embedded", False):
+            self._bot_display_name = ""
+            self._alias.set("")
         self._folder.set("")
         self._folder.configure(values=())
         self._picker.delete(*self._picker.get_children())
@@ -434,6 +501,8 @@ class MiaomiaoDialog:
 
     def _reset_preview(self, *_):
         self._result = self._request = None
+        self._rendered_items = ()
+        self._submitted_selection = None
         self._tree.delete(*self._tree.get_children())
         self._summary.configure(text="媒体清单")
         if self._catalog is None:
@@ -466,14 +535,22 @@ class MiaomiaoDialog:
                 and self._result.manifest.completed == self._request.selected)
 
     def _selected_items(self):
-        if not self._complete() or self._request != self._selection():
+        embedded = getattr(self, "_embedded", False)
+        if self._result is None or (not embedded and not self._complete()) or self._request != self._selection():
             return ()
         items = self._result.manifest.items
-        return tuple(items[i] for i in sorted(int(x) for x in self._tree.selection()))
+        return tuple(items[i] for i in sorted(int(x) for x in self._tree.selection())
+                     if i < len(items) and (not embedded or (items[i].size and items[i].size > 0)))
 
     def _controls(self):
         locked = self.busy or self._confirming
         state = "disabled" if locked else "normal"
+        embedded = getattr(self, "_embedded", False)
+        can_pick = not locked or (embedded and self._busy_action == "scan")
+        if embedded:
+            alias_state = state if self._catalog is not None else "disabled"
+            self._alias_entry.configure(state=alias_state)
+            self._save_alias.configure(state=alias_state)
         self._bot_entry.configure(state=state)
         self._word_entry.configure(state=state)
         self._load.configure(state=state if self._bot.get().strip() else "disabled")
@@ -481,10 +558,11 @@ class MiaomiaoDialog:
         self._folder.configure(state="readonly" if ready else "disabled")
         selected = ready and self._folder.current() >= 0 and _keywords(self._words.get())
         self._trial.configure(state="normal" if selected and not self._batch else "disabled")
-        self._stop.configure(state="normal" if self.busy and not self._cancel.is_set() else "disabled")
+        self._stop.configure(state="normal" if self.busy and not self._cancel.is_set()
+                             and (not embedded or self._busy_action != "download") else "disabled")
         self._tabs.tab(0, state="disabled" if self._batch and locked else "normal")
         self._tabs.tab(1, state="disabled" if not self._batch_submit or (not self._batch and locked) else "normal")
-        self._tree.configure(selectmode="none" if locked else ("extended" if self._batch else "browse"))
+        self._tree.configure(selectmode="none" if not can_pick else ("extended" if self._batch else "browse"))
         if not self._batch:
             return
         self._picker.configure(selectmode="extended" if ready else "none")
@@ -503,8 +581,19 @@ class MiaomiaoDialog:
         note = " · 请取消大小未知的附件" if unknown else ""
         self._media_count.configure(text=f"已选 {len(items)} 个 · 已知大小 {_size(items)}{note}")
         for btn in self._media_all, self._media_clear:
-            btn.configure(state=state if self._complete() and self._result.manifest.items else "disabled")
-        self._download.configure(state=state if items and not unknown else "disabled")
+            btn.configure(state="normal" if can_pick and self._result is not None and self._result.manifest.items
+                          and (embedded or self._complete()) else "disabled")
+        if embedded:
+            archives = tuple(i for i in items if i.kind == "archive")
+            warning = f" · 含压缩包 {len(archives)} 个，{_size(archives)}" if archives else ""
+            target = self._scope.output_dir / "妙妙屋" / str(self._scope.catalog.bot_id) if self._scope else ""
+            self._target.configure(text=f"保存至：{target}{warning}" if target else "")
+            self._download.configure(
+                text=f"加入下载队列 · {len(items)} 个 · {_size(items)}" if items else "加入下载队列",
+                state=state if self._complete() and items and items != self._submitted_selection else "disabled",
+            )
+        else:
+            self._download.configure(state=state if items and not unknown else "disabled")
 
     def _ask(self, title, text):
         self._confirming = True
@@ -531,10 +620,14 @@ class MiaomiaoDialog:
             return
         request, result = self._request, self._result
         items = self._selected_items()
-        if not items or any(not i.size or i.size < 0 for i in items):
+        if not self._complete() or not items or any(not i.size or i.size < 0 for i in items):
             return
         try:
             ticket = request.ticket(result, items)
+            if getattr(self, "_embedded", False):
+                if items != self._submitted_selection:
+                    self._launch("download", request=request, ticket=ticket)
+                return
             if not self._ask("确认下载所选媒体", _confirmation(request, ticket, self._account_label)):
                 return
             # A modal confirmation runs a nested Tk event loop. Never extend
@@ -576,6 +669,7 @@ class MiaomiaoDialog:
             self._launch(action, request=request)
 
     def _launch(self, action, *, folders=(), request=None, ticket=None):
+        self._busy_action = action
         self.busy = True
         self._cancel = threading.Event()
         self._controls()
@@ -588,9 +682,11 @@ class MiaomiaoDialog:
         try:
             if request:
                 checkpoint = self._result if self._result and self._result.folders else None
+                display = {"display": self._bot_display_name} if action == "download" and getattr(
+                    self, "_embedded", False) else {}
                 future = self._batch_submit(
                     action, request=request, completed=checkpoint, ticket=ticket,
-                    on_checkpoint=checkpoints.append, status=progress.append, cancel=self._cancel)
+                    on_checkpoint=checkpoints.append, status=progress.append, cancel=self._cancel, **display)
             else:
                 future = self._submit(
                     action, bot=validate_bot_username(self._bot.get()), folders=folders,
@@ -604,6 +700,14 @@ class MiaomiaoDialog:
     def _poll(self, future, progress, action, folders, request, checkpoints):
         self._timer = None
         if not future.done():
+            if (getattr(self, "_embedded", False) and action == "scan" and checkpoints
+                    and not self._cancel.is_set() and request == self._selection()):
+                try:
+                    request.scope.require_current()
+                    self._accept_batch(request, checkpoints.pop(), incremental=True)
+                    self._controls()
+                except TGDLInputError:
+                    self.cancel()
             if progress and not self._cancel.is_set():
                 self._status.configure(text=progress.pop())
             self._timer = self.window.after(
@@ -632,6 +736,9 @@ class MiaomiaoDialog:
                     raise TGDLInputError("Bot 或文件夹与所选内容不符，请重新读取文件夹。")
                 self._display(result)
                 self._status.configure(text="试跑完成，未下载文件。", style="Ok.TLabel")
+            elif action == "download" and getattr(self, "_embedded", False):
+                self._submitted_selection = self._selected_items()
+                self._status.configure(text="已加入 TGD 下载队列，可离开此页。", style="Ok.TLabel")
             elif action == "download":
                 remaining = result.remaining
                 self._status.configure(
@@ -655,6 +762,16 @@ class MiaomiaoDialog:
         self._account_label = result.account_label or self._account_label
         self._account_header.configure(text=f"当前账号：{self._account_label}")
         self._identity.configure(text=f"Bot ID：{self._catalog.bot_id}")
+        if getattr(self, "_embedded", False):
+            display = result.catalog.display_name or result.bot_username
+            try:
+                if self._preferences:
+                    self._preferences.remember(result.bot_username)
+                    display = self._preferences.alias(result.catalog.bot_id) or display
+            except (TGDLInputError, OSError, ValueError):
+                pass
+            self._bot_display_name = display
+            self._alias.set(display)
         # Button numbers can restart on each page; only the display is global.
         self._folder.configure(values=tuple(
             f"{ordinal} · {f.name}（{f.count} 条）"
@@ -664,15 +781,24 @@ class MiaomiaoDialog:
         self._reset_preview()
         (self._picker if self._batch else self._folder).focus_set()
 
-    def _accept_batch(self, request, result):
+    def _accept_batch(self, request, result, *, incremental=False):
         if result is None:
             raise TGDLInputError("没有匹配当前账号、目录和关键词的清单，请核对选择。")
         manifest = request.check_result(result)
         self._request, self._result = request, result
-        self._display(manifest)
+        if getattr(self, "_embedded", False):
+            self._display_incremental(manifest)
+        else:
+            self._display(manifest)
         n, total = len(manifest.completed), len(request.selected)
+        if incremental:
+            self._status.configure(text=f"已核实 {n}/{total} 个完整文件夹，继续扫描中…",
+                                   style="Muted.TLabel")
+            return
         if self._complete():
-            if any(item.kind == "archive" for item in manifest.items):
+            if getattr(self, "_embedded", False):
+                tip = "可调整选择后加入下载队列。" if manifest.items else "没有可下载的媒体。"
+            elif any(item.kind == "archive" for item in manifest.items):
                 tip = "全选媒体不含压缩包，压缩包请在清单中手动选中。"
             else:
                 tip = "请选择媒体后确认下载。" if manifest.items else "没有可下载的媒体。"
@@ -681,15 +807,45 @@ class MiaomiaoDialog:
             self._status.configure(text=f"已核实 {n}/{total} 个完整文件夹。{result.error or '请核对后继续扫描。'}",
                                    style="Warn.TLabel")
 
-    def _display(self, manifest: Manifest):
-        self._tree.delete(*self._tree.get_children())
+    def _display_incremental(self, manifest):
+        previous = self._rendered_items
+        items = manifest.items
+        key = lambda item: (item.kind, item.media_id)
+        selected = set(self._tree.selection())
+        old_selected = {key(item) for i, item in enumerate(previous) if str(i) in selected}
+        previous_keys = {key(item) for item in previous}
+        prefix = (len(items) >= len(previous)
+                  and all(key(a) == key(b) for a, b in zip(previous, items)))
+        if not prefix:
+            self._tree.delete(*self._tree.get_children())
+        first = len(previous) if prefix else 0
+        for i in range(first, len(items)):
+            self._insert_row(i, items[i])
+        self._rendered_items = items
+        wanted = tuple(str(i) for i, item in enumerate(items) if item.size and item.size > 0
+                       and (key(item) in old_selected
+                            or (key(item) not in previous_keys and item.kind != "archive")))
+        if tuple(sorted(self._tree.selection())) != tuple(sorted(wanted)):
+            self._tree.selection_set(wanted)
+        self._summary.configure(text=_summary(manifest))
+
+    def _insert_row(self, index, item):
         kinds = {"photo": "图片", "video": "视频", "animation": "GIF", "archive": "压缩包"}
         numbers = {f: i for i, f in enumerate(self._catalog.folders, 1)}
+        fallback = f"未命名{item.archive_suffix}"
+        name = item.file_name or fallback
+        if getattr(self, "_embedded", False):
+            suffix = item.media_suffix or item.archive_suffix
+            name = (f"{item.message_day}_{item.media_id}{suffix}" if item.message_day and suffix
+                    else "保存名待核对")
+        self._tree.insert("", "end", iid=str(index), text=f"{numbers[item.folder]} · {item.folder.name}", values=(
+            item.message_id, kinds.get(item.kind, item.kind), name,
+            "未知" if not item.size else format_transfer_size(item.size)))
+
+    def _display(self, manifest: Manifest):
+        self._tree.delete(*self._tree.get_children())
         for index, item in enumerate(manifest.items):
-            fallback = f"未命名{item.archive_suffix}"
-            self._tree.insert("", "end", iid=str(index), text=f"{numbers[item.folder]} · {item.folder.name}", values=(
-                item.message_id, kinds.get(item.kind, item.kind), item.file_name or fallback,
-                "未知" if not item.size else format_transfer_size(item.size)))
+            self._insert_row(index, item)
         self._summary.configure(text=_summary(manifest))
 
     def _failed(self, exc):
@@ -723,7 +879,8 @@ class MiaomiaoDialog:
     def close(self):
         self._closing = True
         if self.busy:
-            self.cancel()
+            if not getattr(self, "_embedded", False) or self._busy_action != "download":
+                self.cancel()
         else:
             self.window.destroy()
 

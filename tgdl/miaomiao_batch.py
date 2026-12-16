@@ -5,13 +5,16 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
+from datetime import date
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import sqlite3
 import unicodedata
 
 from tgdl.disk_probe import finish_file_write
+from tgdl.downloader import ANIM_EXTS, IMAGE_EXTS, VIDEO_EXTS
 from tgdl.miaomiao_bot import (
     ARCHIVE_SUFFIXES, BOT_ITEM_KINDS, BotError, Catalog, Folder, Item, Manifest,
     _MAX_BATCHES, _MAX_PAGES, _MAX_WINDOW,
@@ -106,10 +109,18 @@ def _save(path, previous, part, high):
     rows = [item for item in part.items if item.grouped_id is None]
     rows.extend(part.album_members)
     rows.sort(key=lambda item: item.message_id)
-    # Keep the existing fingerprint and six fields for old media. Archives
-    # alone append a validated suffix, without storing the remote filename.
-    items = [(i.message_id, i.grouped_id, i.size, i.kind, i.media_id, i.caption_digest)
-             + ((i.archive_suffix,) if i.kind == "archive" else ()) for i in rows]
+    # Keep the v2 fingerprint and legacy row fields. New date and display
+    # suffix hints are optional, never a remote filename or a caption.
+    def record_item(item):
+        kind = item.kind
+        base = (item.message_id, item.grouped_id, item.size, kind, item.media_id, item.caption_digest)
+        if kind == "archive":
+            base += (item.archive_suffix,)
+        if item.message_day or item.media_suffix:
+            base += ({"day": item.message_day, "suffix": item.media_suffix},)
+        return base
+
+    items = [record_item(item) for item in rows]
     record = [_SCHEMA, high, part.filtered, part.filtered_groups, len(part.album_members), items]
     if part.count_only:
         record.append(part.count_only)
@@ -163,12 +174,23 @@ def _restore(empty, path):
                 cursor, kept = result.high, []
                 for row in rows:
                     mid, group, size, kind, media_id, caption, *extra = row
+                    archive, day, suffix = "", "", ""
                     if kind == "archive":
-                        if (len(extra) != 1 or extra[0] not in ARCHIVE_SUFFIXES
+                        if (not extra or extra[0] not in ARCHIVE_SUFFIXES
                                 or type(size) is not int or not 0 < size < 2 ** 63):
                             raise ValueError
-                    elif extra:
-                        raise ValueError
+                        archive = extra.pop(0)
+                    if extra:
+                        if len(extra) != 1 or not isinstance(extra[0], dict) or set(extra[0]) != {"day", "suffix"}:
+                            raise ValueError
+                        day, suffix = extra[0]["day"], extra[0]["suffix"]
+                        if not isinstance(day, str) or (day and not re.fullmatch(r"[0-9]{8}", day)):
+                            raise ValueError
+                        if day:
+                            date.fromisoformat(f"{day[:4]}-{day[4:6]}-{day[6:]}")
+                        allowed = {archive} if archive else IMAGE_EXTS | VIDEO_EXTS | ANIM_EXTS
+                        if not isinstance(suffix, str) or (suffix and suffix not in allowed):
+                            raise ValueError
                     if (type(mid) is not int or not cursor < mid <= high
                             or (group is not None and type(group) is not int)
                             or (size is not None and (type(size) is not int or size <= 0))
@@ -178,7 +200,7 @@ def _restore(empty, path):
                             or type(media_id) is not int or not media_id):
                         raise ValueError
                     kept.append(Item(folder, mid, group, size, kind, "", media_id, caption,
-                                     extra[0] if extra else ""))
+                                     archive, day, suffix))
                     cursor = mid
                 part = _retained_manifest(empty.manifest.bot_id, folder, kept, filtered,
                                           folder.count, groups, count_only)

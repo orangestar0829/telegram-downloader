@@ -14,7 +14,7 @@ from tests.test_miaomiao_bot import (
     BOT, FOLDER, NOW, Client, detail, msg, page, partial, scan, single_batch, terminal, video,
 )
 from tests.test_miaomiao_queue import Session
-from tgdl import miaomiao_bot as engine, miaomiao_queue as queue, temp_cleanup
+from tgdl import miaomiao_batch as traversal, miaomiao_bot as engine, miaomiao_queue as queue, temp_cleanup
 from tgdl.downloader import classify_message
 from tgdl.miaomiao_ui import MiaomiaoDialog, _confirmation
 
@@ -131,20 +131,26 @@ def test_late_unsupported_album_member_only_counts_and_never_enters_queue():
 def test_legacy_prefix_retained_then_archive_resumes_and_restores_with_suffix(tmp_path):
     cancelled = Event()
     run(Chat(FIRST), tmp_path, cancelled=cancelled.is_set, on_checkpoint=lambda _: cancelled.set())
-    old = restore(tmp_path)
-    assert old.manifest.completed == (FIRST,)
     dbpath, = tmp_path.glob("traversal-*.sqlite3")
-    with closing(sqlite3.connect(dbpath)) as db:
-        old_row, = db.execute("select body from traversal where position=0").fetchone()
-    assert json.loads(old_row)[0] == 2 and all(len(row) == 6 for row in json.loads(old_row)[-1])
+    with closing(sqlite3.connect(dbpath)) as db, db:
+        scope, stored = db.execute("select scope,body from traversal where position=0").fetchone()
+        legacy = json.loads(stored)
+        assert legacy[0] == 2 and all(len(row) == 7 and isinstance(row[-1], dict) for row in legacy[5])
+        legacy[5] = [row[:6] for row in legacy[5]]  # Actual v2 format before the optional dates.
+        old_row = json.dumps(legacy, separators=(",", ":"))
+        db.execute("update traversal set body=?,digest=? where position=0",
+                   (old_row, traversal._digest([scope, 0, old_row])))
+    old = restore(tmp_path)
+    assert old.manifest.completed == (FIRST,) and all(not i.message_day for i in old.manifest.items)
     new_chat = Chat(SECOND, start=200)
     new_chat.script[-1][0] = archive(229, name="fixture-archive-name.zip")
     result = run(new_chat, tmp_path, completed=old)
     assert result.manifest.completed == (FIRST, SECOND) and new_chat.starts == 1
     saved = restore(tmp_path)
     assert saved.fingerprint == old.fingerprint and saved.manifest.completed == (FIRST, SECOND)
-    assert [(x.archive_suffix, x.file_name, x.size) for x in saved.manifest.items if x.kind == "archive"] == [
-        (".zip", "", 3 * 2**30 + 123)]
+    assert [(x.archive_suffix, x.file_name, x.size, x.message_day, x.media_suffix)
+            for x in saved.manifest.items if x.kind == "archive"] == [
+        (".zip", "", 3 * 2**30 + 123, NOW.strftime("%Y%m%d"), ".zip")]
     with closing(sqlite3.connect(dbpath)) as db:
         assert db.execute("select body from traversal where position=0").fetchone() == (old_row,)
     assert b"fixture-archive-name" not in dbpath.read_bytes()

@@ -636,3 +636,21 @@ def test_single_folder_keeps_existing_stop_on_unknown_intermediate_toast():
     with pytest.raises(engine.BotError, match="未点击下一组"):
         asyncio.run(engine.scan_folders(chat, HANDLE, (SECOND,), expected_bot_id=BOT))
     assert chat.actions[-1] == (101, b"show-data")
+
+
+def test_v2_checkpoint_with_optional_dates_reads_old_rows_without_guessing(tmp_path):
+    live = run(Chat(FIRST), tmp_path, selected=(FIRST,))
+    recovered = restore(tmp_path, selected=(FIRST,))
+    assert [(i.message_day, i.media_suffix) for i in recovered.manifest.items] == [
+        (i.message_day, i.media_suffix) for i in live.manifest.items
+    ]
+    assert all(i.message_day for i in recovered.manifest.items)
+    with closing(sqlite3.connect(next(tmp_path.glob("*.sqlite3")))) as db, db:
+        record = json.loads(db.execute("SELECT body FROM traversal WHERE position=0").fetchone()[0])
+        for row in record[5]:
+            assert len(row) == 7 and isinstance(row.pop(), dict)
+        body = json.dumps(record, separators=(",", ":"))
+        db.execute("UPDATE traversal SET body=?, digest=?", (body, batch._digest([live.fingerprint, 0, body])))
+    legacy = restore(tmp_path, selected=(FIRST,))
+    assert [i.media_id for i in legacy.manifest.items] == [i.media_id for i in live.manifest.items]
+    assert all(i.message_day == "" and i.media_suffix == "" for i in legacy.manifest.items)

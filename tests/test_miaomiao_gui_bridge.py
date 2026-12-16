@@ -78,10 +78,15 @@ def test_bot_constructor_failure_releases_account_reservation(tmp_path, monkeypa
     from tgdl import miaomiao_ui
 
     case = _connected(tmp_path)
+    case.app._bot_page = Mock()
+    case.app.feature_tabs = Mock()
+    case.app.feature_tabs.select.return_value = str(case.app._bot_page)
     factory = Mock(side_effect=RuntimeError("window failed"))
     monkeypatch.setattr(miaomiao_ui, "MiaomiaoDialog", factory)
     with pytest.raises(RuntimeError, match="window failed"):
         case.app._open_miaomiao_trial()
+    assert case.app._miaomiao_opening is None
+    case.app.feature_tabs.select.return_value = ".other-page"
     poll = _begin(case)
     _stopped(case)
     poll()
@@ -245,19 +250,26 @@ def test_bound_catalog_serial_scan_restore_and_confirmed_account_transfer(tmp_pa
     from tgdl.miaomiao_bridge import BatchRequest, submit_batch
 
     app, owner, runtime, pump, _ = manual_app(tmp_path)
+    monkeypatch.setattr("tgdl.manual_queue_ui.data_dir", lambda: tmp_path)
+    async def one_saved(_batch, _queue, _client, _settings, *, on_saved, **kwargs):
+        on_saved("[下载完成] 20261216_888.jpg | 1 KiB | 普通下载")
+        return miaomiao_queue.DownloadReport(1, 0, 0, 0)
+
+    runner = AsyncMock(side_effect=one_saved)
+    app._register_download_source(miaomiao_queue.SOURCE_KEY, runner)
     runtime.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=321)))
     app._slots = object()
     app._miaomiao_button = Mock()
     folder = Folder(1, "海", 1, 1)
     catalog = Catalog(70, (folder,))
-    item = Item(folder, 100, None, 1024, "photo", "a.jpg", 888)
+    item = Item(folder, 100, None, 1024, "photo", "a.jpg", 888, message_day="20261216", media_suffix=".jpg")
     manifest = Manifest(70, (item,), 0, (folder,), 1)
     result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 321, 8,
                                         (folder,), ("赞助",), "hash")
     monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=catalog))
     scan = AsyncMock(return_value=result)
     restore = Mock(return_value=result)
-    download = AsyncMock(return_value=miaomiao_queue.DownloadReport(1, 0, 0, 0))
+    download = AsyncMock(side_effect=AssertionError("Bot must not start its own transfer"))
     monkeypatch.setattr(miaomiao_batch, "scan_selected", scan)
     monkeypatch.setattr(miaomiao_batch, "restore_batch", restore)
     monkeypatch.setattr(miaomiao_queue, "download_confirmed", download)
@@ -296,19 +308,31 @@ def test_bound_catalog_serial_scan_restore_and_confirmed_account_transfer(tmp_pa
 
         ticket = req.ticket(result, (item,))
         future = run("download", completed=result, ticket=ticket)
-        assert app._manual_jobs[app._miaomiao_button].transfer and app._manual_transfer_busy()
+        assert not app._manual_transfer_busy() and app._miaomiao_button not in app._manual_jobs
+        await app.loop.drain()
+        batch = future.result()
+        assert app._manual_queue.get(batch.key, owner.id) == batch
+        assert miaomiao_queue.unpack_ticket(batch).selected_items[0].media_id == item.media_id
+        runner.assert_not_awaited()
+        pump()
+        assert app._manual_transfer_busy()
         await app.loop.drain()
         pump()
-        assert future.result().downloaded == 1 and not app._manual_jobs
-        assert download.await_args.args[0] is runtime.client and download.await_args.args[2] is ticket
-        assert download.await_args.kwargs["slots"] is app._slots
+        assert not app._manual_jobs and not app._manual_transfer_busy()
+        runner.assert_awaited_once()
+        assert runner.await_args.args[:3] == (batch, app._manual_queue, runtime.client)
+        assert runner.await_args.kwargs["slots"] is app._slots
+        saved = [line for account, line in app.logs if account == owner.id and "[下载完成]" in line]
+        assert saved == ["[手动下载] [@test_bot] [下载完成] 20261216_888.jpg | 1 KiB | 普通下载"]
         runtime.client.get_me.return_value = SimpleNamespace(id=322)
         stale = run("download", completed=result, ticket=ticket)
         await app.loop.drain()
         pump()
         with pytest.raises(ValueError, match="账号连接"):
             stale.result()
-        download.assert_awaited_once()
+        download.assert_not_awaited()
+        runner.assert_awaited_once()
+        assert len(app._manual_queue.pending(owner.id)) == 1
         app._switch_main_account("default")
         with pytest.raises(ValueError, match="账号已切换"):
             run("download", completed=result, ticket=ticket)
@@ -411,14 +435,14 @@ def test_transfer_graceful_runtime_drain_is_distinct_from_interrupt(tmp_path, mo
     app._miaomiao_button = Mock()
     runtime.client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=123)))
     folder = Folder(1, "folder", 1, 1)
-    item = Item(folder, 10, None, 100, "video", "a.mp4", 111)
+    item = Item(folder, 10, None, 100, "video", "a.mp4", 111, message_day="20261216", media_suffix=".mp4")
     manifest = Manifest(70, (item,), 0, (folder,), 1)
     result = miaomiao_batch.BatchResult(manifest, (manifest,), owner.id, 123, 5, (folder,), ("赞助",), "hash")
     monkeypatch.setattr(miaomiao_bot, "list_folders", AsyncMock(return_value=Catalog(70, (folder,))))
 
-    async def check(client, settings, ticket, *, cancelled, interrupted, **kwargs):
+    async def check(batch, queue, client, settings, *, cancelled, interrupted, **kwargs):
         assert not interrupted() and not cancelled()
-        job = app._manual_jobs[app._miaomiao_button]
+        job = app._queued_active[batch.key]
         job.stop.set()
         assert cancelled() and not interrupted()
         runtime._manual_drain_requested = True
@@ -433,9 +457,11 @@ def test_transfer_graceful_runtime_drain_is_distinct_from_interrupt(tmp_path, mo
         runtime._manual_drain_requested = True
         job.interrupted.set()
         assert interrupted()
-        return "confirmed"
+        return miaomiao_queue.DownloadReport(0, 0, 0, 1)
 
-    monkeypatch.setattr(miaomiao_queue, "download_confirmed", check)
+    monkeypatch.setattr("tgdl.manual_queue_ui.data_dir", lambda: tmp_path)
+    runner = AsyncMock(side_effect=check)
+    app._register_download_source(miaomiao_queue.SOURCE_KEY, runner)
 
     async def scenario():
         future = app._submit_miaomiao_trial(owner.id, "folders", **options(
@@ -447,6 +473,10 @@ def test_transfer_graceful_runtime_drain_is_distinct_from_interrupt(tmp_path, mo
                                  ticket=req.ticket(result, (item,)), cancel=threading.Event(), status=Mock())
         await app.loop.drain()
         pump()
-        assert submitted.result() == "confirmed"
+        batch = submitted.result()
+        await app.loop.drain()
+        pump()
+        assert runner.await_count == 1 and not app._manual_jobs
+        assert app._manual_queue.get(batch.key, owner.id) == batch
 
     asyncio.run(scenario())

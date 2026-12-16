@@ -36,6 +36,10 @@ class CacheBusy(TGDLInputError):
     """A best-effort caller cannot wait ahead of existing media transfers."""
 
 
+class CacheProbeBusy(CacheBusy):
+    """Capacity has not yet been measured; this is not an out-of-space result."""
+
+
 class CacheVolumeUnknown(OSError):
     """Windows could not identify the volume of a configured local SSD cache."""
 
@@ -88,7 +92,7 @@ class _CacheBudget:
         scan_root = temporary_root(directory)
         async with self._condition:
             if not wait and self._waiters:
-                raise CacheBusy("SSD 缓存正在排队，请稍后重新确认下载。")
+                raise CacheProbeBusy("SSD 缓存正在排队，请稍后重新确认下载。")
             if scan_root not in self._scan_roots:
                 self._scan_roots.add(scan_root)
                 self._revision += 1
@@ -111,7 +115,7 @@ class _CacheBudget:
                     # total mid-scan; never grant capacity from a stale exclusion.
                     if revision != self._revision:
                         if not wait:
-                            raise CacheBusy("SSD 缓存占用发生变化，请稍后重新确认下载。")
+                            raise CacheProbeBusy("SSD 缓存占用发生变化，请稍后重新确认下载。")
                         continue
                     if (
                         self._waiters[0] is ticket

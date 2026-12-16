@@ -190,7 +190,10 @@ def test_single_folder_trial_26_then_35_ignores_ad_albums_and_stops_at_terminal(
     assert result.completed == (FOLDER,) and result.received == 35
     assert result.filtered == 4 and result.filtered_groups == 2
     assert [item.message_id for item in result.items] == [m.id for m in first + last]
-    assert result.items[0] == engine.Item(FOLDER, 12, None, 10, "video", "sample-12.mp4", 12)
+    assert result.items[0] == engine.Item(
+        FOLDER, 12, None, 10, "video", "sample-12.mp4", 12,
+        message_day=first[0].date.strftime("%Y%m%d"), media_suffix=".mp4",
+    )
     assert sum(item.size for item in result.items) == 310
     assert status[-2:] == ["Bot 已发送：26/35 条", "Bot 已发送：35/35 条"]
     assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1"), (11, b"show-data"),
