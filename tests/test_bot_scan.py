@@ -12,7 +12,7 @@ from telethon.client import users
 from telethon.sessions import MemorySession
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
-from tgdl import miaomiao_bot as engine
+from tgdl import bot_scan as engine
 from tgdl.client import DiagnosticTelegramClient
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -141,7 +141,7 @@ class ContentNoticeClient(Client):
 
 
 def scan(client, *, folder=FOLDER, **kwargs):
-    return asyncio.run(engine.scan_folders(client, HANDLE, (folder,), plugin=DEMO, expected_bot_id=BOT, **kwargs))
+    return asyncio.run(engine.scan_folders(client, HANDLE, (folder,), rules=DEMO, **kwargs))
 
 
 def single_batch(count, *messages, end_id=52):
@@ -152,7 +152,7 @@ def single_batch(count, *messages, end_id=52):
 
 
 def catalog(client):
-    return asyncio.run(engine.list_folders(client, HANDLE, plugin=DEMO))
+    return asyncio.run(engine.list_folders(client, HANDLE, rules=DEMO))
 
 
 def test_catalog_handles_edits_and_new_pages_without_opening_any_of_44_folders():
@@ -206,10 +206,10 @@ def test_second_page_selection_edited_batch_panels_and_custom_filter():
     chosen = engine.Folder(2, "示例 (A)", 6, 2)
     c = Client([page(total=2, pages=2, rows=[(1, "其他", 5)])],
                [page(11, 2, 2, 2, [(2, chosen.name, 6)])], [detail(count=6)],
-               [video(12, group=7), photo(13, "赞助"), partial(11, 2, 6)],
+               [video(12, group=7), photo(13, "说明"), partial(11, 2, 6)],
                [video(14, "Promo", group=7), video(15, "promo"), video(16, media_id=12),
                 video(17, media_id=12), terminal(11, 6, start=3)])
-    result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), (" pROMo ",), plugin=DEMO, expected_bot_id=BOT))
+    result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), (" pROMo ",), rules=DEMO))
     assert [i.message_id for i in result.items] == [13, 16]
     assert result.items[0].size == 100 and result.items[0].kind == "photo"
     assert result.filtered == 3 and result.filtered_groups == 2
@@ -231,7 +231,7 @@ def test_unreadable_size_is_unknown_protected_or_ephemeral_media_not_preserved()
 def test_handle_must_be_explicit(bad_handle):
     c = Client()
     with pytest.raises(engine.BotError):
-        asyncio.run(engine.list_folders(c, bad_handle, plugin=DEMO))
+        asyncio.run(engine.list_folders(c, bad_handle, rules=DEMO))
     assert not c.actions
 
 
@@ -251,7 +251,7 @@ def test_wrong_bot_or_changed_identity_never_receives_a_command(changes):
 def test_rejects_empty_or_multiple_selection_before_any_operation(selection):
     c = Client()
     with pytest.raises(engine.BotError):
-        asyncio.run(engine.scan_folders(c, HANDLE, selection, plugin=DEMO, expected_bot_id=BOT))
+        asyncio.run(engine.scan_folders(c, HANDLE, selection, rules=DEMO))
     assert not c.actions
 
 
@@ -288,11 +288,8 @@ def test_duplicate_labels_and_intervening_menu_changes_stop_before_click():
     assert c.actions == ["/start"]
 
 
-@pytest.mark.parametrize("result", [tl.messages.BotCallbackAnswer(0, alert=True, message="请选择是否继续"),
-                                    tl.messages.BotCallbackAnswer(0, has_url=True),
-                                    tl.messages.BotCallbackAnswer(0, alert=True, message="请支付银币"),
+@pytest.mark.parametrize("result", [tl.messages.BotCallbackAnswer(0, has_url=True),
                                     tl.messages.BotCallbackAnswer(0, url="https://example.invalid"),
-                                    tl.messages.BotCallbackAnswer(0, message="请先验证"),
                                     RuntimeError("private details"), asyncio.TimeoutError()])
 def test_uncertain_callback_result_never_reclicked_and_errors_are_redacted(result):
     c = Client([page()])
@@ -330,7 +327,7 @@ def test_telethon_timeout_never_resubmits_trial_callback_but_other_calls_still_r
         client.get_messages = chat.get_messages
         client._sender = sender = Sender()
         retries = client._request_retries
-        trial = engine._Trial(client, chat.user, None, None, plugin=DEMO)
+        trial = engine._Trial(client, chat.user, None, None, rules=DEMO)
         trial.high = 11
         with pytest.raises(engine.BotError, match="未重复点击"):
             await trial.click(chat.welcome, "资料目录", expected_titles=("资料目录",))
@@ -368,9 +365,9 @@ def test_flood_waits_survive_and_cancellation_during_cached_wait_stops_send(monk
         key = GetBotCallbackAnswerRequest.CONSTRUCTOR_ID
         if cached:
             client._flood_waited_requests[key] = time.time() + 10
-        trial = engine._Trial(client, chat.user, None, lambda: cached and bool(waits), plugin=DEMO)
+        trial = engine._Trial(client, chat.user, None, lambda: cached and bool(waits), rules=DEMO)
         trial.high = 11
-        with pytest.raises(engine.BotError, match="已停止 Bot 试跑" if cached else "未重复点击"):
+        with pytest.raises(engine.BotError, match="已停止" if cached else "未重复点击"):
             await trial.click(chat.welcome, "资料目录", expected_titles=("资料目录",))
         assert len(waits) == 1 and 3 < waits[0] <= 10
         assert len(submissions) == (0 if cached else 1)
@@ -402,22 +399,6 @@ def test_catalog_status_does_not_substitute_for_fresh_valid_folder_list():
     assert c.actions == ["/start", (11, b"list-A")]
 
 
-@pytest.mark.parametrize("flags", [{}, {"alert": True}, {"native_ui": True}])
-def test_opening_folder_stops_on_unknown_notice_regardless_of_presentation(flags):
-    class FolderAlertClient(Client):
-        async def __call__(self, request):
-            self.answer = (tl.messages.BotCallbackAnswer(0)
-                           if request.data == b"list-A"
-                           else tl.messages.BotCallbackAnswer(0, message="请人工处理", **flags))
-            return await super().__call__(request)
-
-    c = FolderAlertClient([page()], [detail()])
-    with pytest.raises(engine.BotError, match="打开文件夹.*需要核对") as error:
-        scan(c)
-    assert "请人工处理" not in str(error.value)
-    assert c.actions == ["/start", (11, b"list-A"), (11, b"choice-1-1")]
-
-
 @pytest.mark.parametrize("two_batches", [False, True])
 def test_status_flags_are_supported_when_each_trial_panel_is_valid(two_batches):
     count = 35 if two_batches else 13
@@ -433,7 +414,7 @@ def test_status_flags_are_supported_when_each_trial_panel_is_valid(two_batches):
                       terminal(25, count)])
     c = Client(*steps)
     c.answer = tl.messages.BotCallbackAnswer(0, native_ui=True, alert=True)
-    result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), plugin=DEMO, expected_bot_id=BOT))
+    result = asyncio.run(engine.scan_folders(c, HANDLE, (chosen,), rules=DEMO))
     assert result.completed == (chosen,) and result.received == count
     assert len(result.items) == count
     expected = [b"list-A", b"choice-1-2", b"show-data"] + ([b"next-data"] if two_batches else [])
@@ -485,7 +466,7 @@ def test_passive_sponsor_uses_verified_batch_not_weak_caption_words(body, media)
     first = [video(i) for i in range(12, 37)]
     last = [video(i) for i in range(41, 50)]
     c = Client([page()], [detail()], [*first, ad, partial()], [*last, terminal()])
-    result = scan(c, keywords=("无关词",))
+    result = scan(c)  # The rules file's own ad keywords.
     assert result.completed == (FOLDER,) and result.received == 35
     assert result.filtered == result.filtered_groups == 1
     assert [item.message_id for item in result.items] == [m.id for m in first + last]
@@ -510,41 +491,15 @@ def test_passive_sponsor_cannot_make_up_for_missing_batch_evidence(panel, count,
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
 
 
-@pytest.mark.parametrize("condition, diagnosis", [
-    ("支付 5 银币解锁", "支付"), ("先加群才能继续", "人工操作"),
-    ("请验证身份", "验证"), ("请授权后继续", "授权"),
-    ("解锁：5", "人工操作"), ("请先解锁才能领取", "人工操作"),
-    ("Purchase access to proceed", "人工操作"), ("本批内容需扫码", "人工操作"),
-    ("不是不需要付费", "付费"),
-    ("须点击下方链接进群解锁本目录", "人工操作"),
-    ("点击下方链接进群解锁完整版内容以继续当前目录", "人工操作"),
-    ("点击下方链接进群解锁本文件夹", "人工操作"),
-    ("点击以下链接加入群组解锁专题后，才可获取余下文件", "人工操作"),
-])
-def test_explicit_sponsor_gate_stops_even_with_complete_batch(condition, diagnosis):
-    ad = photo(37, sponsor_caption("展览预告，解锁更多花絮。\n" + condition))
-    c = Client([page()], [detail()], [*[video(i) for i in range(12, 37)], ad, partial()])
-    with pytest.raises(engine.BotError, match="已停止") as stop:
-        scan(c, keywords=("赞助", "解锁", "加群", "验证", "授权"))
-    assert diagnosis in (stop.value.word, stop.value.category)
-    assert stop.value.message_id == 37 and condition not in str(stop.value)
-    assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
-
-
 @pytest.mark.parametrize("guard", [
-    "plain-text", "ordinary-caption", "url-button", "callback", "invoice", "paid-media",
-    "paid-message-stars", "paid-suggested-stars", "paid-suggested-ton", "forwarded", "verification-toast",
+    "plain-text", "callback", "invoice", "paid-media",
+    "paid-message-stars", "paid-suggested-stars", "paid-suggested-ton",
 ])
-def test_sponsor_weak_word_exception_requires_ordinary_media_and_no_interaction(guard):
+def test_sponsor_media_still_needs_counted_media_and_no_callback_or_payment(guard):
     text = sponsor_caption("活动预告：解锁更多花絮。")
     ad = photo(37, text)
     if guard == "plain-text":
-        ad = msg(37, text)
-    elif guard == "ordinary-caption":
-        ad = photo(37, "推广报告：解锁更多花絮。")
-    elif guard == "url-button":
-        ad.reply_markup = msg(99, "", tl.KeyboardInlineButton(
-            "请先加群再继续", tl.InlineButtonTypeUrl("https://example.invalid/"))).reply_markup
+        ad = msg(37, text)  # Not a file: the Bot's count no longer reconciles.
     elif guard == "callback":
         ad.reply_markup = msg(99, "", button("活动入口", b"do-not-click")).reply_markup
     elif guard == "invoice":
@@ -557,11 +512,7 @@ def test_sponsor_weak_word_exception_requires_ordinary_media_and_no_interaction(
         ad.paid_suggested_post_stars = True
     elif guard == "paid-suggested-ton":
         ad.paid_suggested_post_ton = True
-    elif guard == "forwarded":
-        ad.fwd_from = tl.MessageFwdHeader(NOW)
-    steps = ([page()], [detail()], [*[video(i) for i in range(12, 37)], ad, partial()])
-    c = (ContentNoticeClient(*steps, answer=tl.messages.BotCallbackAnswer(0, message="请验证"))
-         if guard == "verification-toast" else Client(*steps))
+    c = Client([page()], [detail()], [*[video(i) for i in range(12, 37)], ad, partial()])
     with pytest.raises(engine.BotError, match="已停止"):
         scan(c, keywords=("赞助", "推广", "解锁"))
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
@@ -573,7 +524,7 @@ def test_late_sponsor_caption_filters_whole_album_but_preserves_reported_media_c
     tail = photo(41, sponsor_caption("摄影专题预告：解锁更多花絮。"), group=200)
     last = [video(i) for i in range(42, 50)]
     c = Client([page()], [detail()], [*first, head, partial()], [tail, *last, terminal()])
-    result = scan(c, keywords=("无关词",))
+    result = scan(c)
     assert result.completed == (FOLDER,) and result.received == 35
     assert result.filtered == 2 and result.filtered_groups == 1
     assert [item.message_id for item in result.items] == [m.id for m in first + last]
@@ -613,25 +564,12 @@ def test_both_short_and_excess_media_including_sponsor_block_next(n, ad_count):
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
 
 
-@pytest.mark.parametrize("text, group", [
-    ("请先验证身份，才能继续", 7), ("支付 5 银币", None), ("需付 5 元", 9),
-    ("请输入口令", None), ("请完成安全检查", 10), ("赞助：请先授权！", None),
-    ("请先验证，才能继续（赞助）", 12),
-])
-def test_interactive_caption_on_media_or_album_is_not_content_even_if_marked_as_ad(text, group):
-    c = Client([page()], [detail()], [photo(12, text, group=group), photo(13, group=group),
-                                      *[video(i) for i in range(14, 38)], partial()])
-    with pytest.raises(engine.BotError, match="人工操作"):
+def test_ad_keyword_does_not_hide_a_callback_button():
+    extra = msg(38, "赞助", button("确认", b"unexpected"))
+    c = Client([page()], [detail()], [*[video(i) for i in range(12, 38)], extra, partial()])
+    with pytest.raises(engine.BotError, match="多个菜单"):
         scan(c)
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
-
-
-def test_ad_keyword_does_not_hide_a_callback_or_authorization_request():
-    for extra in [msg(38, "赞助", button("确认", b"unexpected")), msg(38, "请先授权！")]:
-        c = Client([page()], [detail()], [*[video(i) for i in range(12, 38)], extra, partial()])
-        with pytest.raises(engine.BotError, match="交互按钮|人工操作"):
-            scan(c)
-        assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
 
 
 @pytest.mark.parametrize("span", ["1-12/13", "2-13/13", "1-13/14"])
@@ -664,7 +602,7 @@ def test_descriptive_album_captions_are_not_a_request_for_action():
     (tl.messages.BotCallbackAnswer(0, alert=True, message="本组内容已送达"), 11),
     (tl.messages.BotCallbackAnswer(0, native_ui=True, message="正在处理本组内容，请稍候"), 27),
 ])
-def test_unfamiliar_view_notice_can_finish_from_fresh_terminal_and_13_items(answer, end_id):
+def test_view_toast_text_is_ignored_and_fresh_terminal_finishes_13_items(answer, end_id):
     c, folder = page_two_trial(answer, *thirteen_items()[:11], photo(25, group=12),
                                photo(26, "赞助", group=12), terminal(end_id, 13))
     status = []
@@ -672,28 +610,18 @@ def test_unfamiliar_view_notice_can_finish_from_fresh_terminal_and_13_items(answ
     assert manifest.received == 13 and manifest.completed == (folder,)
     assert [i.kind for i in manifest.items] == ["photo"] * 9 + ["video"] * 2
     assert manifest.filtered == 2 and manifest.filtered_groups == 1
-    assert any("核对本批" in line for line in status)
     assert all(answer.message not in line for line in status)
     assert c.actions == ["/start", (11, b"list-A"), (11, b"page-2"), (11, b"choice-2-2"),
                          (11, b"show-data")]
 
 
 @pytest.mark.parametrize("answer", [
-    tl.messages.BotCallbackAnswer(0, message="请人工处理，是否继续？"),
-    tl.messages.BotCallbackAnswer(0, message="请支付银币"),
-    tl.messages.BotCallbackAnswer(0, message="请输入口令"),
-    tl.messages.BotCallbackAnswer(0, message="请完成安全检查"),
-    tl.messages.BotCallbackAnswer(0, message="需付 5 元"),
-    tl.messages.BotCallbackAnswer(0, native_ui=True, message="请先验证"),
-    tl.messages.BotCallbackAnswer(0, alert=True, message="领取失败，请重试"),
-    tl.messages.BotCallbackAnswer(0, message="https://example.invalid/private"),
-    tl.messages.BotCallbackAnswer(0, message="服务异常"),
     tl.messages.BotCallbackAnswer(0, has_url=True),
     tl.messages.BotCallbackAnswer(0, url="https://example.invalid/private"),
 ])
-def test_actionable_view_notice_is_not_overridden_even_by_apparent_success(answer):
+def test_link_in_view_answer_stops_even_with_apparent_success(answer):
     c, folder = page_two_trial(answer, *thirteen_items(), terminal(25, 13))
-    with pytest.raises(engine.BotError, match="需要核对|付费|链接") as error:
+    with pytest.raises(engine.BotError, match="链接") as error:
         scan(c, folder=folder)
     assert "private" not in str(error.value)
     assert len(c.actions) == 5 and c.actions[-1] == (11, b"show-data")
@@ -701,7 +629,6 @@ def test_actionable_view_notice_is_not_overridden_even_by_apparent_success(answe
 
 @pytest.mark.parametrize("content", [
     [*thirteen_items(), terminal(25, 14)],
-    [*thirteen_items(), msg(25, "✅ 资料投递完毕\n共投递 13 件\n请人工确认")],
     [*thirteen_items(), msg(25, "其他菜单", button("下一组", b"never"))],
     [*thirteen_items(), terminal(25, 13), video(26)],
     [*thirteen_items()[:-1], msg(24, "赞助"), terminal(25, 13)],
@@ -709,14 +636,14 @@ def test_actionable_view_notice_is_not_overridden_even_by_apparent_success(answe
     [*thirteen_items()[:-1], video(24, out=True), terminal(25, 13)],
     [*thirteen_items()[:-1], video(24, from_id=tl.PeerUser(BOT + 1)), terminal(25, 13)],
 ])
-def test_unfamiliar_notice_cannot_substitute_for_trustworthy_current_content(content):
+def test_toast_cannot_substitute_for_trustworthy_current_content(content):
     c, folder = page_two_trial(tl.messages.BotCallbackAnswer(0, message="推送中"), *content)
     with pytest.raises(engine.BotError):
         scan(c, folder=folder)
     assert len(c.actions) == 5 and c.actions[-1] == (11, b"show-data")
 
 
-def test_unfamiliar_notice_cannot_reuse_old_completion_or_authorize_another_click(monkeypatch):
+def test_toast_cannot_reuse_an_old_completion(monkeypatch):
     monkeypatch.setattr(engine, "_REPLY_TIMEOUT", 0.05)
     answer = tl.messages.BotCallbackAnswer(0, message="推送中")
     c, folder = page_two_trial(answer, *thirteen_items())
@@ -724,12 +651,6 @@ def test_unfamiliar_notice_cannot_reuse_old_completion_or_authorize_another_clic
     with pytest.raises(engine.BotError, match="超时"):
         scan(c, folder=folder)
     assert c.actions.count((11, b"show-data")) == 1
-
-    first = [*[video(i) for i in range(12, 38)], partial()]
-    c = ContentNoticeClient([page()], [detail()], first, answer=answer)
-    with pytest.raises(engine.BotError, match="未点击下一组"):
-        scan(c)
-    assert c.actions[-1] == (11, b"show-data")
 
 
 def test_unfamiliar_notice_on_last_batch_can_only_confirm_new_content():
@@ -742,7 +663,6 @@ def test_unfamiliar_notice_on_last_batch_can_only_confirm_new_content():
 
 
 @pytest.mark.parametrize("answer", [
-    tl.messages.BotCallbackAnswer(0, alert=True, message="请支付银币"),
     tl.messages.BotCallbackAnswer(0, native_ui=True, has_url=True),
     tl.messages.BotCallbackAnswer(0, native_ui=True, url="https://example.invalid"),
 ])
@@ -770,8 +690,8 @@ def test_wrong_menu_or_manual_private_chat_action_is_not_accepted():
         assert c.actions == ["/start"]
 
 
-@pytest.mark.parametrize("detail_page", [detail(count=36), detail(name="其他"), detail(suffix="请支付银币")])
-def test_mismatched_or_paid_detail_does_not_request_contents(detail_page):
+@pytest.mark.parametrize("detail_page", [detail(count=36), detail(name="其他")])
+def test_mismatched_detail_does_not_request_contents(detail_page):
     c = Client([page()], [detail_page])
     with pytest.raises(engine.BotError):
         scan(c)
@@ -825,13 +745,11 @@ def test_extra_first_batch_text_cannot_hide_a_missing_last_batch_message():
     assert c.actions.count((40, b"next-data")) == 1
 
 
-@pytest.mark.parametrize("interactive", [True, False])
-def test_standalone_challenge_caption_or_interactive_attachment_blocks_next_batch(interactive):
-    challenge = photo(12, "请先验证，再点击下一组" if not interactive else "请选择")
-    if interactive:
-        challenge.reply_markup = msg(99, "", button("继续", b"unexpected")).reply_markup
+def test_attachment_with_a_callback_button_blocks_next_batch():
+    challenge = photo(12, "请选择")
+    challenge.reply_markup = msg(99, "", button("继续", b"unexpected")).reply_markup
     c = Client([page()], [detail()], [challenge, *[video(i) for i in range(13, 38)], partial()])
-    with pytest.raises(engine.BotError, match="验证|交互附件"):
+    with pytest.raises(engine.BotError, match="操作按钮"):
         scan(c)
     assert c.actions[-1] == (11, b"show-data") and len(c.actions) == 4
 
@@ -880,3 +798,45 @@ def test_contradictory_terminal_does_not_advance_or_report_completion():
     with pytest.raises(engine.BotError, match="下一组"):
         scan(c)
     assert len(c.actions) == 4
+
+
+def link(text, url="https://example.invalid/sponsor"):
+    return tl.KeyboardInlineButton(text, tl.InlineButtonTypeUrl(url))
+
+
+@pytest.mark.parametrize("caption", [
+    "解锁新姿势，先看这组", "继续更新中，欢迎订阅频道", "全套请购买", "请先验证身份，才能继续",
+    "支付 5 银币解锁", "Purchase access to proceed",
+])
+def test_caption_words_never_stop_a_scan(caption):
+    c, folder = single_batch(2, video(12, caption), photo(13, caption, group=4))
+    result = scan(c, folder=folder, keywords=("无关词",))
+    assert [item.message_id for item in result.items] == [12, 13]
+    assert len(c.actions) == 4
+
+
+def test_menu_and_toast_words_never_stop_a_scan():
+    welcome_text = "🤖 示例资料库\n请先验证身份，支付 5 银币解锁会员\n📊 示例摘要"
+    c = Client([page()], [detail(suffix="请支付银币")], [*[video(i) for i in range(12, 38)], partial()],
+               [*[photo(i) for i in range(41, 50)], terminal()])
+    c.welcome = msg(11, welcome_text, *c.welcome.reply_markup.rows[0].buttons)
+    c.answer = tl.messages.BotCallbackAnswer(0, alert=True, message="请先验证，否则无法继续")
+    assert len(scan(c).items) == 35
+
+
+def test_link_only_messages_are_ads_not_menus_and_never_opened():
+    text_ad = msg(13, "今日推荐", link("去看看"), link("加入频道"))
+    media_ad = photo(14, "精选合集")
+    media_ad.reply_markup = msg(99, "", link("详情")).reply_markup
+    c, folder = single_batch(2, video(12), text_ad, media_ad)
+    result = scan(c, folder=folder, keywords=("无关词",))
+    assert [item.message_id for item in result.items] == [12]
+    assert result.filtered == 1 and result.filtered_groups == 2
+    assert len(c.actions) == 4
+
+
+def test_link_only_message_during_catalog_is_ignored():
+    first = page(total=2, pages=2)
+    c = Client([first, msg(12, "频道推荐", link("加入"))], [page(11, 2, 2, 2, [(2, "另一个目录", 2)])])
+    assert [f.number for f in catalog(c).folders] == [1, 2]
+

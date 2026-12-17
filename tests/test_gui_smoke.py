@@ -152,82 +152,81 @@ def _settle(root, seconds=0.8):
         time.sleep(0.05)
 
 
-def test_main_window_bot_tab_reuses_theme_and_opens_plugin_settings(monkeypatch, tmp_path, tk_window):
+def test_main_window_bot_tab_imports_rules_and_follows_the_account(monkeypatch, tmp_path, tk_window):
     from tkinter import scrolledtext, ttk
 
-    from tgdl import bot_plugin_ui, manual_queue_ui, ui_theme
+    from tests.bot_fixtures import DEMO
+    from tgdl import bot_page, bot_session, manual_queue_ui, ui_theme
+    from tgdl.bot_state import BotState
+    from tgdl.bot_scan import Catalog, Folder
 
     tk, root = tk_window
-    root.geometry("1100x900")
+    root.geometry("1180x860")
     callback_errors = []
     root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
-    monkeypatch.setattr(gui, "data_dir", lambda: tmp_path)
-    monkeypatch.setattr(manual_queue_ui, "data_dir", lambda: tmp_path)
+    for module in (gui, manual_queue_ui, bot_page, bot_session):
+        monkeypatch.setattr(module, "data_dir", lambda: tmp_path)
     account = ["default"]
 
     def prepare_app(app):
         app._closing = False
         app._selected_view_account = lambda: account[0]
         app._manual_account_blocked = lambda _account: False
-        app._submit_miaomiao_trial = lambda *args, **kwargs: pytest.fail("unexpected Bot request")
 
-    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch,
-                                   prepare_app=prepare_app)
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch, prepare_app=prepare_app)
     theme = app._ui
     previous_tab = app.feature_tabs.select()
-    assert previous_tab != str(app._bot_page)
-
-    opened = []
-
-    def show_without_modal_wait(settings):
-        # Only avoid the blocking modal loop. Create and map the real settings
-        # window through the actual button callback.
-        window = settings.window
-        try:
-            window.deiconify()
-            root.update()
-            descendants = list(window.winfo_children())
-            for widget in descendants:
-                descendants.extend(widget.winfo_children())
-            import_button = next((widget for widget in descendants
-                                  if isinstance(widget, ttk.Button)
-                                  and widget.cget("text") == "导入插件"), None)
-            opened.append((window.title(), bool(window.winfo_viewable()),
-                           bool(import_button and import_button.winfo_viewable()),
-                           ui_theme.ensure_theme(window) is theme))
-        finally:
-            window.destroy()
-
-    monkeypatch.setattr(bot_plugin_ui.PluginDialog, "show", show_without_modal_wait)
+    assert previous_tab != str(app._bot_page) and getattr(app, "_bot_view", None) is None  # Built on first visit.
 
     def enter_bot():
+        app.feature_tabs.select(previous_tab)
+        root.update()
         app.feature_tabs.select(app._bot_page)
         root.update()
         assert not callback_errors, [str(error) for error in callback_errors]
-        dialog = app._miaomiao_dialog
-        assert dialog.window.winfo_viewable()
-        assert dialog._plugin_button.cget("text") == "插件设置"
-        assert dialog._plugin_button.winfo_viewable()
-        assert ui_theme.theme_of(dialog.window) is theme
-        dialog._plugin_button.invoke()
-        assert not callback_errors, [str(error) for error in callback_errors]
-        assert opened[-1] == ("Bot 插件设置", True, True, True)
-        return dialog
+        return app._bot_view
 
-    first = enter_bot()
-    app.feature_tabs.select(previous_tab)
+    view = enter_bot()
+    assert view.winfo_viewable() and ui_theme.theme_of(view) is theme
+    assert view.empty_title.cget("text") == "先导入 Bot 规则文件" and view.empty_primary.winfo_viewable()
+    source = tmp_path / "picked.json"
+    source.write_bytes(DEMO.raw)
+    monkeypatch.setattr(bot_page.filedialog, "askopenfilename", lambda **_: str(source))
+    monkeypatch.setattr(bot_page.messagebox, "askyesno", lambda *_, **__: True)
+    view.empty_primary.invoke()
     root.update()
-    assert not first.window.winfo_viewable()
-    assert enter_bot() is first
+    assert not callback_errors, [str(error) for error in callback_errors]
+    assert view.title.cget("text") == "示例" and view.empty_primary.cget("text") == "读取目录"
+    assert (tmp_path / "bots/777.json").read_bytes() == DEMO.raw
 
-    # A different local account causes the real tab callback to build the
-    # embedded controls again, still using the original Tk interpreter.
+    # A saved folder list shows at once, without contacting the Bot.
+    BotState(tmp_path, "default", 777).save_catalog(
+        321, Catalog(777, (Folder(1, "城市夜景", 2, 1), Folder(2, "海边旅行", 3, 1))), "2026-12-17 14:02")
     app.feature_tabs.select(previous_tab)
+    _settle(root, 0.3)
+    shared = app.main_split.sashpos(0)
+    app.feature_tabs.select(app._bot_page)
+    view.reload()
+    _settle(root, 0.3)
+    assert view.main.winfo_viewable() and view.folders.get_children() == ("城市夜景", "海边旅行")
+    assert app.main_split.sashpos(0) >= shared  # Tables may ask for more room, never less.
+    assert view.folders.item("城市夜景", "values")[1] == "未扫描"
+    view._tick_folders(True)
     root.update()
+    assert view.secondary.cget("text") == "扫描 2 个" and str(view.primary.cget("state")) == "disabled"
+    assert "Bot\\示例\\<文件夹名>\\" in view.path_hint.cget("text")
+
+    view.settings_button.invoke()
+    root.update()
+    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "Bot 设置")
+    assert dialog.winfo_viewable() and ui_theme.theme_of(dialog) is theme
+    dialog.destroy()
+    root.update()
+
+    assert enter_bot() is view  # The same page; only the account it follows can change.
     account[0] = "aabbccddeeff0011"
-    assert enter_bot() is not first
-    assert not first.window.winfo_exists()
-    assert len(opened) == 3
+    assert enter_bot() is view and view.account == "aabbccddeeff0011"
+    assert view.empty_title.cget("text") == "读取 Bot 目录" and not view.checked
 
 
 @pytest.mark.parametrize("scale", [1.0, 1.5], ids=["100-percent", "150-percent"])

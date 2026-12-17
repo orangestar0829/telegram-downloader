@@ -1,24 +1,20 @@
 """Archive support for the Bot: metadata and synthetic transfers only."""
-from contextlib import closing
-import json
-import sqlite3
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from tests.bot_fixtures import DEMO
 from telethon import types as tl
 
-from tests.test_miaomiao_batch import Chat, FIRST, OTHER, SECOND, restore, run
-from tests.test_miaomiao_bot import (
+from tests.test_bot_session import Chat, OTHER, SECOND, scan as scan_into_state
+from tests.test_bot_scan import (
     BOT, FOLDER, NOW, Client, detail, msg, page, partial, scan, single_batch, terminal, video,
 )
-from tests.test_miaomiao_queue import Session
-from tgdl import miaomiao_batch as traversal, miaomiao_bot as engine, miaomiao_queue as queue, temp_cleanup
+from tests.test_bot_queue import Session
+from tgdl import bot_session, bot_scan as engine, bot_queue as queue, temp_cleanup
+from tgdl.bot_state import BotState
 from tgdl.downloader import classify_message
-from tgdl.miaomiao_ui import MiaomiaoDialog, _confirmation
+from tgdl.bot_page import BotPage, size_text
 
 
 @pytest.fixture(autouse=True)
@@ -82,14 +78,11 @@ def test_out_of_window_and_non_file_content_never_make_up_batch_count():
         scan(chat, folder=folder)
 
 
-@pytest.mark.parametrize("gate", ["paid", "verify"])
-def test_count_only_reference_does_not_override_hard_stop(gate):
-    file = archive(13, "请先验证身份" if gate == "verify" else "",
-                   name="notes.pdf", mime="application/pdf")
-    if gate == "paid":
-        file.paid_message_stars = 3
+def test_count_only_reference_does_not_override_payment_stop():
+    file = archive(13, "请先验证身份", name="notes.pdf", mime="application/pdf")
+    file.paid_message_stars = 3
     chat, folder = single_batch(2, video(12), file)
-    with pytest.raises(engine.BotError, match="验证|付费"):
+    with pytest.raises(engine.BotError, match="付费"):
         scan(chat, folder=folder)
     assert len(chat.actions) == 4
 
@@ -130,41 +123,27 @@ def test_late_unsupported_album_member_only_counts_and_never_enters_queue():
     assert chat.actions[-1] == (40, b"next-data")
 
 
-def test_legacy_prefix_retained_then_archive_resumes_and_restores_with_suffix(tmp_path):
-    cancelled = Event()
-    run(Chat(FIRST), tmp_path, cancelled=cancelled.is_set, on_checkpoint=lambda _: cancelled.set())
-    dbpath, = tmp_path.glob("traversal-*.sqlite3")
-    with closing(sqlite3.connect(dbpath)) as db, db:
-        scope, stored = db.execute("select scope,body from traversal where position=0").fetchone()
-        legacy = json.loads(stored)
-        assert legacy[0] == 2 and all(len(row) == 7 and isinstance(row[-1], dict) for row in legacy[5])
-        legacy[5] = [row[:6] for row in legacy[5]]  # Actual v2 format before the optional dates.
-        old_row = json.dumps(legacy, separators=(",", ":"))
-        db.execute("update traversal set body=?,digest=? where position=0",
-                   (old_row, traversal._digest([scope, 0, old_row])))
-    old = restore(tmp_path)
-    assert old.manifest.completed == (FIRST,) and all(not i.message_day for i in old.manifest.items)
-    new_chat = Chat(SECOND, start=200)
-    new_chat.script[-1][0] = archive(229, name="fixture-archive-name.zip")
-    result = run(new_chat, tmp_path, completed=old)
-    assert result.manifest.completed == (FIRST, SECOND) and new_chat.starts == 1
-    saved = restore(tmp_path)
-    assert saved.fingerprint == old.fingerprint and saved.manifest.completed == (FIRST, SECOND)
+def test_saved_folder_keeps_archive_suffix_and_never_its_remote_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_session, "data_dir", lambda: tmp_path)
+    chat = Chat(SECOND, start=200)
+    chat.script[-1][0] = archive(229, name="fixture-archive-name.zip")
+    outcome, seen, _, _ = scan_into_state(chat, (SECOND,))
+    assert outcome.finished == 1
+    _, _, _, results = BotState(tmp_path, "default", BOT).load()
+    saved = results["第二页目录"].manifest
     assert [(x.archive_suffix, x.file_name, x.size, x.message_day, x.media_suffix)
-            for x in saved.manifest.items if x.kind == "archive"] == [
+            for x in saved.items if x.kind == "archive"] == [
         (".zip", "", 3 * 2**30 + 123, NOW.strftime("%Y%m%d"), ".zip")]
-    with closing(sqlite3.connect(dbpath)) as db:
-        assert db.execute("select body from traversal where position=0").fetchone() == (old_row,)
-    assert b"fixture-archive-name" not in dbpath.read_bytes()
+    assert b"fixture-archive-name" not in (tmp_path / "accounts/default/bot-state.json").read_bytes()
 
 
-def test_checkpoint_stores_count_only_folder_and_never_offers_its_payload(tmp_path):
+def test_saved_count_only_folder_never_offers_its_payload(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_session, "data_dir", lambda: tmp_path)
     chat = Chat(OTHER)
     chat.script[-1][0] = archive(102, name="notes.pdf", mime="application/pdf", size=0)
-    live = run(chat, tmp_path, selected=(OTHER,))
-    saved = restore(tmp_path, selected=(OTHER,))
-    for result in (live, saved):
-        manifest = result.manifest
+    _, seen, _, _ = scan_into_state(chat, (OTHER,))
+    saved = BotState(tmp_path, "default", BOT).load()[3]["未选目录"].manifest
+    for manifest in (seen[0].manifest, saved):
         assert manifest.completed == (OTHER,) and manifest.received == manifest.count_only == 1
         assert not manifest.items and not manifest.album_members and manifest.filtered == 0
 
@@ -187,7 +166,7 @@ def test_explicit_archive_ticket_native_publish_and_mutation_fences(tmp_path, mo
     bad.append(paid)
     for edited in bad:
         with pytest.raises(engine.BotError):
-            queue._verify(edited, BOT, item, ticket.keywords, DEMO.rules)
+            queue._verify(edited, BOT, item, ticket.keywords)
     assert session.run(ticket) == queue.DownloadReport(1, 0, 0, 0)
     assert session.transfers == [9]
     assert (tmp_path / "output/Bot/777/3-2/archives/archive_9.zip").read_bytes() == b"data"
@@ -200,34 +179,25 @@ def test_large_archive_counts_as_large_for_admission_without_allocating_it(tmp_p
     session = Session(tmp_path)
     item, = session.ticket(archive(9, size=large)).selected_items
     with pytest.raises(engine.BotError, match="可用空间"):
-        queue._destination(tmp_path / "output", BOT, item)
+        queue._destination(tmp_path / "output", ("Bot", str(BOT)), item)
     assert session.transfers == []
 
 
-def test_bulk_media_selection_leaves_unselected_archives_for_explicit_opt_in():
-    dialog = object.__new__(MiaomiaoDialog)
-    dialog.busy = dialog._confirming = False
-    dialog._complete = Mock(return_value=True)
-    dialog._tree = Mock()
+def test_archives_start_unticked_and_only_an_explicit_choice_includes_them():
+    page = object.__new__(BotPage)
+    page._render_items = page._render_footer = Mock()
+    page.excluded, page.included, page.queued, page.downloaded = set(), set(), set(), frozenset()
     items = tuple(engine.item_from_message(FOLDER, m) for m in (video(10), archive(11), archive(12)))
-    dialog._result = SimpleNamespace(manifest=engine.Manifest(BOT, items, 0, (FOLDER,)))
-    dialog._tree.selection.return_value = ()
-    dialog._pick_media(True)
-    dialog._tree.selection_set.assert_called_with(("0",))
-    dialog._tree.selection.return_value = ("2",)
-    dialog._pick_media(True)
-    dialog._tree.selection_set.assert_called_with(("0", "2"))
-    dialog._pick_media(False)
-    dialog._tree.selection_set.assert_called_with(())
-
-
-def test_confirmation_calls_out_explicit_archive_count_and_size(tmp_path):
-    session = Session(tmp_path)
-    ticket = session.ticket(video(8), archive(9), select=[1])
-    folder, = ticket.manifest.completed
-    request = SimpleNamespace(scope=SimpleNamespace(catalog=engine.Catalog(BOT, (folder,))),
-                              selected=(folder,))
-    assert "其中压缩包 1 个，大小 3.00 GiB" in _confirmation(request, ticket, "测试账号")
+    page._visible_items = lambda: (None, items)
+    assert [i.message_id for i in page._selected_items()] == [10]
+    assert page._item_state(items[1]) == (True, False, "需手动勾")
+    page.included.add((items[2].kind, items[2].media_id))
+    assert [i.message_id for i in page._selected_items()] == [10, 12]
+    page._tick_items(False)
+    assert page._selected_items() == ()
+    page._tick_items(True)
+    assert [i.message_id for i in page._selected_items()] == [10, 11, 12]
+    assert size_text(page._selected_items()).endswith("GiB")
 
 
 def test_owned_bot_archive_stage_reclaims_only_after_unlock(tmp_path):

@@ -1,0 +1,215 @@
+"""The Bot page with a real Tk root and synthetic saved state. No Telegram, no user data."""
+from concurrent.futures import Future
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from tests.bot_fixtures import DEMO
+from tests.test_gui_smoke import tk_window  # noqa: F401 - fixture
+from tgdl import bot_page, bot_session
+from tgdl.bot_state import BotState, FolderResult
+from tgdl.bot_store import BotSettings, BotStore
+from tgdl.bot_scan import Catalog, Folder, Item, Manifest
+
+CITY, SEA, PETS = Folder(1, "城市夜景", 3, 1), Folder(2, "海边旅行", 2, 1), Folder(3, "宠物日常", 4, 1)
+CATALOG = Catalog(777, (CITY, SEA, PETS))
+
+
+def item(folder, mid, kind="photo", size=2048, suffix=".jpg", archive=""):
+    return Item(folder, mid, None, size, kind, "", 9000 + mid, "0" * 64, archive, "20261210", suffix or archive)
+
+
+def done(folder, *items, keywords=("赞助", "广告"), filtered=0):
+    return FolderResult(folder, "done", "2026-12-17 14:02", "", Manifest(777, items, filtered, (folder,), folder.count),
+                        tuple(i.message_id for i in items), keywords)
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch, tk_window):
+    tk, root = tk_window
+    root.geometry("1100x620")
+    for module in (bot_page, bot_session):
+        monkeypatch.setattr(module, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr("tgdl.bot_queue.data_dir", lambda: tmp_path)
+    app = SimpleNamespace(settings=SimpleNamespace(download_dir=tmp_path / "dl"), _closing=False,
+                          _interrupt_bot_job=Mock())
+
+    def make(account="default"):
+        page = bot_page.BotPage(root, app, account)
+        page.pack(fill="both", expand=True)
+        root.update()
+        return page
+
+    return SimpleNamespace(tk=tk, root=root, app=app, make=make, path=tmp_path)
+
+
+def saved(tmp, *results, account="default"):
+    BotStore(tmp).install(DEMO)
+    state = BotState(tmp, account, 777)
+    state.save_catalog(321, CATALOG, "2026-12-17 14:02")
+    for result in results:
+        state.save_folder(321, result)
+
+
+def test_empty_states_guide_to_import_then_reading_the_folder_list(setup):
+    page = setup.make()
+    assert page.empty_title.cget("text") == "先导入 Bot 规则文件" and not page.main.winfo_ismapped()
+    assert not page.primary.winfo_ismapped()
+    BotStore(setup.path).install(DEMO)
+    page.reload()
+    setup.root.update()
+    assert page.empty_title.cget("text") == "读取 Bot 目录" and page.empty_primary.cget("text") == "读取目录"
+    assert page.title.cget("text") == "示例" and "@trial_fixture_bot" in page.subtitle.cget("text")
+
+
+def test_saved_folders_show_status_and_attachments_of_ticked_folders(setup):
+    city = (item(CITY, 1), item(CITY, 2, "video", 50 * 2**20, ".mp4"), item(CITY, 3, "archive", 4096, "", ".zip"))
+    saved(setup.path, done(CITY, *city, filtered=1),
+          FolderResult(PETS, "stopped", "2026-12-17 14:05", "第 3 组菜单对不上"))
+    page = setup.make()
+    rows = {key: page.folders.item(key, "values")[1] for key in page.folders.get_children()}
+    assert rows == {"城市夜景": "✓ 3 个附件", "海边旅行": "未扫描", "宠物日常": "⚠ 已停"}
+    assert page.secondary.cget("text") == "扫描" and str(page.secondary.cget("state")) == "disabled"
+    page._tick_folders(True)
+    setup.root.update()
+    assert page.items.get_children() == ("photo:9001", "video:9002", "archive:9003")
+    assert page.items.item("archive:9003", "values")[4] == "需手动勾"
+    assert page.items.item("photo:9001", "values")[2] == "20261210_9001.jpg"
+    assert "过滤广告 1" in page.item_count.cget("text")
+    assert page.primary.cget("text").startswith("下载 2 个 · ")
+    assert page.secondary.cget("text") == "扫描 2 个"
+    assert page.banner.winfo_ismapped() and "宠物日常" in page.banner_text.cget("text")
+    assert "城市夜景已扫描" in page.info.cget("text") and "宠物日常已停" in page.info.cget("text")
+    # Clicking a row toggles it; the main button follows.
+    page.items.update()
+    box = page.items.bbox("photo:9001")
+    page._click_item(SimpleNamespace(y=box[1] + 2))
+    assert page.primary.cget("text").startswith("下载 1 个")
+
+
+def test_downloaded_files_are_hidden_and_never_offered_again(setup, monkeypatch):
+    city = (item(CITY, 1), item(CITY, 2))
+    saved(setup.path, done(CITY, *city))
+    monkeypatch.setattr("tgdl.bot_queue.downloaded_media", lambda *_: frozenset({("photo", 9001)}))
+    page = setup.make()
+    page._tick_folders(True)
+    assert page.items.get_children() == ("photo:9002",) and "隐藏已下载 1" in page.item_count.cget("text")
+    page.hide_done.set(False)
+    page.render()
+    assert page.items.item("photo:9001", "values")[4] == "已下载"
+    assert page.primary.cget("text").startswith("下载 1 个")
+    monkeypatch.setattr("tgdl.bot_queue.downloaded_media", lambda *_: frozenset({("photo", 9001), ("photo", 9002)}))
+    page._refresh_downloaded()
+    page.render()
+    assert page.folders.item("城市夜景", "values")[1] == "已全部下载"
+
+
+def test_changed_keywords_ask_to_refilter_before_any_download(setup, monkeypatch):
+    saved(setup.path, done(CITY, item(CITY, 1), keywords=("旧词",)))
+    page = setup.make()
+    page._tick_folders(True)
+    assert page.primary.cget("text") == "重新过滤 1 个文件夹"
+    calls = []
+    monkeypatch.setattr(bot_session, "refilter", lambda app, ctx, **kw: calls.append((ctx, kw)) or Future())
+    page.primary.invoke()
+    assert calls and calls[0][0].keywords == ("赞助", "广告") and page.busy
+    page.cancel()
+    assert page.job[2].is_set()
+
+
+def test_one_click_download_hands_selected_files_to_the_queue(setup, monkeypatch):
+    saved(setup.path, done(CITY, item(CITY, 1), item(CITY, 2)))
+    page = setup.make()
+    page._tick_folders(True)
+    handed = []
+    monkeypatch.setattr(bot_session, "enqueue", lambda app, ctx, **kw: handed.append((ctx, kw)))
+    page.primary.invoke()
+    (ctx, options), = handed
+    assert ctx.bot_name == "示例" and options["user"] == 321
+    assert [i.message_id for i in options["items"]] == [1, 2]
+    assert page.items.item("photo:9001", "values")[4] == "排队中"
+    assert str(page.primary.cget("state")) == "disabled" and "下载队列" in page.info.cget("text")
+
+
+def test_scan_shows_live_progress_and_saves_each_folder(setup, monkeypatch):
+    saved(setup.path)
+    page = setup.make()
+    page._tick_folders(True)
+    future = Future()
+    launched = {}
+
+    def scan(app, ctx, *, user, catalog, folders, status, cancel, on_folder):
+        launched.update(folders=folders, status=status, on_folder=on_folder)
+        return future
+
+    monkeypatch.setattr(bot_session, "scan", scan)
+    page.secondary.invoke()
+    assert [f.name for f in launched["folders"]] == ["城市夜景", "海边旅行", "宠物日常"]
+    assert page.secondary.cget("text") == "停止" and page.progress.winfo_manager()
+    launched["status"](CITY, "Bot 已发送：2/3 条")
+    page._poll()
+    assert page.folders.item("城市夜景", "values")[1] == "扫描中 2/3"
+    assert page.folders.item("海边旅行", "values")[1] == "排队中"
+    result = done(CITY, item(CITY, 1))
+    BotState(setup.path, "default", 777).save_folder(321, result)
+    launched["on_folder"](result)
+    page._poll()
+    assert page.folders.item("城市夜景", "values")[1] == "✓ 1 个附件"
+    assert page.primary.cget("text").startswith("下载 1 个")  # Finished folders can download meanwhile.
+    future.set_result(bot_session.ScanOutcome(1, SEA, "菜单对不上"))
+    page._poll()
+    assert not page.busy and "「海边旅行」停下了" in page.info.cget("text")
+
+
+def test_switching_account_shows_that_accounts_own_state(setup):
+    saved(setup.path, done(CITY, item(CITY, 1)))
+    page = setup.make()
+    page._tick_folders(True)
+    page.set_account("other")
+    setup.root.update()
+    assert page.account == "other" and not page.checked and page.empty_title.cget("text") == "读取 Bot 目录"
+    page.set_account("default")
+    assert page.folders.get_children() == ("城市夜景", "海边旅行", "宠物日常")
+
+
+def test_settings_dialog_saves_shared_username_keywords_and_display_name(setup):
+    saved(setup.path)
+    page = setup.make()
+    page.open_settings()
+    setup.root.update()
+    dialog = next(w for w in setup.root.winfo_children()
+                  if isinstance(w, setup.tk.Toplevel) and w.title() == "Bot 设置")
+    entries = [w for w in _descendants(dialog) if w.winfo_class() == "TEntry"]
+    values = [entry.get() for entry in entries]
+    assert values == ["@trial_fixture_bot", "赞助, 广告", "示例"]
+    for entry, text in zip(entries, ("@renamed_bot", "推广，赞助", "我的 Bot")):
+        entry.delete(0, "end")
+        entry.insert(0, text)
+    save = next(w for w in _descendants(dialog) if w.winfo_class() == "TButton" and w.cget("text") == "保存")
+    save.invoke()
+    setup.root.update()
+    assert not dialog.winfo_exists()
+    assert BotStore(setup.path).settings(777) == BotSettings("@renamed_bot", ("推广", "赞助"), "我的 Bot")
+    assert page.title.cget("text") == "我的 Bot" and "Bot\\我的 Bot\\<文件夹名>\\" in page.path_hint.cget("text")
+
+
+def _descendants(widget):
+    found = list(widget.winfo_children())
+    for child in list(found):
+        found.extend(_descendants(child))
+    return found
+
+
+def test_failed_handoff_puts_the_files_back_and_says_why(setup, monkeypatch):
+    saved(setup.path, done(CITY, item(CITY, 1)))
+    page = setup.make()
+    page._tick_folders(True)
+    future = Future()
+    monkeypatch.setattr(bot_session, "enqueue", lambda *a, **k: future)
+    page.primary.invoke()
+    assert page.items.item("photo:9001", "values")[4] == "排队中"
+    future.set_exception(bot_session.LoginChanged())
+    page._watch_handoff(future, {("photo", 9001)})
+    assert page.items.item("photo:9001", "values")[4] == "" and "没能加入下载队列" in page.info.cget("text")
+

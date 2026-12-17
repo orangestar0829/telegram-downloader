@@ -267,7 +267,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self._deleting_accounts: dict[str, _AccountDeletion] = {}
         self._account_cleanup_pending: set[str] = set()
         self._removed_account_ids: set[str] = set()
-        self._miaomiao_opening = self._miaomiao_dialog = self._miaomiao_dialog_account = None
+        self._bot_view = None
         self._login_dialog = None
         self._login_account_id = None
         self._default_login_future = None
@@ -707,51 +707,29 @@ class _App(LinkDownloadUI, ManualQueueUI):
 
         automatic_split = True
         layout_pending = False
-        outside_bot_sash = None
-        bot_layout_key = None
-        bot_manual_sash = None
-        dragging_bot_sash = False
 
         def apply_split_layout():
-            nonlocal layout_pending, outside_bot_sash, bot_layout_key
+            nonlocal layout_pending
             layout_pending = False
             if not self.main_split.winfo_exists():
                 return
-            dialog = getattr(self, "_miaomiao_dialog", None)
-            if nb.select() == str(self._bot_page):
-                # During account changes the old dialog may be destroyed
-                # while Tk is constructing the new one. Keep the Bot split
-                # until that window maps instead of restoring another tab's.
-                if (dragging_bot_sash or dialog is None or not dialog.window.winfo_exists()
-                        or not dialog.window.winfo_viewable()):
-                    return
-                height = self.main_split.winfo_height()
-                current = self.main_split.sashpos(0)
-                layout_key = (height, self.log_tabs.select())
-                first_fit = outside_bot_sash is None or layout_key != bot_layout_key
-                if outside_bot_sash is None:
-                    outside_bot_sash = current
-                bot_layout_key = layout_key
-                lower = self._bot_log_minimum(progress_frame)
-                overhead = max(self._log_tab_height(), main_panel.winfo_height()
-                               - dialog.window.winfo_height())
-                minimum, preferred = dialog.embedded_height_bounds()
-                wanted = (bot_manual_sash if bot_manual_sash is not None else
-                          preferred + overhead) if first_fit else current
-                position = self._bot_split_position(height, wanted, minimum + overhead, lower)
-                if position != current:
-                    self.main_split.sashpos(0, position)
-                return
-            if outside_bot_sash is not None:
-                if not automatic_split:
-                    self.main_split.sashpos(0, outside_bot_sash)
-                outside_bot_sash = bot_layout_key = None
+            expanded = False
             if automatic_split:
-                main_height = max(content.winfo_reqheight() for _page, content in pages)
-                main_height += max(0, nb.winfo_reqheight()
-                                   - max(page.winfo_reqheight() for page, _content in pages))
+                tabs = [nb.nametowidget(tab) for tab in nb.tabs()]
+                chrome = max(0, nb.winfo_reqheight() - max(tab.winfo_reqheight() for tab in tabs))
+                main_height = max(content.winfo_reqheight() for _page, content in pages) + chrome
+                bot = getattr(self, "_bot_page", None)
+                if bot is not None and nb.select() == str(bot):
+                    # While the Bot page shows its folder and file tables, it may
+                    # ask for more than the tabs' shared height, never less.
+                    wanted = bot.winfo_reqheight() + chrome
+                    expanded = wanted > main_height
+                    main_height = max(main_height, wanted)
                 self._fit_log_split(main_height, log_panel.winfo_reqheight())
-            self._reserve_log_space(progress_frame, toolbar)
+            if not expanded:
+                # An expanded Bot tab keeps only the ordinary log floor: its
+                # tables need the rows more than spare progress rows.
+                self._reserve_log_space(progress_frame, toolbar)
 
         def queue_split_layout(_event=None):
             nonlocal layout_pending
@@ -760,36 +738,16 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 self.root.after_idle(apply_split_layout)
 
         def preserve_user_split(event):
-            nonlocal automatic_split, dragging_bot_sash
+            nonlocal automatic_split
             if str(self.main_split.identify(event.x, event.y)) != "":
-                if nb.select() == str(self._bot_page):
-                    dragging_bot_sash = True
-                else:
-                    automatic_split = False
+                automatic_split = False
 
-        def finish_bot_drag(_event):
-            nonlocal dragging_bot_sash, bot_manual_sash
-            if dragging_bot_sash:
-                dragging_bot_sash = False
-                bot_manual_sash = self.main_split.sashpos(0)
-                queue_split_layout()
-
-        def bot_page_changed(_event):
-            if nb.select() == str(self._bot_page) or outside_bot_sash is not None:
-                queue_split_layout()
-
-        def bot_download_tab_changed(_event):
-            if nb.select() == str(self._bot_page):
-                queue_split_layout()
-
-        # The Bot page gets a local floor, without replacing the ordinary
-        # tabs' automatic or user-selected split.
-        self._queue_bot_layout = queue_split_layout
+        # Recompute the automatic split on window resize, but respect an
+        # explicitly dragged sash. A Configure event also handles first map.
         self.main_split.bind("<Configure>", queue_split_layout, add="+")
         self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
-        self.main_split.bind("<ButtonRelease-1>", finish_bot_drag, add="+")
-        nb.bind("<<NotebookTabChanged>>", bot_page_changed, add="+")
-        self.log_tabs.bind("<<NotebookTabChanged>>", bot_download_tab_changed, add="+")
+        nb.bind("<<NotebookTabChanged>>", queue_split_layout, add="+")
+        self._queue_split_layout = queue_split_layout
         queue_split_layout()
 
         def fit_sidebar(_event=None):
@@ -1098,47 +1056,6 @@ class _App(LinkDownloadUI, ManualQueueUI):
         maximum = max(1, self.main_split.winfo_height() - reserve)
         if self.main_split.sashpos(0) > maximum:
             self.main_split.sashpos(0, maximum)
-
-    def _bot_log_minimum(self, progress_frame):
-        """Reserve the selected lower page, not the controls of two pages."""
-        padding = self.log_tabs.pack_info().get("pady", 0)
-        parts = self.root.tk.splitlist(str(padding)) if not isinstance(padding, (tuple, list)) else padding
-        vertical = sum(self.root.winfo_pixels(value) for value in parts)
-        if len(parts) == 1:
-            vertical *= 2
-        # The pack padding includes the extra tool line if it cannot
-        # share the tabs. Prefer measured themed borders/chrome once mapped.
-        tabs = self._log_tab_height() + vertical + self._px(8)
-
-        def mapped_overhead(widget):
-            if not widget.winfo_viewable() or widget.winfo_height() <= 1:
-                return 0
-            pane_height = self.log_tabs.master.winfo_height()
-            sash_space = max(0, self.main_split.winfo_height()
-                             - self.main_split.sashpos(0) - pane_height)
-            return max(0, pane_height - widget.winfo_height()) + sash_space
-
-        log = self._active_log_widget()
-        if log is not None:
-            text_line = self._ui.fonts["base"].metrics("linespace")
-            return max(tabs + self._px(24), mapped_overhead(log)) + 2 * text_line
-        tree = self.progress_tree
-        style = self.ttk.Style(self.root)
-        tree_style = tree.cget("style") or "Treeview"
-        row = tree.winfo_pixels(style.lookup(tree_style, "rowheight") or self._px(28))
-        extra_rows = max(0, int(tree.cget("height")) - 1)
-        row_and_heading = tree.winfo_reqheight() - extra_rows * row
-        rows = tree.get_children()
-        if rows:
-            box = tree.bbox(rows[0])
-            if box:
-                row_and_heading = max(row_and_heading, box[1] + box[3])
-        frame_chrome = tabs + max(0, progress_frame.winfo_reqheight() - tree.winfo_reqheight())
-        return max(frame_chrome, mapped_overhead(tree)) + row_and_heading
-
-    @staticmethod
-    def _bot_split_position(height, wanted, minimum, lower):
-        return min(max(1, height - lower), max(minimum, wanted))
 
     @staticmethod
     def _initial_split_position(
@@ -3302,125 +3219,46 @@ class _App(LinkDownloadUI, ManualQueueUI):
         return future
 
     def _install_bot_page(self, notebook):
-        # Static composition: no network operation, discovery or third-party plugins.
-        from tgdl.miaomiao_bridge import run_queued_batch
-        from tgdl.miaomiao_queue import SOURCE_KEY
+        # Static composition: no network operation, discovery or third-party code.
+        from tgdl.bot_session import run_queued_batch
+        from tgdl.bot_queue import SOURCE_KEYS
 
-        self._register_download_source(SOURCE_KEY, run_queued_batch)
+        for key in SOURCE_KEYS:  # Batches queued before the rename keep their old key.
+            self._register_download_source(key, run_queued_batch)
         self._bot_page = self.ttk.Frame(notebook)
         notebook.insert(3, self._bot_page, text="Bot")
-        # A private task owner for the existing button-based scan lifecycle.
-        # No launcher is shown in the link download page.
-        self._miaomiao_button = self.ttk.Button(self._bot_page)
-        notebook.bind("<<NotebookTabChanged>>", self._open_miaomiao_trial, add="+")
+        # A private task owner for Bot jobs; it is never shown.
+        self._bot_job_button = self.ttk.Button(self._bot_page)
+        notebook.bind("<<NotebookTabChanged>>", self._show_bot_page, add="+")
 
-    def _open_miaomiao_trial(self, _event=None):
-        from tgdl.miaomiao_ui import MiaomiaoDialog
-        from tgdl.miaomiao_bridge import submit_batch
-        from tgdl.miaomiao_preferences import BotPreferences
+    def _show_bot_page(self, _event=None):
+        """Build the Bot page on first visit; later visits only follow the viewed account."""
+        from tgdl.bot_page import BotPage
 
-        account = self._selected_view_account()
         page = getattr(self, "_bot_page", None)
         if (page is None or self.feature_tabs.select() != str(page)
-                or getattr(self, "_closing", False) or self._manual_account_blocked(account)
-                or getattr(self, "_miaomiao_opening", None) is not None):
+                or getattr(self, "_closing", False)):
             return
-        self._miaomiao_opening = account
-        try:
-            current = getattr(self, "_miaomiao_dialog", None)
-            if current is not None and current.window.winfo_exists():
-                if self._miaomiao_dialog_account == account:
-                    return
-                if current._confirming:
-                    self.root.after(100, self._open_miaomiao_trial)
-                    return
-                current.close()
-                if current.window.winfo_exists():
-                    self.root.after(100, self._open_miaomiao_trial)
-                    return
-            if self._selected_view_account() != account or self._closing:
-                return
-            self._miaomiao_dialog = MiaomiaoDialog(
-                page, account_identity.label(account),
-                lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
-                interrupt=self._interrupt_miaomiao_trial,
-                batch_submit=lambda action, **options: submit_batch(self, account, action, **options),
-                embedded=True, preferences=BotPreferences(data_dir(), account),
-                account_current=lambda: (not self._closing and self._selected_view_account() == account
-                                         and not self._manual_account_blocked(account)),
-                layout_changed=getattr(self, "_queue_bot_layout", None),
-            )
-            self._miaomiao_dialog.window.pack(fill="both", expand=True)
-            self._miaomiao_dialog_account = account
-        finally:
-            self._miaomiao_opening = None
+        account = self._selected_view_account()
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists():
+            view.set_account(account)
+            if view._refresh_downloaded():
+                view.render()
+            return
+        self._bot_view = BotPage(page, self, account)
+        self._bot_view.pack(fill="both", expand=True)
+        relayout = getattr(self, "_queue_split_layout", None)
+        if relayout is not None:
+            page.update_idletasks()  # Let the new page report its size first.
+            relayout()
 
-    def _interrupt_miaomiao_trial(self, cancel):
+    def _interrupt_bot_job(self, cancel):
         # Only interrupt this request. Cancelling the Future directly would
         # retire the job before its coroutine finishes cleaning up.
-        job = getattr(self, "_manual_jobs", {}).get(self._miaomiao_button)
+        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_bot_job_button", None))
         if job is not None and job.stop is cancel:
             job.cancel()
-
-    def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
-                               expected_bot_id, status, cancel, generation=0, scope=None, plugin_pin=None):
-        from tgdl.miaomiao_bridge import CatalogScope, LoginPin, telegram_id
-        from tgdl.miaomiao_bot import list_folders, scan_folders
-        from tgdl.miaomiao_preferences import BotPreferences
-
-        def rejected(message):
-            result = concurrent.futures.Future()
-            result.set_exception(TGDLInputError(message))
-            return result
-
-        if self._selected_view_account() != account or self._manual_account_blocked(account):
-            return rejected("当前账号已切换，请关闭此窗口后重新打开")
-        if ((action == "folders" and (folders or expected_bot_id is not None))
-                or (action == "preview" and (len(folders) != 1 or not expected_bot_id))
-                or action not in ("folders", "preview")):
-            return rejected("试跑只支持读取 Bot 目录和检查一个已选文件夹")
-        job = self._pin_manual_action()
-        if job is None or job.client is None:
-            return rejected("请先登录当前 Telegram 账号")
-        if job.account != account or self._selected_view_account() != account:
-            return rejected("当前账号已切换，请关闭此窗口后重新打开")
-        job.stop = cancel
-        prefs = BotPreferences(data_dir(), account)
-
-        async def run(client, _settings):
-            if cancel.is_set():
-                raise asyncio.CancelledError
-            plugin = await finish_file_write(prefs.require, plugin_pin)
-            if scope is not None and scope.plugin_pin != plugin.pin:
-                raise TGDLInputError("插件已切换，请重新读取文件夹。")
-            if cancel.is_set():
-                raise asyncio.CancelledError
-            if action == "folders":
-                user = await telegram_id(client)
-                if cancel.is_set() or not job.current(self):
-                    raise asyncio.CancelledError
-                login = LoginPin.capture(self, job, user)
-                catalog = await list_folders(
-                    client, bot, plugin=plugin, progress=status,
-                    cancelled=lambda: cancel.is_set() or not login.current())
-                result = CatalogScope(catalog, account, user, bot, generation, Path(_settings.download_dir),
-                                      login, plugin.pin, account_identity.label(account))
-                result.require_current()
-                return result
-            if scope is not None:
-                scope.require_current()
-            if scope is not None and (
-                    scope.account_id != account or scope.bot_username != bot
-                    or scope.catalog.bot_id != expected_bot_id or folders[0] not in scope.catalog.folders
-                    or scope.telegram_id != await telegram_id(client) or not job.current(self)):
-                raise TGDLInputError("账号或目录已改变，请重新读取文件夹。")
-            return await scan_folders(
-                client, bot, folders, keywords, expected_bot_id=expected_bot_id, plugin=plugin,
-                progress=status, cancelled=cancel.is_set,
-            )
-
-        return (self._submit_manual(job, self._miaomiao_button, run, return_result=True)
-                or rejected("已有 Bot 操作，或 TGD 正在关闭"))
 
     def _manual_busy_notice(self):
         owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
@@ -3778,11 +3616,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
         setup = getattr(self, "_tdln_setup_dialog", None)
         if setup is not None and getattr(setup, "account", account_id) == account_id:
             return "请先关闭 tdln 内核设置窗口。"
-        dialog = getattr(self, "_miaomiao_dialog", None)
-        if (getattr(self, "_miaomiao_opening", None) == account_id
-                or (dialog is not None and getattr(self, "_miaomiao_dialog_account", None) == account_id
-                    and dialog.window.winfo_exists()
-                    and (not getattr(dialog, "_embedded", False) or dialog.busy or dialog._confirming))):
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists() and view.account == account_id and view.busy:
             return "请先结束这个账号的 Bot 操作，再删除账号。"
         if account_id in getattr(self, "_account_dialog_fetches", ()):
             return "这个账号正在加载频道列表，请稍后再试。"
@@ -4042,14 +3877,12 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self._view_account_id = account_id
         # A quick switch away and back must still fence a running Bot scan.
         # Already approved file transfers keep their original manual owner.
-        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_miaomiao_button", None))
+        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_bot_job_button", None))
         if job and getattr(job, "bot_label", None) and not job.transfer and job.account != account_id:
             job.cancel()
-        dialog = getattr(self, "_miaomiao_dialog", None)
-        if dialog is not None and dialog.window.winfo_exists():
-            dialog._check_login()
-        if getattr(self, "_bot_page", None) is not None:
-            self._open_miaomiao_trial()
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists():
+            view.set_account(account_id)
         self._refresh_main_account_choices()
         setup = getattr(self, "_setup_frame", None)
         if setup is not None:
@@ -5529,9 +5362,9 @@ class _App(LinkDownloadUI, ManualQueueUI):
         if account_id in getattr(self, "_link_jobs", {}):
             affected.append("链接下载")
         jobs = getattr(self, "_manual_jobs", {})
-        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        trial = jobs.get(getattr(self, "_bot_job_button", None))
         if trial is not None and trial.account == account_id:
-            affected.append(getattr(trial, "bot_label", "Bot 试跑"))
+            affected.append(getattr(trial, "bot_label", "Bot 操作"))
         if (any(job is not trial and job.account == account_id for job in jobs.values())
                 or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
                     and self._manual_transfer_busy() and not (trial and trial.transfer))):
@@ -5698,9 +5531,9 @@ class _App(LinkDownloadUI, ManualQueueUI):
         link_jobs = getattr(self, "_link_jobs", {})
         jobs = getattr(self, "_manual_jobs", {})
         manual_jobs = tuple(jobs.values())
-        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        trial = jobs.get(getattr(self, "_bot_job_button", None))
         trial_active = trial is not None and not trial.transfer
-        trial_label = getattr(trial, "bot_label", "Bot 试跑")
+        trial_label = getattr(trial, "bot_label", "Bot 操作")
         downloading = manual_busy or monitor_busy or extra_busy or bool(link_jobs) or any(
             job.transfer for job in manual_jobs
         )
