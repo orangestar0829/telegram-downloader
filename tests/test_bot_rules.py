@@ -1,4 +1,5 @@
 """Format-2 rules files, save paths, the shared store and old-plugin conversion. All synthetic."""
+from hashlib import sha256
 import json
 
 import pytest
@@ -139,23 +140,107 @@ def test_keywords_parse_from_a_text_box():
         parse_keywords(",".join(str(i) for i in range(40)))
 
 
-def test_enabled_old_plugin_is_converted_once_with_username_and_alias(tmp_path):
+def _install_old(root, plugin_id="demo", version="1.0.0", *, bot_id="777"):
     manifest, old = _v1()
-    folder = tmp_path / "plugins/bot/demo/1.0.0"
+    manifest = manifest.replace(b'"demo"', f'"{plugin_id}"'.encode()).replace(
+        b'"1.0.0"', f'"{version}"'.encode()).replace(b'"777"', f'"{bot_id}"'.encode())
+    folder = root / "plugins/bot" / plugin_id / version
     folder.mkdir(parents=True)
     (folder / "manifest.json").write_bytes(manifest)
     (folder / "rules.json").write_bytes(old)
-    account = tmp_path / "accounts/default"
-    account.mkdir(parents=True)
-    pin = {"plugin_id": "demo", "plugin_version": "1.0.0", "default_bot_id": "777",
-           "rule_schema_version": 1, "digest": "0" * 64}
-    (account / "miaomiao.json").write_text(json.dumps({
-        "enabled": pin, "profiles": {"demo:777": {"username": "@renamed_bot", "aliases": {"777": "资源库"}}},
-    }), encoding="utf-8")
+    digest = sha256(len(manifest).to_bytes(4, "big") + manifest + old).hexdigest()
+    return folder, {"plugin_id": plugin_id, "plugin_version": version, "default_bot_id": bot_id,
+                    "rule_schema_version": 1, "digest": digest}
+
+
+def _enable(root, account, pin, **extra):
+    folder = root / "accounts" / account
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "miaomiao.json").write_text(json.dumps({"enabled": pin, **extra}), encoding="utf-8")
+
+
+def test_enabled_old_plugin_is_converted_once_with_username_and_alias(tmp_path):
+    folder, pin = _install_old(tmp_path)
+    old = (folder / "rules.json").read_bytes()
+    _enable(tmp_path, "default", pin,
+            profiles={"demo:777": {"username": "@renamed_bot", "aliases": {"777": "资源库"}}})
     store = BotStore(tmp_path)
     converted, = store.bots()
-    assert converted.bot_id == 777 and converted.legacy_plugin_id == "demo"
+    assert converted.bot_id == 777 and converted.legacy_plugin_id == "demo" and not store.migration_errors
     assert store.settings(777) == BotSettings("@renamed_bot", None, "资源库")
     assert (folder / "rules.json").read_bytes() == old  # Old files stay where they were.
     (tmp_path / "bots/777.json").unlink()
     assert store.bots() == []  # Converted once; a deleted file is not brought back.
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing", "extra", "manifest", "pin"])
+def test_old_plugin_is_converted_only_if_it_matches_the_enabled_pin(tmp_path, damage):
+    folder, pin = _install_old(tmp_path)
+    rules_file = folder / "rules.json"
+    original = rules_file.read_bytes()
+    if damage == "changed":
+        rules_file.write_bytes(original.replace("资料目录".encode(), "其他目录".encode()))
+    elif damage == "missing":
+        rules_file.unlink()
+    elif damage == "extra":
+        (folder / "notes.txt").write_text("x", encoding="utf-8")
+    elif damage == "manifest":
+        pin = pin | {"default_bot_id": "778"}
+    elif damage == "pin":
+        pin = pin | {"digest": "not-a-digest"}
+    _enable(tmp_path, "default", pin)
+    store = BotStore(tmp_path)
+    assert store.bots() == [] and len(store.migration_errors) == 1
+    expected = {"changed": "摘要不一致", "missing": "不完整", "extra": "不完整", "manifest": "不一致",
+                "pin": "启用记录无效"}[damage]
+    assert expected in store.migration_errors[0]
+    assert not (tmp_path / "bots/settings.json").exists() or "migrated" not in (
+        tmp_path / "bots/settings.json").read_text(encoding="utf-8")
+    # Repaired: the next reload converts it and only then marks the migration done.
+    if damage == "changed":
+        rules_file.write_bytes(original)
+    elif damage == "missing":
+        rules_file.write_bytes(original)
+    elif damage == "extra":
+        (folder / "notes.txt").unlink()
+    else:
+        _, good = _install_old(tmp_path / "fresh")
+        _enable(tmp_path, "default", good)
+    assert [r.bot_id for r in store.bots()] == [777] and store.migration_errors == ()
+    assert json.loads((tmp_path / "bots/settings.json").read_text(encoding="utf-8"))["migrated"] is True
+
+
+def test_newest_valid_version_wins_and_a_users_own_rules_file_is_kept(tmp_path):
+    _, old_pin = _install_old(tmp_path, version="1.0.0")
+    newer, new_pin = _install_old(tmp_path, version="1.2.0")
+    _enable(tmp_path, "aaaa", old_pin)
+    _enable(tmp_path, "bbbb", new_pin)
+    (newer / "rules.json").write_bytes(b"{}")  # The newest copy was damaged afterwards.
+    store = BotStore(tmp_path)
+    assert [r.bot_id for r in store.bots()] == [777] and store.migration_errors == ()
+    other = tmp_path / "second"
+    _, pin = _install_old(other, plugin_id="other")
+    BotStore(other).install(make(name="我自己的规则"))
+    _enable(other, "default", pin | {"digest": "1" * 64})  # Would fail, but the user's file wins.
+    kept = BotStore(other)
+    assert [r.name for r in kept.bots()] == ["我自己的规则"] and kept.migration_errors == ()
+
+
+def test_pre_plugin_username_is_adopted_only_by_the_original_plugin_id(tmp_path):
+    for plugin_id, expected in (("miaomiao", "@legacy_bot"), ("demo", "")):
+        root = tmp_path / plugin_id
+        _, pin = _install_old(root, plugin_id=plugin_id)
+        _enable(root, "default", pin, username="@legacy_bot")
+        store = BotStore(root)
+        store.bots()
+        assert store.settings(777).username == expected
+
+
+def test_unreadable_old_settings_are_reported_and_retried(tmp_path):
+    _install_old(tmp_path)
+    account = tmp_path / "accounts/default"
+    account.mkdir(parents=True)
+    (account / "miaomiao.json").write_text("{broken", encoding="utf-8")
+    store = BotStore(tmp_path)
+    assert store.bots() == [] and "无法读取" in store.migration_errors[0]
+    assert not (tmp_path / "bots").exists()

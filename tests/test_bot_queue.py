@@ -698,3 +698,22 @@ def test_records_and_batches_from_before_the_rename_stay_in_use(session, tmp_pat
     assert [i.media_id for i in queue.unpack_ticket(old_batch).selected_items] == [300]
     assert queue.SOURCE_KEY == "bot" and "miaomiao" in queue.SOURCE_KEYS
 
+
+def test_queued_media_reads_only_unfinished_batches_of_this_login_and_bot(session, tmp_path):
+    from tgdl.manual_queue import ManualQueue
+
+    store = ManualQueue(tmp_path / "q.sqlite3")
+    ticket = session.ticket(_msg(8, 300), _msg(9, 400))
+    batch = store.accept(queue.SOURCE_KEY, "a", "Bot", queue.pack_ticket(ticket), 2, hints=queue.naming_hints(ticket))
+    assert queue.queued_media(store, "a", 123, 777) == {("video", 300), ("video", 400)}
+    assert queue.queued_media(store, "a", 124, 777) == frozenset()  # Another login.
+    assert queue.queued_media(store, "a", 123, 778) == frozenset()  # Another Bot.
+    assert queue.queued_media(store, "b", 123, 777) == frozenset()  # Another account.
+    store.completed(batch, 0)
+    assert queue.queued_media(store, "a", 123, 777) == {("video", 400)}
+    legacy = store.accept(queue.LEGACY_SOURCE_KEY, "a", "Bot", queue.pack_ticket(session.ticket(_msg(10, 500))), 1)
+    assert ("video", 500) in queue.queued_media(store, "a", 123, 777)
+    store.cancel(batch.key, "a")
+    store.cancel(legacy.key, "a")
+    assert queue.queued_media(store, "a", 123, 777) == frozenset()
+    assert queue.queued_media(ManualQueue(tmp_path / "missing.sqlite3"), "a", 123, 777) == frozenset()

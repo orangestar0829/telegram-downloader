@@ -25,6 +25,7 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from tgdl.bot_rules import _BASENAME, LEGACY_PLUGIN_ID, RulesError, SavePath, kind_dir, safe_component
 from tgdl.cache_budget import CacheBusy, GIB, MIN_FREE_BYTES
 from tgdl.disk_probe import finish_file_write, read_disk, read_ssd
+from tgdl.errors import TGDLInputError
 from tgdl.downloader import (
     ANIM_EXTS, IMAGE_EXTS, VIDEO_EXTS, DownloadStats, _claimed_manual_file,
     _download_with_retry, _media_variant, _unsafe_download_root, manual_history_scope,
@@ -350,6 +351,29 @@ def downloaded_media(account_id, user_id, bot_id, history="") -> frozenset:
     except (OSError, sqlite3.Error):
         return frozenset()
     return frozenset((kind, media_id) for kind, media_id in rows)
+
+
+def queued_media(queue, account_id, user_id, bot_id) -> frozenset:
+    """(kind, media_id) still waiting in TGD's own download queue for this login and Bot.
+
+    Derived from the persistent queue, so a cancelled batch frees its files and
+    a batch left over from an earlier run is still recognised.
+    """
+    found = set()
+    try:
+        batches = queue.open_batches(account_id, SOURCE_KEYS)
+    except (OSError, TGDLInputError):
+        return frozenset()
+    for _source, payload, positions in batches:
+        try:
+            if payload["bot_id"] != bot_id or payload["user_id"] != user_id:
+                continue
+            media = {row[1]: (row[4], row[5]) for row in payload["items"]}
+            selection = payload["selection"]
+            found.update(media[selection[position]] for position in positions)
+        except (KeyError, TypeError, IndexError, ValueError):
+            continue
+    return frozenset(found)
 
 
 class _Deferred(OrdinaryPaused, BotError):

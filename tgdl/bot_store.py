@@ -8,6 +8,7 @@ live next to them in ``settings.json``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ import shutil
 
 from tgdl.accounts import AccountRegistry, _checked_directory, _plain_entry
 from tgdl.bot_rules import (
-    FILE_LIMIT, USERNAME, BotRules, RulesError, convert_v1, literal, load_json, parse_rules,
+    FILE_LIMIT, LEGACY_PLUGIN_ID, USERNAME, BotRules, RulesError, convert_v1, literal, load_json, parse_rules,
 )
 
 _RULES_FILE = re.compile(r"([1-9][0-9]{0,18})\.json")
@@ -192,78 +193,152 @@ class BotStore:
         self._write_settings(snapshot)
 
     # --------------------------------------------------------- migration
-    def migrate_legacy(self):
-        """Convert old installed plugins once. Old files are left in place."""
+    migration_errors: tuple[str, ...] = ()
+
+    def migrate_legacy(self) -> tuple[str, ...]:
+        """Convert each account's enabled old plugin, checked against its pin.
+
+        Only the exact package an account enabled is converted: same ID,
+        version, Bot ID and digest. Anything that fails is reported and tried
+        again next time; the migration is only marked done once nothing is left.
+        Old files are never changed or removed.
+        """
         snapshot = self._settings_snapshot()
         if snapshot.get("migrated"):
-            return
-        plugins = self.data_root / "plugins" / "bot"
-        try:
-            if not _checked_directory(plugins):
-                return  # Nothing to convert; check again next time.
-        except OSError:
-            return
-        pins, profiles = [], {}
-        accounts = self.data_root / "accounts"
-        try:
-            for folder in (accounts.iterdir() if _checked_directory(accounts) else ()):
-                path = folder / "miaomiao.json"
-                try:
-                    if not _checked_directory(folder) or not _plain_entry(path):
-                        continue
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, RecursionError):
-                    continue
-                pin = raw.get("enabled") if isinstance(raw, dict) else None
-                if isinstance(pin, dict) and isinstance(pin.get("plugin_id"), str):
-                    pins.append((pin.get("plugin_id"), pin.get("plugin_version")))
-                    key = f"{pin.get('plugin_id')}:{pin.get('default_bot_id')}"
-                    profile = (raw.get("profiles") or {}).get(key) or {
-                        k: raw[k] for k in ("username", "aliases") if k in raw}
-                    if isinstance(profile, dict):
-                        profiles.setdefault(str(pin.get("default_bot_id")), profile)
-        except OSError:
-            pass
-        if not pins:
-            # Nothing enabled: offer the newest installed version of each plugin.
-            try:
-                for folder in plugins.iterdir():
-                    versions = [p.name for p in folder.iterdir()
-                                if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", p.name)] if folder.is_dir() else []
-                    if versions:
-                        pins.append((folder.name, max(versions, key=lambda v: tuple(map(int, v.split("."))))))
-            except OSError:
-                pass
+            self.migration_errors = ()
+            return ()
+        errors, candidates = _enabled_pins(self.data_root / "accounts")
+        if not candidates and not errors:
+            self.migration_errors = ()
+            return ()  # Nothing was ever enabled here; nothing to write.
         converted = []
-        for plugin_id, version in dict.fromkeys(pins):
-            if not isinstance(version, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", plugin_id):
-                continue
-            folder = plugins / plugin_id / version
+        by_bot = {}
+        for pin, profile in candidates:
+            by_bot.setdefault(pin.bot_id, []).append((pin, profile))
+        for bot_id, pins in by_bot.items():
             try:
-                if not _checked_directory(folder):
-                    continue
-                raw = convert_v1(_read_file(folder / "manifest.json"), _read_file(folder / "rules.json"))
-                rules = parse_rules(raw)
-            except (OSError, RulesError):
-                continue
-            try:
-                exists = bool(_checked_directory(self.root) and _plain_entry(self.root / f"{rules.bot_id}.json"))
+                existing = bool(_checked_directory(self.root) and _plain_entry(self.root / f"{bot_id}.json"))
             except OSError:
-                continue
-            if not exists:
-                self.install(rules)  # Never replace a rules file the user already has.
-            converted.append(rules)
+                existing = False
+            if existing:
+                continue  # The user's own rules file wins over any old plugin.
+            failures = []
+            # Accounts may have enabled different versions; the newest valid one is used.
+            for pin, profile in sorted(pins, key=lambda entry: entry[0].version_key, reverse=True):
+                try:
+                    rules = _verified_conversion(self.data_root / "plugins" / "bot", pin)
+                    self.install(rules)
+                except RulesError as exc:
+                    failures.append(f"旧插件 {pin.plugin_id} {pin.version}：{exc}")
+                    continue
+                converted.append((rules, profile))
+                failures = []
+                break
+            errors.extend(failures)
         snapshot = self._settings_snapshot()
         bots = snapshot.setdefault("bots", {})
-        for rules in converted:
-            profile = profiles.get(str(rules.bot_id), {})
+        for rules, profile in converted:
             entry = bots.setdefault(str(rules.bot_id), {})
             username = profile.get("username")
             if isinstance(username, str) and USERNAME.fullmatch(username) and username != rules.username:
                 entry.setdefault("username", username)
-            alias = (profile.get("aliases") or {}).get(str(rules.bot_id)) if isinstance(
-                profile.get("aliases"), dict) else None
-            if isinstance(alias, str) and alias.strip() and len(alias) <= 48:
+            aliases = profile.get("aliases")
+            alias = aliases.get(str(rules.bot_id)) if isinstance(aliases, dict) else None
+            if isinstance(alias, str) and alias.strip() and len(" ".join(alias.split())) <= 48:
                 entry.setdefault("display_name", " ".join(alias.split()))
-        snapshot["migrated"] = True
-        self._write_settings(snapshot)
+        if not errors:
+            snapshot["migrated"] = True
+        if converted or not errors:
+            self._write_settings(snapshot)
+        self.migration_errors = tuple(dict.fromkeys(errors))
+        return self.migration_errors
+
+
+_OLD_PLUGIN_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+_OLD_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
+_OLD_PIN_FIELDS = {"plugin_id", "plugin_version", "default_bot_id", "rule_schema_version", "digest"}
+
+
+@dataclass(frozen=True)
+class _OldPin:
+    plugin_id: str
+    version: str
+    bot_id: int
+    digest: str
+
+    @property
+    def version_key(self):
+        return tuple(map(int, self.version.split(".")))
+
+    @classmethod
+    def parse(cls, raw):
+        if not isinstance(raw, dict) or set(raw) != _OLD_PIN_FIELDS:
+            return None
+        plugin_id, version, bot_id = raw["plugin_id"], raw["plugin_version"], raw["default_bot_id"]
+        digest, schema = raw["digest"], raw["rule_schema_version"]
+        if (not isinstance(plugin_id, str) or not _OLD_PLUGIN_ID.fullmatch(plugin_id)
+                or not isinstance(version, str) or not _OLD_VERSION.fullmatch(version)
+                or not isinstance(bot_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", bot_id)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(schema) is not int or schema != 1):
+            return None
+        return cls(plugin_id, version, int(bot_id), digest)
+
+
+def _enabled_pins(accounts: Path):
+    """Every account's enabled pin and its username/alias profile, as the old settings read them."""
+    errors, found = [], []
+    try:
+        folders = sorted(accounts.iterdir()) if _checked_directory(accounts) else []
+    except OSError:
+        return ["账号目录无法读取，旧插件暂时没有转换。"], []
+    for folder in folders:
+        path = folder / "miaomiao.json"
+        try:
+            if not _checked_directory(folder) or not _plain_entry(path):
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            errors.append(f"账号 {folder.name} 的旧 Bot 设置无法读取。")
+            continue
+        if not isinstance(raw, dict) or raw.get("enabled") is None:
+            continue
+        pin = _OldPin.parse(raw["enabled"])
+        if pin is None:
+            errors.append(f"账号 {folder.name} 的旧插件启用记录无效。")
+            continue
+        key = f"{pin.plugin_id}:{pin.bot_id}"
+        profiles = raw.get("profiles")
+        profile = profiles.get(key) if isinstance(profiles, dict) else None
+        if profile is None and pin.plugin_id == LEGACY_PLUGIN_ID:
+            # Only the original compatibility ID adopts the pre-plugin username and alias.
+            profile = {k: raw[k] for k in ("username", "aliases") if k in raw}
+        found.append((pin, profile if isinstance(profile, dict) else {}))
+    return errors, found
+
+
+def _verified_conversion(plugins: Path, pin: _OldPin) -> BotRules:
+    """Convert only the exact package the account enabled, as the old store's require() did."""
+    folder = plugins / pin.plugin_id / pin.version
+    try:
+        if not _checked_directory(folder):
+            raise RulesError("插件目录不存在或不可用。")
+        if {entry.name for entry in folder.iterdir()} != {"manifest.json", "rules.json"}:
+            raise RulesError("插件目录里的文件不完整，或多了别的文件。")
+        manifest, rules = _read_file(folder / "manifest.json"), _read_file(folder / "rules.json")
+    except OSError:
+        raise RulesError("插件文件读取失败。") from None
+    if sha256(len(manifest).to_bytes(4, "big") + manifest + rules).hexdigest() != pin.digest:
+        raise RulesError("内容和启用时记录的摘要不一致，可能被改过，没有转换。")
+    info = load_json(manifest)
+    if (not isinstance(info, dict)
+            or (info.get("plugin_id"), info.get("plugin_version"), info.get("default_bot_id"),
+                info.get("rule_schema_version")) != (pin.plugin_id, pin.version, str(pin.bot_id), 1)):
+        raise RulesError("插件清单和启用记录不一致，没有转换。")
+    try:
+        converted = parse_rules(convert_v1(manifest, rules))
+    except RulesError as exc:
+        raise RulesError(f"无法转换成新格式（{exc}）") from None
+    if converted.bot_id != pin.bot_id:
+        raise RulesError("转换后的 Bot ID 和启用记录不一致，没有转换。")
+    return converted

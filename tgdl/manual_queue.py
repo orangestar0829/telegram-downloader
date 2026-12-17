@@ -126,6 +126,32 @@ class ManualQueue:
                 WHERE b.account=? AND b.cancelled=0 GROUP BY b.id ORDER BY b.rowid
             """, (account,)))
 
+    def open_batches(self, account, sources):
+        """(source, payload, unfinished positions) of every live batch; read only.
+
+        Lets a source show what is still waiting, including after a restart,
+        without keeping its own copy of the queue.
+        """
+        sources = tuple(sources)
+        with self._db() as db:
+            if db is None or not sources:
+                return ()
+            rows = db.execute(f"""
+                SELECT b.source, b.payload, group_concat(i.position) FROM batch b
+                JOIN item i ON i.batch_id=b.id AND i.done=0
+                WHERE b.account=? AND b.cancelled=0 AND b.source IN ({",".join("?" * len(sources))})
+                GROUP BY b.id ORDER BY b.rowid
+            """, (account, *sources)).fetchall()
+        result = []
+        for source, payload, positions in rows:
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                continue  # A damaged batch is reported by its own source when run.
+            if isinstance(data, dict):
+                result.append((source, data, tuple(int(p) for p in str(positions).split(","))))
+        return tuple(result)
+
     def remaining(self, batch):
         with self._db() as db:
             return () if db is None else tuple(row[0] for row in db.execute("""

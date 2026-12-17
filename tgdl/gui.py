@@ -3243,7 +3243,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         view = getattr(self, "_bot_view", None)
         if view is not None and view.winfo_exists():
             view.set_account(account)
-            if view._refresh_downloaded():
+            if view._refresh_marks():
                 view.render()
             return
         self._bot_view = BotPage(page, self, account)

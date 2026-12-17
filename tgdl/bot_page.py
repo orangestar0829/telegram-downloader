@@ -73,9 +73,11 @@ class BotPage(ttk.Frame):
         self.excluded = set()         # (kind, media_id) the user unticked.
         self.included = set()         # Archives the user ticked.
         self.downloaded = frozenset()
-        self.queued = set()
+        self.pending = frozenset()    # Read from TGD's persistent download queue.
+        self.handing_off = set()      # Clicked, not yet accepted by that queue.
         self.live = {}                # Folder key -> transient status while a job runs.
         self.events = queue.SimpleQueue()
+        self.migration_errors = ()
         self.job = None               # (kind, future, cancel event, account)
         self.notice = ("", "Muted.TLabel")
         self._timer = self._refresh_timer = None
@@ -254,7 +256,7 @@ class BotPage(ttk.Frame):
         self.checked.clear()
         self.excluded.clear()
         self.included.clear()
-        self.queued.clear()
+        self.handing_off.clear()
         self.notice = ("", "Muted.TLabel")
         self.reload()
 
@@ -264,6 +266,10 @@ class BotPage(ttk.Frame):
             self.rules = self.store.active()
         except (OSError, RulesError):
             bots, self.rules = [], None
+        # Old plugins that could not be converted are retried on every reload.
+        self.migration_errors = tuple(getattr(self.store, "migration_errors", ()))
+        if self.migration_errors and self.rules is not None and not self.notice[0]:
+            self.notice = (f"有旧插件没能自动转换：{self.migration_errors[0]}", "Warn.TLabel")
         self.bot_choice.configure(values=[f"{r.name}（{r.bot_id}）" for r in bots])
         if len(bots) > 1:
             self.bot_choice.grid(row=0, column=1, sticky="w", padx=(self.px(10), 0))
@@ -275,7 +281,7 @@ class BotPage(ttk.Frame):
         if self.rules is not None:
             self.settings = self.store.settings(self.rules.bot_id)
             self._load_state()
-        self._refresh_downloaded()
+        self._refresh_marks()
         self.render()
 
     def _state(self):
@@ -290,22 +296,34 @@ class BotPage(ttk.Frame):
             keys = {folder_key(f) for f in self.catalog.folders}
             self.checked &= keys
 
-    def _refresh_downloaded(self):
-        from tgdl.bot_queue import downloaded_media
+    def _queue(self):
+        queue = getattr(self.app, "_manual_queue", None)
+        if queue is None and hasattr(self.app, "_queue_setup"):
+            self.app._queue_setup()
+            queue = getattr(self.app, "_manual_queue", None)
+        return queue
 
+    def _refresh_marks(self):
+        """Downloaded files and files still waiting, both from TGD's own records."""
+        from tgdl.bot_queue import downloaded_media, queued_media
+
+        before = self.downloaded, self.pending
         if self.rules is None or self.user is None:
-            self.downloaded = frozenset()
-            return False
-        before = self.downloaded
-        self.downloaded = downloaded_media(self.account, self.user, self.rules.bot_id, self.rules.legacy_plugin_id)
-        return self.downloaded != before
+            self.downloaded = self.pending = frozenset()
+        else:
+            bot_id = self.rules.bot_id
+            self.downloaded = downloaded_media(self.account, self.user, bot_id, self.rules.legacy_plugin_id)
+            queue = self._queue()
+            self.pending = (queued_media(queue, self.account, self.user, bot_id)
+                            if queue is not None else frozenset())
+        return (self.downloaded, self.pending) != before
 
     def _schedule_refresh(self):
         def tick():
             self._refresh_timer = None
             if not self.winfo_exists():
                 return
-            if self.winfo_viewable() and self._refresh_downloaded():
+            if self.winfo_viewable() and self._refresh_marks():
                 self.render()
             self._refresh_timer = self.after(4000, tick)
         self._refresh_timer = self.after(4000, tick)
@@ -333,6 +351,19 @@ class BotPage(ttk.Frame):
         return [self.results[folder_key(f)] for f in self._checked_folders()
                 if folder_key(f) in self.results and self.results[folder_key(f)].done]
 
+    def _earlier_keys(self):
+        """Ticked folders whose files come from an earlier finished scan, not the current list.
+
+        The Bot's count changed since then, or the last rescan stopped. Their
+        files stay downloadable, but are labelled as the last verified result.
+        """
+        keys = set()
+        for folder in self._checked_folders():
+            result = self.results.get(folder_key(folder))
+            if result is not None and result.done and not self._up_to_date(folder):
+                keys.add(folder_key(folder))
+        return keys
+
     def _visible_items(self):
         results = self._checked_results()
         if not results:
@@ -345,7 +376,7 @@ class BotPage(ttk.Frame):
         key = (item.kind, item.media_id)
         if key in self.downloaded:
             return False, False, "已下载"
-        if key in self.queued:
+        if key in self.pending or key in self.handing_off:
             return False, False, "排队中"
         if not item.size or item.size <= 0:
             return False, False, "大小未知"
@@ -404,7 +435,16 @@ class BotPage(ttk.Frame):
         if rules is None or self.catalog is None:
             self.main.grid_remove()
             self.empty.grid(row=1, column=0, sticky="nsew")
-            if rules is None:
+            if rules is None and self.migration_errors:
+                shown = "\n".join(self.migration_errors[:3])
+                more = f"\n另有 {len(self.migration_errors) - 3} 条。" if len(self.migration_errors) > 3 else ""
+                self.empty_title.configure(text="旧插件没能自动转换")
+                self.empty_text.configure(text=f"{shown}{more}\n修好后点「重试」，或者直接导入新的规则文件。")
+                self.empty_primary.configure(text="导入规则文件…", command=self.import_rules,
+                                             state=header_state)
+                self.empty_secondary.configure(text="重试", command=self.reload, state=header_state)
+                self.empty_secondary.pack(side="left", padx=(self.px(10), 0))
+            elif rules is None:
                 self.empty_title.configure(text="先导入 Bot 规则文件")
                 self.empty_text.configure(text="规则文件写着这个 Bot 的菜单文字和按钮名。\n"
                                                "它只存在这台电脑上，不会上传，也不在公开仓库里。")
@@ -465,9 +505,12 @@ class BotPage(ttk.Frame):
         tree.delete(*tree.get_children())
         manifest, items = self._visible_items()
         hide = self.hide_done.get()
+        earlier = self._earlier_keys()
         shown = 0
         for item in items:
             selectable, ticked, status = self._item_state(item)
+            if not status and folder_key(item.folder) in earlier:
+                status = "上次核实"
             if hide and status == "已下载":
                 continue
             icon = self._icon("check_on" if ticked else "check_off_disabled" if not selectable else "check_off",
@@ -481,6 +524,7 @@ class BotPage(ttk.Frame):
         else:
             hidden = len(items) - shown
             extra = f" · 隐藏已下载 {hidden}" if hidden else ""
+            extra += " · 含上次核实的结果" if earlier else ""
             self.item_count.configure(text=f"{len(items)} 个 · 过滤广告 {manifest.filtered}{extra}")
         stopped = next(((f, self.results[folder_key(f)]) for f in self._checked_folders()
                         if folder_key(f) in self.results and self.results[folder_key(f)].reason), None)
@@ -539,7 +583,14 @@ class BotPage(ttk.Frame):
             self._wrap_footer()
             return
         items = self._selected_items()
-        if items:
+        earlier = self._earlier_keys()
+        old = sum(folder_key(item.folder) in earlier for item in items)
+        if items and old == len(items):
+            # Not a fresh, complete list: say so on the button that confirms it.
+            label = f"下载上次已核实的 {old} 项 · {size_text(items)}"
+        elif old:
+            label = f"下载 {len(items)} 个（含上次已核实 {old} 项）· {size_text(items)}"
+        elif items:
             label = f"下载 {len(items)} 个 · {size_text(items)}"
         else:
             label = "下载"
@@ -566,6 +617,8 @@ class BotPage(ttk.Frame):
             parts.append(f"{names(stopped)}已停，可以单独重新扫描")
         if waiting:
             parts.append(f"{waiting} 个还没扫描或有更新")
+        if self._earlier_keys():
+            parts.append("有更新或已停的文件夹，右边列的是上次核实过的附件")
         if self._stale_keywords():
             parts.append("广告关键词改过，下载前要先重新过滤")
         return "；".join(parts) + "。"
@@ -702,7 +755,7 @@ class BotPage(ttk.Frame):
             self._say(str(exc), "Warn.TLabel")
             return
         keys = {(i.kind, i.media_id) for i in items}
-        self.queued.update(keys)
+        self.handing_off.update(keys)
         if hasattr(handoff, "done"):
             self._watch_handoff(handoff, keys)
         tabs, progress = getattr(self.app, "log_tabs", None), getattr(self.app, "_progress_tab", None)
@@ -721,12 +774,13 @@ class BotPage(ttk.Frame):
         if not future.done():
             self.after(200, self._watch_handoff, future, keys)
             return
+        self.handing_off.difference_update(keys)
         try:
             future.result()
         except BaseException as exc:  # noqa: BLE001 - only its safe message is shown
-            self.queued.difference_update(keys)
             self.notice = (f"没能加入下载队列：{exc}" if str(exc) else "没能加入下载队列。", "Warn.TLabel")
-            self.render()
+        self._refresh_marks()  # From now on the persistent queue says what is waiting.
+        self.render()
 
     def cancel(self):
         if self.job is not None:
@@ -782,7 +836,7 @@ class BotPage(ttk.Frame):
             self._finished(kind, result)
         if self.rules is not None:
             self._load_state()
-        self._refresh_downloaded()
+        self._refresh_marks()
         self.render()
 
     def _finished(self, kind, result):

@@ -100,7 +100,7 @@ def test_downloaded_files_are_hidden_and_never_offered_again(setup, monkeypatch)
     assert page.items.item("photo:9001", "values")[4] == "已下载"
     assert page.primary.cget("text").startswith("下载 1 个")
     monkeypatch.setattr("tgdl.bot_queue.downloaded_media", lambda *_: frozenset({("photo", 9001), ("photo", 9002)}))
-    page._refresh_downloaded()
+    page._refresh_marks()
     page.render()
     assert page.folders.item("城市夜景", "values")[1] == "已全部下载"
 
@@ -212,4 +212,98 @@ def test_failed_handoff_puts_the_files_back_and_says_why(setup, monkeypatch):
     future.set_exception(bot_session.LoginChanged())
     page._watch_handoff(future, {("photo", 9001)})
     assert page.items.item("photo:9001", "values")[4] == "" and "没能加入下载队列" in page.info.cget("text")
+
+
+def _real_queue(setup, monkeypatch):
+    """Hand files to an actual ManualQueue, as TGD does, and return what was accepted."""
+    from tgdl import bot_queue
+    from tgdl.manual_queue import ManualQueue
+
+    queue = setup.app._manual_queue = ManualQueue(setup.path / "manual-downloads.sqlite3")
+    accepted = []
+
+    def enqueue(app, ctx, *, user, manifest, items):
+        ticket = bot_queue.prepare_download(manifest, items, account_id="default", user_id=user,
+                                            bot_username=ctx.username, keywords=ctx.keywords,
+                                            output_dir=setup.path / "dl")
+        accepted.append(queue.accept(bot_queue.SOURCE_KEY, "default", ctx.bot_name, bot_queue.pack_ticket(ticket),
+                                     len(items), hints=bot_queue.naming_hints(ticket)))
+        future = Future()
+        future.set_result(accepted[-1])
+        return future
+
+    monkeypatch.setattr(bot_session, "enqueue", enqueue)
+    return queue, accepted
+
+
+def test_queued_cancelled_then_ticked_again_from_the_persistent_queue(setup, monkeypatch):
+    saved(setup.path, done(CITY, item(CITY, 1), item(CITY, 2)))
+    queue, accepted = _real_queue(setup, monkeypatch)
+    page = setup.make()
+    page._tick_folders(True)
+    page.primary.invoke()
+    assert not page.handing_off and page.pending == {("photo", 9001), ("photo", 9002)}
+    assert [page.items.item(row, "values")[4] for row in page.items.get_children()] == ["排队中", "排队中"]
+    assert str(page.primary.cget("state")) == "disabled"
+    queue.cancel(accepted[0].key, "default")  # 「下载待办」→「取消剩余」
+    page._refresh_marks()
+    page.render()
+    assert [page.items.item(row, "values")[4] for row in page.items.get_children()] == ["", ""]
+    assert page.primary.cget("text").startswith("下载 2 个")
+
+
+def test_waiting_files_are_still_recognised_after_a_restart(setup, monkeypatch):
+    saved(setup.path, done(CITY, item(CITY, 1), item(CITY, 2)))
+    queue, accepted = _real_queue(setup, monkeypatch)
+    first = setup.make()
+    first._tick_folders(True)
+    first.excluded.add(("photo", 9002))
+    first.primary.invoke()
+    first.destroy()
+    restarted = setup.make()  # A new page with no memory of the click.
+    restarted._tick_folders(True)
+    assert restarted.items.item("photo:9001", "values")[4] == "排队中"
+    assert restarted.items.item("photo:9002", "values")[4] == ""
+    assert restarted.primary.cget("text").startswith("下载 1 个")
+
+
+def test_failed_old_plugin_conversion_is_shown_and_can_be_retried(setup):
+    from tests.test_bot_rules import _enable, _install_old
+
+    folder, pin = _install_old(setup.path)
+    original = (folder / "rules.json").read_bytes()
+    (folder / "rules.json").write_bytes(original + b" ")
+    _enable(setup.path, "default", pin)
+    page = setup.make()
+    assert page.empty_title.cget("text") == "旧插件没能自动转换"
+    assert "摘要不一致" in page.empty_text.cget("text") and page.empty_secondary.cget("text") == "重试"
+    (folder / "rules.json").write_bytes(original)
+    page.empty_secondary.invoke()
+    setup.root.update()
+    assert page.rules is not None and page.empty_title.cget("text") == "读取 Bot 目录"
+
+
+def test_updated_or_stopped_folders_offer_only_their_last_verified_files_and_say_so(setup):
+    saved(setup.path, done(CITY, item(CITY, 1)), done(SEA, item(SEA, 11)))
+    state = BotState(setup.path, "default", 777)
+    state.save_catalog(321, Catalog(777, (Folder(1, "城市夜景", 5, 1), SEA, PETS)), "2026-12-17 15:00")
+    page = setup.make()
+    assert page.folders.item("城市夜景", "values")[1] == "有更新 +2"
+    page.checked = {"城市夜景"}
+    page.render()
+    assert page.items.item("photo:9001", "values")[4] == "上次核实"
+    assert "含上次核实的结果" in page.item_count.cget("text")
+    assert page.primary.cget("text").startswith("下载上次已核实的 1 项 · ")
+    page.checked = {"城市夜景", "海边旅行"}
+    page.render()
+    assert page.items.item("photo:9011", "values")[4] == ""
+    assert page.primary.cget("text").startswith("下载 2 个（含上次已核实 1 项）")
+    # A rescan that stops keeps the earlier files, labelled the same way.
+    state.save_folder(321, FolderResult(SEA, "stopped", "2026-12-17 15:05", "菜单对不上"))
+    page._load_state()
+    page.checked = {"海边旅行"}
+    page.render()
+    assert page.folders.item("海边旅行", "values")[1] == "⚠ 已停"
+    assert page.items.item("photo:9011", "values")[4] == "上次核实"
+    assert page.primary.cget("text").startswith("下载上次已核实的 1 项")
 

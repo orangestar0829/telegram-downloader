@@ -186,7 +186,8 @@ def test_large_archive_counts_as_large_for_admission_without_allocating_it(tmp_p
 def test_archives_start_unticked_and_only_an_explicit_choice_includes_them():
     page = object.__new__(BotPage)
     page._render_items = page._render_footer = Mock()
-    page.excluded, page.included, page.queued, page.downloaded = set(), set(), set(), frozenset()
+    page.excluded, page.included, page.handing_off = set(), set(), set()
+    page.pending = page.downloaded = frozenset()
     items = tuple(engine.item_from_message(FOLDER, m) for m in (video(10), archive(11), archive(12)))
     page._visible_items = lambda: (None, items)
     assert [i.message_id for i in page._selected_items()] == [10]
