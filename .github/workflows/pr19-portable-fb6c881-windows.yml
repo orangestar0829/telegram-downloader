@@ -1,0 +1,141 @@
+name: PR 19 Windows portable test package
+on:
+  push:
+    branches: ["ci/pr19-portable-fb6c881-windows"]
+permissions:
+  contents: read
+concurrency:
+  group: pr19-portable-fb6c881c5f94
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      SOURCE_SHA: "fb6c881c5f9435025075b860c4e072ffa79fa026"
+      SOURCE_TREE: "8e7748fd0963f4e4243a7905876498c298804103"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: "fb6c881c5f9435025075b860c4e072ffa79fa026"
+          persist-credentials: false
+
+      - name: Verify the exact reviewed source before building
+        shell: pwsh
+        run: |
+          $head = (git rev-parse HEAD)
+          $tree = (git rev-parse 'HEAD^{tree}')
+          if ($head -cne $env:SOURCE_SHA -or $tree -cne $env:SOURCE_TREE) { throw "Unexpected source checkout" }
+          $dirty = @(git status --porcelain)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw "Source checkout is not clean" }
+          Write-Host "Candidate SHA: $head"
+          Write-Host "Candidate tree: $tree"
+          if (Test-Path -LiteralPath "tgdl/_defaults.py") { throw "A preview must not include baked API credentials" }
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+
+      - name: Install pinned Windows build dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+
+      - name: Run offline tests
+        run: python -m pytest -q
+
+      - name: Freeze and inspect the Windows executable
+        run: |
+          $version = "pr19-$($env:SOURCE_SHA.Substring(0, 12))"
+          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') { throw "Invalid package version" }
+          $env:TGDL_PACKAGE_VERSION = $version
+          "TGDL_PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
+          python -m PyInstaller --noconfirm --clean packaging/tgdl.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/verify_frozen_runtime.py dist/TelegramDownloader
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/build_uninstall_manifest.py dist/TelegramDownloader packaging/uninstall_manifest.nsh
+
+      - name: Fetch and verify NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "nsis-3.13.zip"
+          $compilerDir = Join-Path $env:RUNNER_TEMP "tgdl-nsis"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+          curl.exe --fail --location --retry 3 --max-time 60 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned NSIS compiler" }
+          $expected = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "NSIS compiler checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $compilerDir -Force
+          $makensis = Join-Path $compilerDir "nsis-3.13/Bin/makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw "NSIS compiler not found" }
+          "NSIS_MAKENSIS=$makensis" >> $env:GITHUB_ENV
+
+      - name: Package and hash both Windows builds
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:TGDL_PACKAGE_VERSION
+          $root = "dist/TelegramDownloader"
+          $installer = "TelegramDownloader-Setup-$version.exe"
+          $zip = "TelegramDownloader-$version-portable-win64.zip"
+          & $env:NSIS_MAKENSIS "/DVERSION=$version" packaging/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType File -Path "$root/portable.flag" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$root/data" -Force | Out-Null
+          Set-Content -Path "$root/data/README.txt" -Value "Keep the entire data directory when upgrading. It contains your account settings, sessions, and download history."
+          Compress-Archive -Path $root -DestinationPath $zip -Force
+          Copy-Item -LiteralPath "$root/runtime-dependencies.json" -Destination runtime-dependencies.json
+          @($installer, $zip, "runtime-dependencies.json") | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            "$($hash.Hash.ToLowerInvariant())  $_"
+          } | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+
+      - name: Verify installer and portable on a clean Windows profile
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          TGDL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./packaging/smoke_windows.ps1 -Version $env:TGDL_PACKAGE_VERSION
+
+      - name: Inspect the portable ZIP and record its inner SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = "TelegramDownloader-$env:TGDL_PACKAGE_VERSION-portable-win64.zip"
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName })
+            $required = @("TelegramDownloader/TelegramDownloader.exe", "TelegramDownloader/portable.flag", "TelegramDownloader/data/README.txt")
+            foreach ($name in $required) {
+              if (@($names | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Missing or duplicate portable entry: $name" }
+            }
+            $forbidden = @($names | Where-Object { ($_ -notmatch '^TelegramDownloader/') -or ($_ -match '(^|/)\.\.?(/|$)|\\|(^|/)(\.env|[^/]+\.session[^/]*|plugins)(/|$)') -or ($_ -match '^TelegramDownloader/data/.+' -and $_ -cne 'TelegramDownloader/data/README.txt') })
+            if ($forbidden.Count -ne 0) { throw "Portable ZIP has unexpected, unsafe or stateful paths" }
+          } finally { $zip.Dispose() }
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $zipPath).Length
+          "$hash  $zipPath" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+          Write-Host "Portable inner file: $zipPath"
+          Write-Host "Portable inner bytes: $size"
+          Write-Host "Portable inner SHA256: $hash"
+
+      - name: Upload the smoke-verified portable test package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TelegramDownloader-PR19-fb6c881-portable-win64
+          path: |
+            TelegramDownloader-pr19-fb6c881c5f94-portable-win64.zip
+            runtime-dependencies.json
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
