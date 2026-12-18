@@ -20,6 +20,11 @@ def item(folder, mid, kind="photo", size=2048, suffix=".jpg", archive=""):
     return Item(folder, mid, None, size, kind, "", 9000 + mid, "0" * 64, archive, "20261210", suffix or archive)
 
 
+def row(page, folder):
+    """Status column of one folder row; rows are keyed by page and number, not by name."""
+    return page.folders.item(f"{folder.page}:{folder.number}", "values")[1]
+
+
 def done(folder, *items, keywords=("赞助", "广告"), filtered=0):
     return FolderResult(folder, "done", "2026-12-17 14:02", "", Manifest(777, items, filtered, (folder,), folder.count),
                         tuple(i.message_id for i in items), keywords)
@@ -68,7 +73,7 @@ def test_saved_folders_show_status_and_attachments_of_ticked_folders(setup):
     saved(setup.path, done(CITY, *city, filtered=1),
           FolderResult(PETS, "stopped", "2026-12-17 14:05", "第 3 组菜单对不上"))
     page = setup.make()
-    rows = {key: page.folders.item(key, "values")[1] for key in page.folders.get_children()}
+    rows = {f.name: row(page, f) for f in CATALOG.folders}
     assert rows == {"城市夜景": "✓ 3 个附件", "海边旅行": "未扫描", "宠物日常": "⚠ 已停"}
     assert page.secondary.cget("text") == "扫描" and str(page.secondary.cget("state")) == "disabled"
     page._tick_folders(True)
@@ -102,7 +107,7 @@ def test_downloaded_files_are_hidden_and_never_offered_again(setup, monkeypatch)
     monkeypatch.setattr("tgdl.bot_queue.downloaded_media", lambda *_: frozenset({("photo", 9001), ("photo", 9002)}))
     page._refresh_marks()
     page.render()
-    assert page.folders.item("城市夜景", "values")[1] == "已全部下载"
+    assert row(page, CITY) == "已全部下载"
 
 
 def test_changed_keywords_ask_to_refilter_before_any_download(setup, monkeypatch):
@@ -149,13 +154,13 @@ def test_scan_shows_live_progress_and_saves_each_folder(setup, monkeypatch):
     assert page.secondary.cget("text") == "停止" and page.progress.winfo_manager()
     launched["status"](CITY, "Bot 已发送：2/3 条")
     page._poll()
-    assert page.folders.item("城市夜景", "values")[1] == "扫描中 2/3"
-    assert page.folders.item("海边旅行", "values")[1] == "排队中"
+    assert row(page, CITY) == "扫描中 2/3"
+    assert row(page, SEA) == "排队中"
     result = done(CITY, item(CITY, 1))
     BotState(setup.path, "default", 777).save_folder(321, result)
     launched["on_folder"](result)
     page._poll()
-    assert page.folders.item("城市夜景", "values")[1] == "✓ 1 个附件"
+    assert row(page, CITY) == "✓ 1 个附件"
     assert page.primary.cget("text").startswith("下载 1 个")  # Finished folders can download meanwhile.
     future.set_result(bot_session.ScanOutcome(1, SEA, "菜单对不上"))
     page._poll()
@@ -170,7 +175,7 @@ def test_switching_account_shows_that_accounts_own_state(setup):
     setup.root.update()
     assert page.account == "other" and not page.checked and page.empty_title.cget("text") == "读取 Bot 目录"
     page.set_account("default")
-    assert page.folders.get_children() == ("城市夜景", "海边旅行", "宠物日常")
+    assert page.folders.get_children() == ("1:1", "1:2", "1:3")
 
 
 def test_settings_dialog_saves_shared_username_keywords_and_display_name(setup):
@@ -288,7 +293,7 @@ def test_updated_or_stopped_folders_offer_only_their_last_verified_files_and_say
     state = BotState(setup.path, "default", 777)
     state.save_catalog(321, Catalog(777, (Folder(1, "城市夜景", 5, 1), SEA, PETS)), "2026-12-17 15:00")
     page = setup.make()
-    assert page.folders.item("城市夜景", "values")[1] == "有更新 +2"
+    assert row(page, CITY) == "有更新 +2"
     page.checked = {"城市夜景"}
     page.render()
     assert page.items.item("photo:9001", "values")[4] == "上次核实"
@@ -303,7 +308,57 @@ def test_updated_or_stopped_folders_offer_only_their_last_verified_files_and_say
     page._load_state()
     page.checked = {"海边旅行"}
     page.render()
-    assert page.folders.item("海边旅行", "values")[1] == "⚠ 已停"
+    assert row(page, SEA) == "⚠ 已停"
     assert page.items.item("photo:9011", "values")[4] == "上次核实"
     assert page.primary.cget("text").startswith("下载上次已核实的 1 项")
 
+
+
+def test_an_empty_folder_keeps_the_whole_list_and_is_never_sent_to_scan(setup, monkeypatch):
+    hollow = Folder(4, "空相册", 0, 1)
+    saved(setup.path, done(CITY, item(CITY, 1)))
+    BotState(setup.path, "default", 777).save_catalog(321, Catalog(777, (CITY, SEA, PETS, hollow)), "2026-12-17 15:00")
+    page = setup.make()
+    assert page.catalog is not None and len(page.catalog.folders) == 4 and page.main.winfo_ismapped()
+    assert row(page, hollow) == "空" and row(page, CITY) == "✓ 1 个附件" and row(page, SEA) == "未扫描"
+    page._tick_folders(True)
+    assert page.secondary.cget("text") == "扫描 2 个" and "空相册是空的" in page.info.cget("text")
+    launched = []
+    monkeypatch.setattr(bot_session, "scan", lambda app, ctx, **kw: launched.append(kw["folders"]) or Future())
+    page.secondary.invoke()
+    assert launched == [(SEA, PETS)]
+    page.cancel()
+
+
+def test_same_named_folders_keep_the_page_working_and_only_they_are_locked(setup):
+    twin = Folder(4, "城市夜景", 6, 1)
+    saved(setup.path, done(CITY, item(CITY, 1)))
+    page = setup.make()
+    page._tick_folders(True)
+    assert page.items.get_children() == ("photo:9001",)
+    BotState(setup.path, "default", 777).save_catalog(321, Catalog(777, (CITY, SEA, PETS, twin)), "2026-12-17 15:00")
+    page._load_state()
+    page.render()
+    assert page.folders.get_children() == ("1:1", "1:2", "1:3", "1:4")
+    assert row(page, CITY) == row(page, twin) == "同名，暂不能扫描" and row(page, SEA) == "未扫描"
+    # The old result cannot be told apart, so neither twin shows or offers it.
+    assert page.checked == {"海边旅行", "宠物日常"} and page.items.get_children() == ()
+    page.folders.update()
+    for folder in (twin, SEA):
+        box = page.folders.bbox(f"{folder.page}:{folder.number}")
+        page._click_folder(SimpleNamespace(y=box[1] + 2))
+    assert page.checked == {"宠物日常"} and page.secondary.cget("text") == "扫描 1 个"
+    page._tick_folders(True)
+    assert page.checked == {"海边旅行", "宠物日常"}
+
+
+def test_a_scanned_folder_that_is_now_empty_offers_nothing_and_blocks_nothing(setup):
+    saved(setup.path, done(CITY, item(CITY, 1), keywords=("旧词",)), done(SEA, item(SEA, 11)))
+    BotState(setup.path, "default", 777).save_catalog(
+        321, Catalog(777, (Folder(1, "城市夜景", 0, 1), SEA, PETS)), "2026-12-17 15:00")
+    page = setup.make()
+    page._tick_folders(True)
+    assert row(page, CITY) == "空" and "城市夜景是空的" in page.info.cget("text")
+    # Its old files and old keywords no longer count: nothing to refilter, the other folder downloads.
+    assert page.items.get_children() == ("photo:9011",) and "上次核实" not in page.item_count.cget("text")
+    assert page.primary.cget("text").startswith("下载 1 个 · ") and page.secondary.cget("text") == "扫描 1 个"

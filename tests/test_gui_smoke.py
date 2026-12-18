@@ -208,9 +208,9 @@ def test_main_window_bot_tab_imports_rules_and_follows_the_account(monkeypatch, 
     app.feature_tabs.select(app._bot_page)
     view.reload()
     _settle(root, 0.3)
-    assert view.main.winfo_viewable() and view.folders.get_children() == ("城市夜景", "海边旅行")
+    assert view.main.winfo_viewable() and view.folders.get_children() == ("1:1", "1:2")
     assert app.main_split.sashpos(0) >= shared  # Tables may ask for more room, never less.
-    assert view.folders.item("城市夜景", "values")[1] == "未扫描"
+    assert view.folders.item("1:1", "values")[1] == "未扫描"
     view._tick_folders(True)
     root.update()
     assert view.secondary.cget("text") == "扫描 2 个" and str(view.primary.cget("state")) == "disabled"

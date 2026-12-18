@@ -71,7 +71,8 @@ def _item(folder: Folder, row) -> Item:
 
 def _folder(row) -> Folder:
     page, number, name, count = row
-    if (not _positive(page) or not _positive(number) or not _positive(count)
+    # An empty folder (count 0) is an ordinary row; it must not void the whole list.
+    if (not _positive(page) or not _positive(number) or not (count == 0 or _positive(count))
             or not isinstance(name, str) or not name.strip() or len(name) > 256):
         raise ValueError
     return Folder(number, name, count, page)
@@ -218,6 +219,8 @@ def combine(results) -> Manifest:
 
 def folder_status(current: Folder, result: FolderResult | None, downloaded=frozenset()):
     """Short status text and a colour tag for one folder row."""
+    if current.count == 0:
+        return "空", "muted"
     if result is None:
         return "未扫描", "muted"
     if not result.done or result.reason:

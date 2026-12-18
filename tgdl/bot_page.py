@@ -7,6 +7,7 @@ only the Tk thread drains.
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+from collections import Counter
 import os
 from pathlib import Path
 import queue
@@ -294,7 +295,7 @@ class BotPage(ttk.Frame):
             self.user, self.catalog, self.read_at, self.results = None, None, "", {}
         if self.catalog is not None:
             keys = {folder_key(f) for f in self.catalog.folders}
-            self.checked &= keys
+            self.checked &= keys - self._twins()
 
     def _queue(self):
         queue = getattr(self.app, "_manual_queue", None)
@@ -342,13 +343,38 @@ class BotPage(ttk.Frame):
         result = self.results.get(folder_key(folder))
         return bool(result and result.done and not result.reason and result.folder.count == folder.count)
 
+    def _twins(self):
+        """Names listed more than once: saved results cannot tell them apart, so they stay locked."""
+        if self.catalog is None:
+            return set()
+        counts = Counter(folder_key(f) for f in self.catalog.folders)
+        return {key for key, count in counts.items() if count > 1}
+
+    @staticmethod
+    def _row(folder):
+        return f"{folder.page}:{folder.number}"  # Unique per list, unlike names.
+
+    def _stopped(self, folder):
+        result = self.results.get(folder_key(folder))
+        return bool(folder.count and result is not None and result.reason)
+
+    def _scannable(self):
+        """Ticked folders the Bot can send: (those needing a scan, all of them)."""
+        folders = self._with_files()
+        return [f for f in folders if not self._up_to_date(f)], folders
+
     def _checked_folders(self):
         if self.catalog is None:
             return ()
-        return tuple(f for f in self.catalog.folders if folder_key(f) in self.checked)
+        twins = self._twins()
+        return tuple(f for f in self.catalog.folders if folder_key(f) in self.checked and folder_key(f) not in twins)
+
+    def _with_files(self):
+        """Ticked folders the Bot still lists files for. An emptied folder offers no old files either."""
+        return [f for f in self._checked_folders() if f.count]
 
     def _checked_results(self):
-        return [self.results[folder_key(f)] for f in self._checked_folders()
+        return [self.results[folder_key(f)] for f in self._with_files()
                 if folder_key(f) in self.results and self.results[folder_key(f)].done]
 
     def _earlier_keys(self):
@@ -358,7 +384,7 @@ class BotPage(ttk.Frame):
         files stay downloadable, but are labelled as the last verified result.
         """
         keys = set()
-        for folder in self._checked_folders():
+        for folder in self._with_files():
             result = self.results.get(folder_key(folder))
             if result is not None and result.done and not self._up_to_date(folder):
                 keys.add(folder_key(folder))
@@ -478,25 +504,29 @@ class BotPage(ttk.Frame):
 
     def _render_folders(self):
         tree = self.folders
+        twins = self._twins()
         wanted = []
         for folder in self.catalog.folders:
             key = folder_key(folder)
-            result = self.results.get(key)
-            text, tag = folder_status(folder, result, self.downloaded)
+            if key in twins:
+                text, tag = "同名，暂不能扫描", "muted"
+            else:
+                text, tag = folder_status(folder, self.results.get(key), self.downloaded)
             if key in self.live:
                 text, tag = self.live[key], "accent"
-            ticked = key in self.checked
-            icon = self._icon("check_on" if ticked else "check_off", "☑ " if ticked else "☐ ")
+            ticked = key in self.checked and key not in twins
+            icon = self._icon("check_on" if ticked else "check_off_disabled" if key in twins else "check_off",
+                              "☑ " if ticked else "☐ ")
             name = folder.name if "image" in icon else icon.pop("text") + folder.name
-            wanted.append((key, dict(text=name, values=(folder.count, text), tags=(tag,), **icon)))
+            wanted.append((self._row(folder), dict(text=name, values=(folder.count, text), tags=(tag,), **icon)))
         existing = tree.get_children()
-        if tuple(key for key, _ in wanted) != existing:
+        if tuple(row for row, _ in wanted) != existing:
             tree.delete(*existing)
-            for key, options in wanted:
-                tree.insert("", "end", iid=key, **options)
+            for row, options in wanted:
+                tree.insert("", "end", iid=row, **options)
         else:
-            for key, options in wanted:
-                tree.item(key, **options)
+            for row, options in wanted:
+                tree.item(row, **options)
         ticked = len(self._checked_folders())
         self.folder_count.configure(text=f"已勾 {ticked} / {len(self.catalog.folders)}")
 
@@ -526,8 +556,7 @@ class BotPage(ttk.Frame):
             extra = f" · 隐藏已下载 {hidden}" if hidden else ""
             extra += " · 含上次核实的结果" if earlier else ""
             self.item_count.configure(text=f"{len(items)} 个 · 过滤广告 {manifest.filtered}{extra}")
-        stopped = next(((f, self.results[folder_key(f)]) for f in self._checked_folders()
-                        if folder_key(f) in self.results and self.results[folder_key(f)].reason), None)
+        stopped = next(((f, self.results[folder_key(f)]) for f in self._checked_folders() if self._stopped(f)), None)
         if stopped and not self.busy:
             folder, result = stopped
             kept = "上次扫到的附件仍可下载。" if result.done else ""
@@ -569,12 +598,11 @@ class BotPage(ttk.Frame):
         if busy:
             self.secondary.configure(text="停止", state="normal")
         else:
-            checked = self._checked_folders()
-            need = [f for f in checked if not self._up_to_date(f)]
+            need, scannable = self._scannable()
             if need:
                 self.secondary.configure(text=f"扫描 {len(need)} 个", state="normal")
-            elif checked:
-                self.secondary.configure(text=f"重新扫描 {len(checked)} 个", state="normal")
+            elif scannable:
+                self.secondary.configure(text=f"重新扫描 {len(scannable)} 个", state="normal")
             else:
                 self.secondary.configure(text="扫描", state="disabled")
         stale = self._stale_keywords()
@@ -602,9 +630,10 @@ class BotPage(ttk.Frame):
         checked = self._checked_folders()
         if not checked:
             return "在左边勾选文件夹，扫描后就能挑附件下载。"
+        empty = [f.name for f in checked if not f.count]
+        checked = [f for f in checked if f.count]
         done = [f.name for f in checked if self._up_to_date(f)]
-        stopped = [f.name for f in checked
-                   if folder_key(f) in self.results and self.results[folder_key(f)].reason]
+        stopped = [f.name for f in checked if self._stopped(f)]
         waiting = len(checked) - len(done) - len(stopped)
 
         def names(values):
@@ -617,6 +646,8 @@ class BotPage(ttk.Frame):
             parts.append(f"{names(stopped)}已停，可以单独重新扫描")
         if waiting:
             parts.append(f"{waiting} 个还没扫描或有更新")
+        if empty:
+            parts.append(f"{names(empty)}是空的，不用扫描")
         if self._earlier_keys():
             parts.append("有更新或已停的文件夹，右边列的是上次核实过的附件")
         if self._stale_keywords():
@@ -627,8 +658,10 @@ class BotPage(ttk.Frame):
     def _click_folder(self, event):
         # Ticking stays possible during a scan: finished folders can be downloaded meanwhile.
         row = self.folders.identify_row(event.y)
-        if row:
-            self.checked.symmetric_difference_update({row})
+        folders = self.catalog.folders if self.catalog is not None else ()
+        folder = next((f for f in folders if self._row(f) == row), None) if row else None
+        if folder is not None and folder_key(folder) not in self._twins():
+            self.checked.symmetric_difference_update({folder_key(folder)})
             self.render()
         return "break"
 
@@ -652,7 +685,7 @@ class BotPage(ttk.Frame):
 
     def _tick_folders(self, value):
         if self.catalog is not None:
-            self.checked = {folder_key(f) for f in self.catalog.folders} if value else set()
+            self.checked = {folder_key(f) for f in self.catalog.folders} - self._twins() if value else set()
             self.render()
 
     def _tick_items(self, value):
@@ -726,17 +759,15 @@ class BotPage(ttk.Frame):
         if self.busy:
             self.cancel()
             return
-        checked = self._checked_folders()
-        need = [f for f in checked if not self._up_to_date(f)]
+        need, scannable = self._scannable()
         if need:
             self.scan(need)
-        elif checked and self._ask("重新扫描", f"重新扫描 {len(checked)} 个文件夹？Bot 会把这些文件夹的内容"
-                                           "再发一遍；已经下载的文件不会重复下载。"):
-            self.scan(checked)
+        elif scannable and self._ask("重新扫描", f"重新扫描 {len(scannable)} 个文件夹？Bot 会把这些文件夹的内容"
+                                              "再发一遍；已经下载的文件不会重复下载。"):
+            self.scan(scannable)
 
     def _rescan_stopped(self):
-        stopped = [f for f in self._checked_folders()
-                   if folder_key(f) in self.results and self.results[folder_key(f)].reason]
+        stopped = [f for f in self._checked_folders() if self._stopped(f)]
         if stopped and not self.busy:
             self.scan(stopped)
 
@@ -843,7 +874,8 @@ class BotPage(ttk.Frame):
         if kind == "catalog":
             self.user, self.catalog, self.read_at = result
             count = len(self.catalog.folders)
-            self.notice = (f"已读取 {count} 个文件夹。勾选文件夹后点「扫描」。", "Ok.TLabel")
+            twins = "同名的文件夹分不清，暂不能扫描；其他的照常用。" if self._twins() else ""
+            self.notice = (f"已读取 {count} 个文件夹。{twins}勾选文件夹后点「扫描」。", "Ok.TLabel")
         elif result.cancelled:
             self.notice = ("已停止。已经完成的文件夹都保存了。", "Warn.TLabel")
         elif result.stopped is not None:

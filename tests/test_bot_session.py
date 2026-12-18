@@ -226,7 +226,9 @@ def test_cancel_never_marks_a_folder_as_stopped(tmp_path):
 
 def test_duplicate_or_stale_folders_are_rejected_before_sending(tmp_path):
     twins = engine.Catalog(BOT, (FIRST, replace(FIRST, number=2)))
-    for catalog, folders in ((twins, (FIRST,)), (CATALOG, (replace(FIRST, count=12),)), (CATALOG, ())):
+    hollow = replace(OTHER, count=0)
+    for catalog, folders in ((twins, (FIRST,)), (CATALOG, (replace(FIRST, count=12),)), (CATALOG, ()),
+                             (engine.Catalog(BOT, (FIRST, SECOND, hollow)), (hollow,))):
         chat = Chat()
         with pytest.raises(bot_session.TGDLInputError):
             scan(chat, folders, catalog=catalog)

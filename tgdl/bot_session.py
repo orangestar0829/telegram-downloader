@@ -147,6 +147,8 @@ def scan(app, ctx: BotContext, *, user: int, catalog: Catalog, folders, status, 
             or any(f not in catalog.folders or keys.count(" ".join(f.name.split()).casefold()) != 1
                    for f in folders)):
         raise TGDLInputError("所选文件夹不在目录里，或名称重复无法区分，请刷新目录。")
+    if any(f.count <= 0 for f in folders):
+        raise TGDLInputError("空文件夹里没有内容，不用扫描。")
     job = _pin(app, ctx.account_id, "Bot 扫描")
     job.stop = cancel
     state = ctx.state()
