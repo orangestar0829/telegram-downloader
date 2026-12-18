@@ -1492,6 +1492,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
             return
 
         win = self.tk.Toplevel(self.root)
+        win.withdraw()
         win.title("重试列表")
         win.transient(self.root)
         frame = self.ttk.Frame(win, padding=self._px(12))
@@ -4424,6 +4425,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         # Do not use simpledialog.askstring: its nested Tk event loop is
         # difficult to dismiss safely when another account or shutdown cancels.
         win = self.tk.Toplevel(self.root)
+        win.withdraw()
         win.title("Telegram")
         win.transient(self.root)
         win.resizable(False, False)
@@ -4456,6 +4458,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 win.grab_set()
                 entry.focus_set()
 
+        self._show_centered_settings(win)
         win.after_idle(activate)
         return win
 

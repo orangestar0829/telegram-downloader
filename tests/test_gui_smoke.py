@@ -311,6 +311,85 @@ def test_download_pending_entry_centers_dialog_on_moved_main_window(
     assert second is not first and other_x > x and other_y > y
 
 
+@pytest.mark.parametrize("scale", [1.0, 1.5], ids=["100-percent", "150-percent"])
+@pytest.mark.parametrize("popup", ["bot-settings", "retry-list", "login-prompt"])
+def test_popups_center_before_mapping_on_moved_main_window(
+        monkeypatch, tmp_path, tk_window, scale, popup):
+    from tkinter import ttk
+
+    from tgdl import ui_theme
+
+    tk, root = tk_window
+    root.tk.call("tk", "scaling", scale * 96 / 72)
+    root.geometry("920x700+150+95")
+    app = object.__new__(gui._App)
+    app.root, app.tk, app.ttk = root, tk, ttk
+    app._ui = ui_theme.ensure_theme(root)
+    assert app._ui.scale == pytest.approx(scale, abs=0.03)
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+
+    if popup == "bot-settings":
+        from tests.bot_fixtures import DEMO
+        from tgdl import bot_page
+        from tgdl.bot_store import BotStore
+
+        monkeypatch.setattr(bot_page, "data_dir", lambda: tmp_path)
+        BotStore(tmp_path).install(DEMO)
+        view = bot_page.BotPage(root, app, "default")
+        view.pack(fill="both", expand=True)
+        launch, title = view.open_settings, "Bot 设置"
+    elif popup == "retry-list":
+        item = SimpleNamespace(peer_id=123, message_id=456, title="示例频道", base="sample.jpg")
+        fake_history = SimpleNamespace(
+            stopped_media_downloads=lambda: [item],
+            monitor_file_holds=lambda _keys: {},
+            server_deferral_stops=lambda _keys: {},
+            close=lambda: None,
+        )
+        monkeypatch.setattr(gui, "DownloadHistory", lambda **_options: fake_history)
+        launch, title = app._open_stopped_downloads, "重试列表"
+    else:
+        def launch():
+            app._show_login_prompt("Telegram 两步验证密码", True, lambda _value: None)
+
+        title = "Telegram"
+
+    root.update()
+    placements = []
+    real_toplevel = tk.Toplevel
+
+    class ObservedToplevel(real_toplevel):
+        def geometry(self, coordinates=None):
+            if coordinates is not None:
+                placements.append((self, coordinates, self.state(), bool(self.winfo_ismapped())))
+            return super().geometry(coordinates)
+
+    monkeypatch.setattr(tk, "Toplevel", ObservedToplevel)
+
+    def open_and_close_at_parent_center():
+        launch()
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        win = next(w for w in root.winfo_children()
+                   if isinstance(w, ObservedToplevel) and w.title() == title)
+        assert win.winfo_viewable()
+        left = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
+        top = root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 2
+        assert placements == [(win, f"+{left}+{top}", "withdrawn", False)]
+        assert abs(win.winfo_rootx() - left) <= 14 * scale
+        assert abs(win.winfo_rooty() - top) <= 34 * scale
+        win.destroy()
+        placements.clear()
+        return left, top
+
+    left, top = open_and_close_at_parent_center()
+    root.geometry("920x700+234+140")
+    root.update()
+    other_left, other_top = open_and_close_at_parent_center()
+    assert other_left > left and other_top > top
+
+
 def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(tk_window, monkeypatch):
     tk, root = tk_window
     from tkinter import scrolledtext, ttk
