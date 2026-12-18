@@ -1,0 +1,57 @@
+name: PR 19 popup centering Windows verification
+on:
+  push:
+    branches: ["ci/pr19-popup-centering-fb6c881c"]
+permissions:
+  contents: read
+concurrency:
+  group: pr19-popup-centering-windows-verification
+  cancel-in-progress: false
+jobs:
+  windows-offline:
+    name: Native Windows Tk and full offline tests
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      SOURCE_SHA: "fb6c881c5f9435025075b860c4e072ffa79fa026"
+      PR19_SHA: "f8370fc943571aa79cd71ebbab14cb66c6f03f5a"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'fb6c881c5f9435025075b860c4e072ffa79fa026'
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Verify exact candidate, tree and PR19 parent
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw "Unexpected source" }
+          if ((git rev-parse "HEAD^") -cne $env:PR19_SHA) { throw "PR19 parent mismatch" }
+          if ((git rev-parse "HEAD^{tree}") -cne "8e7748fd0963f4e4243a7905876498c298804103") { throw "PR19 popup tree mismatch" }
+          git log -1 --format="%H %T"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install repository-locked Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Prove native Tk and position all four popup types
+        shell: pwsh
+        run: |
+          python -c 'import tkinter; r = tkinter.Tk(); r.update(); assert r.tk.call("tk", "windowingsystem") == "win32"; print("Native Windows Tk:", r.tk.call("info", "patchlevel")); r.destroy()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $junit = Join-Path $env:RUNNER_TEMP "pr19-popup-centering.xml"
+          python -m pytest -q -ra tests/test_gui_smoke.py::test_popups_center_before_mapping_on_moved_main_window tests/test_gui_smoke.py::test_download_pending_entry_centers_dialog_on_moved_main_window --junitxml=$junit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$result = Get-Content -LiteralPath $junit -Raw
+          $cases = @($result.SelectNodes("//testcase"))
+          if ($cases.Count -ne 8 -or $result.SelectNodes("//testcase/skipped").Count -gt 0) { throw "All eight native popup geometry checks must pass without skips" }
+      - name: Run the complete offline regression suite
+        run: python -m pytest -q -ra
