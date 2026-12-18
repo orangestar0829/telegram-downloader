@@ -1,0 +1,57 @@
+name: PR 20 exact Windows merge verification
+on:
+  push:
+    branches: ["ci/pr20-7c7e857-windows-merge-gate"]
+permissions:
+  contents: read
+concurrency:
+  group: pr20-windows-merge-verification
+  cancel-in-progress: false
+jobs:
+  windows-offline:
+    name: Native Windows Tk and full offline tests
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      SOURCE_SHA: "7c7e857a9ac1446b75ee4db70638e6f3cbf4d282"
+      PR19_SHA: "f5381b6fb54f1b8ef16f48dc8dfec17e8beaadec"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '7c7e857a9ac1446b75ee4db70638e6f3cbf4d282'
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Verify exact candidate and PR19 ancestry
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw "Unexpected source" }
+          git merge-base --is-ancestor $env:PR19_SHA HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Not based on the expected PR19 commit" }
+          git log -1 --format="%H %T"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14.11"
+          architecture: x64
+      - name: Install repository-locked Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/requirements-windows-bootstrap.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes --no-build-isolation --only-binary=:all: --no-binary=pyaes -r packaging/requirements-windows.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Prove native Tk and the Bot regressions
+        shell: pwsh
+        run: |
+          python -c 'import tkinter; r = tkinter.Tk(); r.update(); assert r.tk.call("tk", "windowingsystem") == "win32"; print("Native Windows Tk:", r.tk.call("info", "patchlevel")); r.destroy()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $junit = Join-Path $env:RUNNER_TEMP "pr20-bot-validation.xml"
+          python -m pytest -q -ra tests/test_bot_page.py tests/test_bot_session.py --junitxml=$junit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$result = Get-Content -LiteralPath $junit -Raw
+          $cases = @($result.SelectNodes("//testcase"))
+          if ($cases.Count -eq 0 -or $result.SelectNodes("//testcase/skipped").Count -gt 0) { throw "Focused Bot tests must run without skips" }
+      - name: Run the complete offline regression suite
+        run: python -m pytest -q -ra
