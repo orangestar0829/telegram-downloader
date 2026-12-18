@@ -362,3 +362,20 @@ def test_a_scanned_folder_that_is_now_empty_offers_nothing_and_blocks_nothing(se
     # Its old files and old keywords no longer count: nothing to refilter, the other folder downloads.
     assert page.items.get_children() == ("photo:9011",) and "上次核实" not in page.item_count.cget("text")
     assert page.primary.cget("text").startswith("下载 1 个 · ") and page.secondary.cget("text") == "扫描 1 个"
+
+
+def test_a_folder_that_changed_and_came_back_to_its_old_count_asks_for_a_rescan(setup):
+    saved(setup.path, done(CITY, item(CITY, 1)))
+    state = BotState(setup.path, "default", 777)
+    for city in (Folder(1, "城市夜景", 0, 1), CITY):  # 3 -> 0 -> 3: new files, same count.
+        state.save_catalog(321, Catalog(777, (city, SEA, PETS)), "2026-12-17 15:00")
+    page = setup.make()
+    assert row(page, CITY) == "有变化，需重扫"
+    page.checked = {"城市夜景"}
+    page.render()
+    assert page.items.item("photo:9001", "values")[4] == "上次核实" and page.secondary.cget("text") == "扫描 1 个"
+    # Only a complete rescan makes the folder current again.
+    state.save_folder(321, done(CITY, item(CITY, 2)))
+    page._load_state()
+    page.render()
+    assert row(page, CITY) == "✓ 1 个附件" and page.items.item("photo:9002", "values")[4] == ""

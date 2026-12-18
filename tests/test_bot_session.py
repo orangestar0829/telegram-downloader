@@ -4,6 +4,7 @@ Every Bot, panel and item is synthetic. No real account, chat or media.
 """
 import asyncio
 import concurrent.futures
+import json
 from dataclasses import replace
 import threading
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import pytest
 from tests.bot_fixtures import DEMO
 from tests.test_bot_scan import BOT, HANDLE, Client, detail, msg, page, partial, photo, terminal, video, welcome
 from tgdl import bot_session, bot_scan as engine
-from tgdl.bot_state import BotState, combine, folder_status
+from tgdl.bot_state import BotState, FolderResult, combine, folder_status
 
 ME = 222
 ACCOUNT = "default"
@@ -275,6 +276,62 @@ def test_refilter_applies_new_keywords_by_message_id_without_any_click(tmp_path)
     outcome = bot_session.refilter(app, context(), user=ME, results=(new,), status=lambda *_: None,
                                    cancel=threading.Event(), on_folder=lambda _: None).result()
     assert outcome.stopped == FIRST and "重新扫描" in outcome.error
+
+
+@pytest.mark.parametrize("earlier_build", [False, True])
+def test_refiltering_after_a_stopped_rescan_keeps_the_list_marked_as_earlier(tmp_path, earlier_build):
+    chat = Chat(FIRST)
+    scan(chat, (FIRST,))
+    state(tmp_path).save_folder(ME, FolderResult(FIRST, "stopped", "2026-12-18 10:00", "菜单对不上"))
+    path = state(tmp_path).path
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["bots"][str(BOT)]["folders"]["首个目录"]["outdated"] is True
+    if earlier_build:  # As saved before the flag existed: a reason alone must still count.
+        del raw["bots"][str(BOT)]["folders"]["首个目录"]["outdated"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    old = state(tmp_path).load()[3]["首个目录"]
+    assert old.done and old.reason and old.outdated
+    outcome = bot_session.refilter(App(chat), context(keywords=("新广告词",)), user=ME, results=(old,),
+                                   status=lambda *_: None, cancel=threading.Event(),
+                                   on_folder=lambda _: None).result()
+    assert outcome.finished == 1
+    new = state(tmp_path).load()[3]["首个目录"]
+    # New keywords applied, but re-reading old messages is not a rescan: still the earlier list.
+    assert new.keywords == ("新广告词",) and not new.reason and new.outdated
+    assert folder_status(FIRST, new) == ("有变化，需重扫", "accent")
+
+
+def test_a_refilter_that_failed_once_and_then_succeeds_is_current_again(tmp_path):
+    chat = Chat(FIRST)
+    scan(chat, (FIRST,))
+
+    def refilter(result):
+        return bot_session.refilter(App(chat), context(keywords=("新广告词",)), user=ME, results=(result,),
+                                    status=lambda *_: None, cancel=threading.Event(),
+                                    on_folder=lambda _: None).result()
+
+    kept = chat.rows.pop(105)  # A passing hiccup: one message cannot be read back this time.
+    assert refilter(state(tmp_path).load()[3]["首个目录"]).stopped == FIRST
+    failed = state(tmp_path).load()[3]["首个目录"]
+    assert failed.done and failed.reason and not failed.outdated
+    assert folder_status(FIRST, failed) == ("⚠ 已停", "warn")
+    chat.rows[105] = kept
+    assert refilter(failed).finished == 1
+    new = state(tmp_path).load()[3]["首个目录"]
+    assert not new.reason and not new.outdated and new.keywords == ("新广告词",)
+    assert folder_status(FIRST, new)[1] == "ok"
+
+
+def test_a_list_that_already_disagreed_in_an_earlier_build_still_marks_the_result(tmp_path):
+    scan(Chat(OTHER), (OTHER,))
+    store = state(tmp_path)
+    store.save_catalog(ME, engine.Catalog(BOT, (FIRST, SECOND, replace(OTHER, count=0))), "2026-12-18 10:00")
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+    del raw["bots"][str(BOT)]["folders"]["未选目录"]["outdated"]  # As an earlier build left it.
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    assert not store.load()[3]["未选目录"].outdated
+    store.save_catalog(ME, CATALOG, "2026-12-18 11:00")  # The old count again.
+    assert store.load()[3]["未选目录"].outdated
 
 
 def test_enqueue_freezes_the_rules_save_path_for_each_file(tmp_path):

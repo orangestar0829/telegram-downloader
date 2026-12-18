@@ -341,7 +341,8 @@ class BotPage(ttk.Frame):
 
     def _up_to_date(self, folder):
         result = self.results.get(folder_key(folder))
-        return bool(result and result.done and not result.reason and result.folder.count == folder.count)
+        return bool(result and result.done and not result.reason and not result.outdated
+                    and result.folder.count == folder.count)
 
     def _twins(self):
         """Names listed more than once: saved results cannot tell them apart, so they stay locked."""

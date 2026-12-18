@@ -244,10 +244,12 @@ def refilter(app, ctx: BotContext, *, user: int, results, status, cancel, on_fol
                 manifest = await refilter_folder(client, bot, old.folder, old.message_ids, ctx.keywords)
             except BotError as exc:
                 result = FolderResult(old.folder, "stopped", now_text(), str(exc))
-                await finish_file_write(state.save_folder, user, result)
+                await finish_file_write(state.save_folder, user, result, rescan=False)
                 on_folder(result)
                 return ScanOutcome(position - 1, old.folder, str(exc))
-            result = FolderResult(old.folder, "done", now_text(), "", manifest, old.message_ids, ctx.keywords)
+            # Re-reading old messages is not a rescan: an outdated list stays outdated.
+            result = FolderResult(old.folder, "done", now_text(), "", manifest, old.message_ids, ctx.keywords,
+                                  old.outdated)
             await finish_file_write(state.save_folder, user, result)
             on_folder(result)
         return ScanOutcome(len(results))

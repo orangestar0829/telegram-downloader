@@ -36,6 +36,9 @@ class FolderResult:
     manifest: Manifest | None = None
     message_ids: tuple[int, ...] = ()  # Every message of the folder, for re-filtering by ID.
     keywords: tuple[str, ...] = ()     # Ad keywords that produced this manifest.
+    # The folder list disagreed with this result since, or a rescan or re-read stopped.
+    # A matching count alone never makes it current again; only a full rescan does.
+    outdated: bool = False
 
     @property
     def done(self):
@@ -44,6 +47,15 @@ class FolderResult:
 
 def folder_key(folder: Folder) -> str:
     return " ".join(folder.name.split()).casefold()
+
+
+def _counts(rows) -> dict:
+    """Folder key -> count for saved ``[page, number, name, count]`` rows; None for a repeated name."""
+    counts = {}
+    for row in rows:
+        key = " ".join(row[2].split()).casefold()
+        counts[key] = None if key in counts else row[3]
+    return counts
 
 
 def _item_row(item: Item):
@@ -140,12 +152,15 @@ class BotState:
         numbers = [m[k] for k in ("received", "filtered", "filtered_groups", "count_only")]
         ids = raw["message_ids"]
         keywords = raw["keywords"]
+        # Files saved before the flag existed: a reason on a finished result came from a stop.
+        outdated = raw.get("outdated", bool(reason))
         if (any(type(n) is not int or n < 0 for n in numbers) or numbers[0] != folder.count
                 or not isinstance(ids, list) or not all(_positive(i) for i in ids)
-                or not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords)):
+                or not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords)
+                or type(outdated) is not bool):
             raise ValueError
         manifest = Manifest(self.bot_id, items, numbers[1], (folder,), numbers[0], numbers[2], members, numbers[3])
-        return FolderResult(folder, status, scanned_at, reason, manifest, tuple(ids), tuple(keywords))
+        return FolderResult(folder, status, scanned_at, reason, manifest, tuple(ids), tuple(keywords), outdated)
 
     def _update(self, telegram_id: int, change):
         with _LOCK:
@@ -159,14 +174,35 @@ class BotState:
             AccountRegistry._write_json(self.path, snapshot)
 
     def save_catalog(self, telegram_id: int, catalog: Catalog, read_at: str):
+        now = _counts([f.page, f.number, f.name, f.count] for f in catalog.folders)
+
         def change(entry):
+            try:
+                before = _counts(entry["catalog"]["folders"])
+            except (KeyError, IndexError, TypeError, AttributeError):
+                before = None
             entry["catalog"] = {
                 "read_at": read_at, "display_name": catalog.display_name,
                 "folders": [[f.page, f.number, f.name, f.count] for f in catalog.folders],
             }
+            # A folder whose count differs now, or already differed in the list saved
+            # before (or that is gone), has changed since its scan. Remember that, so a
+            # later list with the old count again cannot pass it as current.
+            folders = entry.get("folders")
+            for key, raw in (folders.items() if isinstance(folders, dict) else ()):
+                try:
+                    count = raw["folder"][3]
+                    changed = raw["status"] == "done" and (
+                        count != now.get(key) or (before is not None and count != before.get(key)))
+                except (KeyError, IndexError, TypeError):
+                    continue  # A damaged entry already loads as not scanned.
+                if changed:
+                    raw["outdated"] = True
         self._update(telegram_id, change)
 
-    def save_folder(self, telegram_id: int, result: FolderResult):
+    def save_folder(self, telegram_id: int, result: FolderResult, *, rescan: bool = True):
+        """Save one folder. A stop on top of finished files keeps them; if it was a
+        rescan (not a re-read by ``refilter``), they are outdated until a full rescan."""
         f = result.folder
         raw = {"folder": [f.page, f.number, f.name, f.count], "status": result.status,
                "scanned_at": result.scanned_at, "reason": result.reason}
@@ -180,6 +216,7 @@ class BotState:
                     "filtered_groups": m.filtered_groups, "count_only": m.count_only,
                 },
                 "message_ids": list(result.message_ids), "keywords": list(result.keywords),
+                "outdated": result.outdated,
             }
 
         def change(entry):
@@ -189,7 +226,12 @@ class BotState:
             if result.status == "stopped" and folder_key(f) in folders:
                 previous = folders[folder_key(f)]
                 if isinstance(previous, dict) and previous.get("status") == "done":
-                    # Keep the finished files available; only record why the rescan stopped.
+                    # Keep the finished files available and record why it stopped. A failed
+                    # re-read may be a passing error; a successful retry makes them current.
+                    if rescan:
+                        previous["outdated"] = True
+                    else:
+                        previous.setdefault("outdated", bool(previous.get("reason")))  # Older file.
                     previous["reason"] = result.reason
                     return
             folders[folder_key(f)] = raw
@@ -228,6 +270,8 @@ def folder_status(current: Folder, result: FolderResult | None, downloaded=froze
     change = current.count - result.folder.count
     if change:
         return (f"有更新 +{change}" if change > 0 else "有变化，需重扫"), "accent"
+    if result.outdated:
+        return "有变化，需重扫", "accent"
     items = result.manifest.items
     if items and all((i.kind, i.media_id) in downloaded for i in items):
         return "已全部下载", "ok"
