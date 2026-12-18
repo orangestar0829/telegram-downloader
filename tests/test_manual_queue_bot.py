@@ -6,19 +6,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.bot_fixtures import DEMO, enabled, plugin
-from tests.test_miaomiao_queue import Session, _msg
-from tgdl import miaomiao_queue
+from tests.test_bot_queue import Session, _msg
+from tgdl import bot_queue
+from tgdl.bot_session import run_queued_batch
 from tgdl.manual_queue import DestinationBudget, DestinationSpaceBusy, ManualQueue, OrdinaryPaused
-from tgdl.miaomiao_bridge import run_queued_batch
-from tgdl.miaomiao_preferences import BotPreferences
 from tgdl.slots import make_plan
 
 
 def _accepted(store, ticket):
-    return store.accept(miaomiao_queue.SOURCE_KEY, ticket.account_id, "[自定义]\nBot",
-                        miaomiao_queue.pack_ticket(ticket), len(ticket.selected_items),
-                        hints=miaomiao_queue.naming_hints(ticket))
+    return store.accept(bot_queue.SOURCE_KEY, ticket.account_id, "[自定义]\nBot",
+                        bot_queue.pack_ticket(ticket), len(ticket.selected_items),
+                        hints=bot_queue.naming_hints(ticket))
 
 
 def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeypatch):
@@ -28,9 +26,8 @@ def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeyp
     session.slots.configure(make_plan((("a", 4, ({"peer_id": 9001, "mode": "realtime"},)),)))
     reserved = session.slots.acquire("a", 4, 9001, file_key=(9001, 2))
     assert reserved is not None
-    monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: tmp_path / "bot")
-    enabled(tmp_path / "bot", "a", DEMO)
-    monkeypatch.setattr(miaomiao_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
+    monkeypatch.setattr(bot_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
     store = ManualQueue(tmp_path / "queue" / "test.sqlite3")
     ticket = session.ticket(*(_msg(i, 1000 + i) for i in range(40, 57)))
     batch = _accepted(store, ticket)
@@ -87,18 +84,16 @@ def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeyp
 def test_legacy_date_is_read_then_frozen_resend_cannot_rename(tmp_path, monkeypatch):
     session = Session(tmp_path)
     session.account = "a"
-    monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: tmp_path / "bot")
-    session.plugin = plugin(plugin_id=miaomiao_queue.SOURCE_KEY)
-    prefs = enabled(tmp_path / "bot", "a", session.plugin)
-    monkeypatch.setattr(miaomiao_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
+    monkeypatch.setattr(bot_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
     store = ManualQueue(tmp_path / "tasks.sqlite3")
     fixture_media_id = 7171717171717171717
     first = _msg(8149, fixture_media_id)
     first.date = datetime(2026, 12, 15, 23, 59, 59, tzinfo=timezone.utc)
-    payload = miaomiao_queue.pack_ticket(session.ticket(first))
+    payload = bot_queue.pack_ticket(session.ticket(first))
     payload["items"][0][-2] = ""  # A restored old scan never stored message dates.
-    hint, = miaomiao_queue.naming_hints(session.ticket(first))
-    batch = store.accept(miaomiao_queue.SOURCE_KEY, "a", "Bot", payload, 1, hints=((hint[0], None),))
+    hint, = bot_queue.naming_hints(session.ticket(first))
+    batch = store.accept(bot_queue.SOURCE_KEY, "a", "Bot", payload, 1, hints=((hint[0], None),))
     assert asyncio.run(run_queued_batch(batch, store, session, session.settings,
                                        slots=session.slots)).downloaded == 1
     expected = session.settings.download_dir / "Bot/777/3-2/videos" / f"20261215_{fixture_media_id}.mp4"
@@ -106,14 +101,10 @@ def test_legacy_date_is_read_then_frozen_resend_cannot_rename(tmp_path, monkeypa
     assert store.pending("a") == ()
     newer = _msg(8181, fixture_media_id)
     newer.date = datetime(2026, 12, 16, 0, 0, 1, tzinfo=timezone.utc)
-    # Neither the displayed alias nor a newer ruleset may change the identity.
-    prefs.set_alias(777, "Renamed", expected=session.plugin.pin)
-    session.plugin = plugin(plugin_id=miaomiao_queue.SOURCE_KEY, plugin_version="1.1.0")
-    prefs.store.install(session.plugin)
-    prefs.enable(session.plugin.pin)
+    # Neither a new display name nor a newer rules file may change the identity.
     resent = session.ticket(newer)
-    new_batch = store.accept(miaomiao_queue.SOURCE_KEY, "a", prefs.alias(777),
-                             miaomiao_queue.pack_ticket(resent), 1, hints=miaomiao_queue.naming_hints(resent))
+    new_batch = store.accept(bot_queue.SOURCE_KEY, "a", "Renamed",
+                             bot_queue.pack_ticket(resent), 1, hints=bot_queue.naming_hints(resent))
     assert new_batch.display == "Renamed"
     assert store.freeze_name(new_batch, 0, f"20261216_{fixture_media_id}") == expected.stem
     report = asyncio.run(run_queued_batch(new_batch, store, session, session.settings, slots=session.slots))
@@ -153,27 +144,13 @@ def test_zero_ordinary_slots_does_not_touch_realtime_lane(tmp_path, monkeypatch)
     session = Session(tmp_path)
     session.account = "a"
     session.slots.configure(make_plan((("a", 1, ({"peer_id": 9001, "mode": "realtime"},)),)))
-    monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: tmp_path / "bot")
-    enabled(tmp_path / "bot", "a", DEMO)
-    monkeypatch.setattr(miaomiao_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
+    monkeypatch.setattr(bot_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
     store = ManualQueue(tmp_path / "tasks.sqlite3")
     batch = _accepted(store, session.ticket(_msg(100, 700000)))
     report = asyncio.run(run_queued_batch(batch, store, session, session.settings, slots=session.slots))
     assert report.remaining == 1 and "普通下载名额" in report.error and not session.transfers
     assert store.remaining(batch) == (0,)
-
-
-def test_account_specific_bot_alias_and_valid_username_only(tmp_path):
-    one, two = BotPreferences(tmp_path, "first"), BotPreferences(tmp_path, "second")
-    assert not one.username()
-    one.remember("@fixture_bot")
-    one.set_alias(70, "资源")
-    with pytest.raises(ValueError):
-        one.remember("not verified")
-    assert one.username() == "@fixture_bot" and not two.username()
-    assert one.alias(70) == "资源" and not one.alias(71) and not two.alias(70)
-    one.set_alias(70, "")
-    assert not one.alias(70) and one.username() == "@fixture_bot"
 
 
 def test_distinct_source_names_cannot_override_the_first_consent(tmp_path):
@@ -209,8 +186,7 @@ def test_durable_concurrent_ssd_measurement_requeues_without_holding_ordinary_sl
     realtime = session.slots.acquire("a", 4, 9001, file_key=(9001, 2))
     assert realtime is not None
     monkeypatch.setattr(cache_budget, "_budgets", {})
-    monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: tmp_path / "bot")
-    enabled(tmp_path / "bot", "a", DEMO)
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
     monkeypatch.setattr(cache_budget.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
     first_probe, allow_measure = Event(), Event()
     payload = b"x" * (17 * 2**20)
@@ -290,32 +266,6 @@ def test_durable_concurrent_ssd_measurement_requeues_without_holding_ordinary_sl
     assert all(budget.active_bytes == 0 and not budget._waiters for budget in cache_budget._budgets.values())
 
 
-def test_legacy_handoff_reads_exact_original_and_accepts_only_verified_date(tmp_path, monkeypatch):
-    from dataclasses import replace
-    from unittest.mock import Mock
-    from tgdl.miaomiao_bot import BotError
-
-    session = Session(tmp_path)
-    messages = (_msg(10, 81, group=189), _msg(11, 82, group=189), _msg(12, 83))
-    first = session.ticket(*messages, select=[0])
-    old_item = replace(first.selected_items[0], message_day="", media_suffix="")
-    old = miaomiao_queue.prepare_download(
-        replace(first.manifest, items=(old_item, *first.manifest.items[1:]),
-                album_members=(old_item, *first.manifest.album_members[1:])),
-        (old_item,), account_id="a", user_id=session.me, bot_username=first.bot_username,
-        keywords=first.keywords, output_dir=first.output_dir, plugin_pin=first.plugin_pin,
-    )
-    check = Mock()
-    ready = asyncio.run(miaomiao_queue.fill_legacy_dates(session, old, check=check, plugin=DEMO))
-    assert session.fetches == [[10, 11]] and not session.transfers
-    assert ready.selected_items[0].message_day == "20260101" and ready.selected_items[0].media_suffix == ".mp4"
-    assert miaomiao_queue.naming_hints(ready)[0][1] == "20260101_81"
-    session.messages.pop(11)
-    with pytest.raises(BotError):
-        asyncio.run(miaomiao_queue.fill_legacy_dates(session, old, check=check, plugin=DEMO))
-    assert not session.transfers
-
-
 def test_same_client_identity_change_between_refetch_and_first_request_fails_closed(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     from tgdl import downloader
@@ -323,9 +273,8 @@ def test_same_client_identity_change_between_refetch_and_first_request_fails_clo
     session = Session(tmp_path)
     session.account = "a"
     session._self_id = session.me
-    monkeypatch.setattr(miaomiao_queue, "data_dir", lambda: tmp_path / "bot")
-    enabled(tmp_path / "bot", "a", DEMO)
-    monkeypatch.setattr(miaomiao_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
+    monkeypatch.setattr(bot_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
     ticket = session.ticket(_msg(801))
     store = ManualQueue(tmp_path / "tasks.sqlite3")
     batch = _accepted(store, ticket)

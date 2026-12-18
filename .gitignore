@@ -31,6 +31,7 @@ tgdl/_defaults.py
 
 # Local Bot state and private rule packages (source-mode data root)
 /plugins/
+/bots/
 /miaomiao/
 /manual-downloads.sqlite3*
 **/bot-plugin-*.zip

@@ -639,26 +639,24 @@ def _bot_stages(download_dir, errors):
         yield from _bot_stages_in(namespace, errors)
 
 
-def _bot_stages_in(namespace, errors):
+# A Bot save path has at most five directory levels, the first being "Bot".
+_BOT_DEPTH = 4
+
+
+def _bot_stages_in(namespace, errors, depth=_BOT_DEPTH):
+    """Owned staging folders anywhere in the Bot layout; never follows a link."""
     with _scan_at(namespace, errors):
         if not _plain_directory(namespace):
             return
-        for bot in namespace.iterdir():
-            with _scan_at(bot, errors):
-                if not re.fullmatch(r"[1-9][0-9]{0,18}", bot.name) or not _plain_directory(bot):
-                    continue
-                for folder in bot.iterdir():
-                    with _scan_at(folder, errors):
-                        if not (re.fullmatch(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}", folder.name)
-                                and _plain_directory(folder)):
-                            continue
-                        for kind in ("photos", "videos", "archives"):
-                            leaf = folder / kind
-                            cache = temporary_root(leaf)
-                            if _plain_directory(leaf) and _plain_directory(cache):
-                                for stage in cache.iterdir():
-                                    if stage.name.startswith(CANDIDATE_PREFIXES) and _plain_directory(stage):
-                                        yield stage
+        cache = temporary_root(namespace)
+        if _plain_directory(cache):
+            for stage in cache.iterdir():
+                if stage.name.startswith(CANDIDATE_PREFIXES) and _plain_directory(stage):
+                    yield stage
+        if depth:
+            for child in namespace.iterdir():
+                if child.name != CACHE_DIR and not child.name.startswith("."):
+                    yield from _bot_stages_in(child, errors, depth - 1)
 
 
 def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
@@ -678,7 +676,9 @@ def inspect_cleanup(ssd_dir: Path | None, download_dir: Path | None, *,
         if candidate in bot_stages:
             # Recheck from the namespace down before reading even the marker.
             try:
-                if not all(_plain_directory(p) for p in (*reversed(candidate.parents[:5]), candidate)):
+                chain = [p for p in candidate.parents if download_dir is not None
+                         and Path(download_dir) in (p, *p.parents)]
+                if not chain or not all(_plain_directory(p) for p in (*reversed(chain), candidate)):
                     continue
             except OSError as exc:
                 result.failed.append(f"扫描目录失败 {candidate}: {exc}")
