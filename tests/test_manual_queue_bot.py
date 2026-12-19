@@ -19,6 +19,56 @@ def _accepted(store, ticket):
                         hints=bot_queue.naming_hints(ticket))
 
 
+_DURABLE_IDLE_SECONDS = 8
+
+
+class _DurableDrain:
+    """Expire after the last real checkpoint, even if callback delivery lags."""
+
+    def __init__(self, count):
+        self.count = count
+        self.positions = []
+        self.seen = set()
+        self.timeout = None
+
+    def record(self, position, committed_at, delivered_at):
+        self.positions.append(position)  # Preserve repeats/invalid positions for the final assertion.
+        if type(position) is not int or not 0 <= position < self.count or position in self.seen:
+            return
+        self.seen.add(position)
+        if self.timeout is None or self.timeout.expired():
+            return
+        deadline = self.timeout.when()
+        renewed = committed_at + _DURABLE_IDLE_SECONDS
+        if committed_at < deadline and renewed > max(deadline, delivered_at):
+            self.timeout.reschedule(renewed)
+
+
+def test_durable_drain_extends_only_for_new_in_time_commits():
+    drain = _DurableDrain(7)
+    state = SimpleNamespace(deadline=8, expired=False)
+    drain.timeout = SimpleNamespace(
+        when=lambda: state.deadline, expired=lambda: state.expired,
+        reschedule=lambda deadline: setattr(state, "deadline", deadline),
+    )
+    drain.record(0, 8, 8)  # The deadline passed, but the timer's callback has not run.
+    assert state.deadline == 8
+    drain.record(1, 3, 8.1)  # Commit was on time; callback delivery was late.
+    assert state.deadline == 11
+    drain.record(1, 9, 9)
+    drain.record(-1, 9, 9)
+    drain.record(7, 9, 9)
+    drain.record(2, 2, 9)  # Out-of-order delivery must not shorten the wait.
+    assert state.deadline == 11
+    drain.record(3, 10, 19)  # Even the refreshed deadline is already past.
+    assert state.deadline == 11
+    drain.record(4, 10, 10.1)
+    assert state.deadline == 18
+    state.expired = True
+    drain.record(5, 17, 17)
+    assert state.deadline == 18
+
+
 def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeypatch):
     session = Session(tmp_path)
     session.account = "a"
@@ -44,6 +94,19 @@ def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeyp
         active = set()
         max_active = 0
         completions = []
+        durable = _DurableDrain(len(ticket.selected_items))
+        loop = asyncio.get_running_loop()
+        complete = second.completed
+
+        def durable_progress(position, committed_at):
+            durable.record(position, committed_at, loop.time())
+
+        def record_completion(job, position):
+            assert (job.key, job.account) == (batch.key, batch.account)
+            complete(job, position)
+            loop.call_soon_threadsafe(durable_progress, position, loop.time())
+
+        monkeypatch.setattr(second, "completed", record_completion)
 
         async def native(media, *, file, progress_callback):
             nonlocal max_active
@@ -69,10 +132,28 @@ def test_durable_handoff_17_items_uses_3_actual_ordinary_slots(tmp_path, monkeyp
         try:
             await asyncio.wait_for(entered.wait(), 4)
             assert len(active) == 3 and session.slots.base_in_use("a") == 4
-        finally:
             release.set()
-        report = await asyncio.wait_for(task, 8)
+            # This is a concurrency/durability check, not a throughput
+            # benchmark. Guard a stuck drain, not the aggregate cost of
+            # publishing and durably recording 17 files on a shared runner.
+            async with asyncio.timeout(_DURABLE_IDLE_SECONDS) as durable.timeout:
+                report = await task
+        except TimeoutError:
+            if durable.timeout is None or not durable.timeout.expired():
+                raise
+            pytest.fail(
+                f"No durable queue progress for {_DURABLE_IDLE_SECONDS}s: {len(durable.positions)}/17 committed, "
+                f"{len(session.transfers)}/17 started, {len(active)} transferring.",
+                pytrace=False,
+            )
+        finally:
+            durable.timeout = None
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         assert (report.downloaded, report.remaining, max_active) == (17, 0, 3)
+        assert sorted(durable.positions) == list(range(17))
         assert len(completions) == 17 and all("[下载完成]" in line for line in completions)
         assert len(set(session.transfers)) == 17
 
