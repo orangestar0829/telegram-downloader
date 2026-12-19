@@ -28,3 +28,13 @@ TelegramDownloader-*-portable-win64.zip
 tgdl/_defaults.py
 .idea/
 .vscode/
+
+# Local Bot state and private rule packages (source-mode data root)
+/plugins/
+/bots/
+/miaomiao/
+/manual-downloads.sqlite3*
+**/bot-plugin-*.zip
+/rules.json
+/manifest.json
+/private-rules/

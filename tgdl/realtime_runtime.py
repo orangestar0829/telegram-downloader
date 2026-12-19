@@ -10,9 +10,11 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, nullcontext
+from collections.abc import Callable
+from copy import copy
 from weakref import WeakValueDictionary
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tgdl import preview_policy
 from tgdl.disk_probe import _volume as disk_volume_key
@@ -20,7 +22,96 @@ from tgdl.disk_probe import (
     disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
     read_recovery_disk, read_ssd,
 )
-from tgdl.history import MARKER_OPEN_DELAYS, DownloadHistory, MarkerOpenDeferred, PendingMedia
+from tgdl.history import (
+    MARKER_OPEN_DELAYS, PUSH_RECHECK_SECONDS, DownloadHistory, MarkerOpenDeferred, PendingMedia, PushRecheck,
+)
+from tgdl.realtime import FRESH_PUSH_SECONDS, MAX_FRESH_PUSHES, PushReceipt
+
+
+QUEUED_PUSH_SECONDS = 300.0  # From the original first live receipt, not from claim.
+_QUEUED_PROOF_TIMEOUT = 0.15
+
+
+def _retained_dc(client):
+    dc = getattr(getattr(client, "session", None), "dc_id", None)
+    return dc if type(dc) is int and dc > 0 else None
+
+
+def _getfile_delay(client):
+    """Read Telethon's wall-clock deadline without clearing or shortening it."""
+    from telethon.tl.functions.upload import GetFileRequest
+
+    waits = getattr(client, "_flood_waited_requests", None)
+    if not isinstance(waits, dict):
+        return float("inf")
+    due = waits.get(GetFileRequest.CONSTRUCTOR_ID, 0)
+    if type(due) not in (int, float) or not 0 <= due < float("inf"):
+        return float("inf")
+    if not due:
+        return 0
+    now = time.time()
+    return max(0, due - now) if due <= now + QUEUED_PUSH_SECONDS else float("inf")
+
+
+def _can_retain(client, received):
+    # Unknown waits and waits outlasting the original hint stay on the
+    # ordinary metadata path. A temporary wait is NOT a change of binding.
+    remaining = max(0, QUEUED_PUSH_SECONDS - (time.monotonic() - received))
+    return _getfile_delay(client) <= remaining
+
+
+def _queued_media(message, dc):
+    """Copy only full remote media metadata, without caption, entities or thumbnails."""
+    from telethon.tl.types import (
+        Document, DocumentAttributeAudio, Message, MessageMediaDocument, MessageMediaPhoto, Photo,
+        PhotoSize, PhotoSizeProgressive, VideoSize,
+    )
+
+    from tgdl.downloader import _media_variant, _selected_photo_size
+
+    if (not isinstance(message, Message) or getattr(message, "noforwards", False)
+            or getattr(message, "ttl_period", None) is not None):
+        return None
+    media = message.media
+    if getattr(media, "ttl_seconds", None) is not None:
+        return None
+    raw = getattr(media, "document", None) or getattr(media, "photo", None)
+    # In 1.46 iter_download(Document) resolves Document.dc_id; the direct
+    # Input*Location uses the main sender. Accept only a matching known DC.
+    # This excludes an await for an exported sender before the first request.
+    if getattr(raw, "dc_id", None) != dc:
+        return None
+    if isinstance(media, MessageMediaDocument) and isinstance(media.document, Document):
+        if getattr(media, "alt_documents", None) or getattr(media, "video_cover", None):
+            return None
+        document = copy(media.document)
+        document.thumbs = document.video_thumbs = None
+        document.attributes = []
+        for attr in raw.attributes:
+            if isinstance(attr, DocumentAttributeAudio) and attr.waveform is not None:
+                attr = copy(attr)
+                attr.waveform = None
+            document.attributes.append(attr)
+        media = MessageMediaDocument(document=document)
+    elif isinstance(media, MessageMediaPhoto) and isinstance(media.photo, Photo):
+        try:
+            original = _selected_photo_size(media.photo)
+            if not isinstance(original, (PhotoSize, PhotoSizeProgressive, VideoSize)):
+                return None  # Inline media is not retained after the fast window.
+            photo = copy(media.photo)
+            photo.sizes = [size for size in photo.sizes if isinstance(size, (PhotoSize, PhotoSizeProgressive))]
+            photo.video_sizes = [size for size in photo.video_sizes or () if isinstance(size, VideoSize)]
+            if _selected_photo_size(photo) is not original:
+                return None
+        except (AttributeError, TypeError, ValueError):
+            return None  # An unknown variant doesn't alter existing push handling.
+        media = MessageMediaPhoto(photo=photo)
+    else:
+        return None
+    compact = Message(id=message.id, peer_id=message.peer_id, date=message.date, message="", media=media)
+    # The native direct path must use StreamWriter, not open a path before GetFile.
+    size, suffix = _media_variant(compact)
+    return compact if size is not None and suffix is not None else None
 
 
 @dataclass(frozen=True)
@@ -31,8 +122,84 @@ class FreshPush:
     entity: object
     generation: int
     received: float
-    durable: asyncio.Event
+    durable: asyncio.Event | None  # None means a claimed-only redelivery.
     service: object | None = None
+    context: object | None = None
+    selected: bool = False
+    retained_message: object | None = None
+    retained_wire: tuple[object, ...] | None = field(default=None, repr=False)
+    retained_dc: int | None = None
+
+    def for_transfer(self, *, retained=False):
+        # Only this task-local copy can outlive the selection window. Keep
+        # the receipt time and channel binding; neither is renewed by staging.
+        return replace(self, selected=True, retained_message=None,
+                       message=self.retained_message if retained else self.message)
+
+
+class RealtimeLookupInvalidated(Exception):
+    """Release the claim without counting an unverified read as a miss."""
+
+
+_RECEIPT_SECONDS = 600  # Identity only; never extends the media cache.
+_MAX_RECHECKS = 8
+_RECHECK_INTERVAL = 60
+
+
+@dataclass(frozen=True)
+class _LiveReceipt:
+    account: str
+    path: Path
+    context: object
+    generation: int
+    entity: object
+    received: float
+    committed: asyncio.Event
+    dc: int
+    wire: tuple = field(repr=False)
+
+    def current(self, ready, peer, account, path):
+        service = ready.service
+        if (service is None or ready.lookup_context(peer) is not self.context
+                or not self.committed.is_set() or self.account != account or self.path != path
+                or service.account_id != account or service.history.path != path
+                or not service.valid_push(peer, self.generation, self.entity)
+                or any(getattr(self.entity, flag, False) for flag in ("left", "min", "noforwards"))
+                or _retained_dc(service.client) != self.dc):
+            return False
+        wire = service.retained_transport()
+        return (wire is not None and len(wire) == len(self.wire)
+                and all(a is b for a, b in zip(wire, self.wire)))
+
+
+@dataclass
+class _PendingRecheck:
+    receipt: _LiveReceipt
+    due: float
+    deadline: float
+    token: str | None = field(default=None, repr=False)
+
+
+def _can_observe(message, key):
+    from telethon.tl.types import Message, MessageMediaDocument, MessageMediaPhoto, PeerChannel
+
+    return (isinstance(message, Message) and message.date is not None
+            and type(message.id) is int and 0 < message.id < 2**31
+            and isinstance(message.peer_id, PeerChannel) and (message.peer_id.channel_id, message.id) == key
+            and isinstance(message.media, (MessageMediaPhoto, MessageMediaDocument))
+            and not message.noforwards and message.ttl_period is None and message.media.ttl_seconds is None)
+
+
+def _probe_blocked(client):
+    # The ID iterator for a joined channel uses this exact RPC. GetFile
+    # and other methods keep their own waits, enforced on their own paths.
+    from telethon.tl.functions.channels import GetMessagesRequest
+
+    waits = getattr(client, "_flood_waited_requests", None)
+    if not isinstance(waits, dict):
+        return True
+    due = waits.get(GetMessagesRequest.CONSTRUCTOR_ID, 0)
+    return type(due) not in (int, float) or not 0 <= due <= time.time()
 
 
 class RealtimeDispatch:
@@ -45,35 +212,160 @@ class RealtimeDispatch:
         self.service = None
         self.queued = asyncio.Event()
         self.fresh: dict[tuple[int, int], FreshPush] = {}
-        self.recent: dict[tuple[int, int], float] = {}
+        self.recent: dict[tuple[int, int], tuple[object, int, float]] = {}
+        # Bounded, volatile permissions. No messages, captions, file references
+        # or credentials are copied into the ledger.
+        self.receipts: dict[tuple[int, int], _LiveReceipt] = {}
+        self.rechecks: dict[tuple[int, int], _PendingRecheck] = {}
+        self.next_recheck = 0.0  # Only actual submissions spend this interval.
+        self.recheck_reservation = None
+        self.recheck_reserved_until = 0.0
+        # At most one claimed lookup per file on this account's event loop.
+        self.lookups: dict[tuple[int, int], asyncio.Future] = {}
+
+    def lookup_context(self, peer):
+        lookup = getattr(self.service, "lookup_context", None)
+        return lookup(peer) if lookup is not None else self.service
 
     def push(self, item, job, message, entity, generation, durable):
         key = job.peer_id, job.message_id
-        now = time.monotonic()
-        if now - self.recent.get(key, -float("inf")) <= 30:
+        first_ready = False
+        if isinstance(durable, PushReceipt):
+            first_ready = durable.first_ready_push
+            received, durable = durable.received, durable.committed
+        else:
+            received = time.monotonic()
+        context = self.lookup_context(job.peer_id)
+        previous = self.recent.get(key)
+        if context is None or (previous is not None and previous[0] is context
+                               and previous[1] == generation and received - previous[2] <= FRESH_PUSH_SECONDS):
             return
         self.recent.pop(key, None)
-        self.recent[key] = now
+        self.recent[key] = context, generation, received
         while len(self.recent) > 256:
             self.recent.pop(next(iter(self.recent)))
-        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation, now, durable, self.service)
-        while len(self.fresh) > 64:
+        wire = dc = None
+        if first_ready and durable is not None and previous is None and key not in self.fresh:
+            transport = getattr(self.service, "retained_transport", None)
+            dc = _retained_dc(getattr(self.service, "client", None))
+            if transport is not None and dc is not None and _can_retain(self.service.client, received):
+                wire = transport()
+                if (wire is not None and key not in self.receipts and key not in self.rechecks
+                        and getattr(self.service, "account_id", None)
+                        and getattr(getattr(self.service, "history", None), "path", None)
+                        and _can_observe(message, key)):
+                    self.receipts[key] = _LiveReceipt(
+                        self.service.account_id, self.service.history.path,
+                        context, generation, entity, received, durable, dc, wire,
+                    )
+                    while len(self.receipts) > 256:
+                        self.receipts.pop(next(iter(self.receipts)))
+        try:
+            retained = _queued_media(message, dc) if wire is not None else None
+        except (AttributeError, IndexError, TypeError, ValueError):
+            retained = None  # The optional hint must not change fast-path admission.
+        self.fresh[key] = FreshPush(item.copy(), job, message, entity, generation,
+                                    received, durable, self.service, context,
+                                    retained_message=retained, retained_wire=wire if retained is not None else None,
+                                    retained_dc=dc if retained is not None else None)
+        while len(self.fresh) > MAX_FRESH_PUSHES:
             self.fresh.pop(next(iter(self.fresh)))
+        waiter = self.lookups.get(key)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
         self.queued.set()
 
     def valid(self, push):
         return (self.service is not None and self.service is push.service
+                and (push.selected or time.monotonic() - push.received <= FRESH_PUSH_SECONDS)
+                and self.lookup_context(push.job.peer_id) is push.context
                 and self.service.valid_push(push.job.peer_id, push.generation, push.entity))
 
-    def candidates(self):
+    def retained_binding(self, push):
+        if (push.retained_wire is None or push.retained_dc is None or self.service is not push.service
+                or self.lookup_context(push.job.peer_id) is not push.context
+                or any(getattr(push.entity, flag, False) for flag in ("left", "min", "noforwards"))
+                or _retained_dc(self.service.client) != push.retained_dc
+                or not _can_retain(self.service.client, push.received)
+                or not self.service.valid_push(push.job.peer_id, push.generation, push.entity)):
+            return False
+        wire = self.service.retained_transport()
+        return wire is not None and all(a is b for a, b in zip(wire, push.retained_wire))
+
+    def current_push(self, key):
+        push = self.fresh.get(key)
+        if push is not None and not self.valid(push):
+            if (push.retained_message is None or time.monotonic() - push.received > QUEUED_PUSH_SECONDS
+                    or not self.retained_binding(push)):
+                del self.fresh[key]
+            elif push.message is not push.retained_message:
+                # Same 64 slots. Drop the raw message as it leaves the fast lane.
+                self.fresh[key] = replace(push, message=push.retained_message)
+            return None
+        return push
+
+    def retained_push(self, key):
+        push = self.fresh.get(key)
+        if (push is not None and push.retained_message is not None and push.durable.is_set()
+                and FRESH_PUSH_SECONDS < time.monotonic() - push.received <= QUEUED_PUSH_SECONDS
+                and self.retained_binding(push)):
+            return push
+        return None
+
+    def _prune_rechecks(self):
+        for key, pending in tuple(self.rechecks.items()):
+            if (time.monotonic() > pending.due + _RECEIPT_SECONDS or time.time() >= pending.deadline
+                    or self.lookup_context(key[0]) is not pending.receipt.context):
+                del self.rechecks[key]
+
+    def offer_recheck(self, key, account, path, receipt, deadline):
+        self._prune_rechecks()
         now = time.monotonic()
-        for key, push in tuple(self.fresh.items()):
-            if now - push.received > 30 or not self.valid(push):
-                self.fresh.pop(key, None)
-        return sorted(self.fresh.values(), key=lambda p: (p.job.kind != "photo", p.received))
+        if (key in self.rechecks or len(self.rechecks) >= _MAX_RECHECKS
+                or not 0 <= now - receipt.received <= _RECEIPT_SECONDS
+                or not receipt.current(self, key[0], account, path)):
+            return False
+        self.rechecks[key] = _PendingRecheck(receipt, now + PUSH_RECHECK_SECONDS, deadline)
+        return True
+
+    def due_rechecks(self, account, peer, path):
+        if not self.rechecks:
+            return {}
+        self._prune_rechecks()
+        now = time.monotonic()
+        if (not self.rechecks or now < self.next_recheck
+                or (self.recheck_reservation is not None and now < self.recheck_reserved_until)
+                or _probe_blocked(self.service.client)):
+            return {}
+        return {key[1]: pending.deadline for key, pending in self.rechecks.items()
+                if key[0] == peer and pending.token is None and now >= pending.due
+                and pending.receipt.current(self, peer, account, path)}
+
+    def waiting_retained(self, account, peer, path):
+        """Hide only this account's reusable aged hints from this dispatch turn."""
+        if (not self.fresh or getattr(self.service, "account_id", None) != account
+                or getattr(getattr(self.service, "history", None), "path", None) != path
+                or not 0 < _getfile_delay(getattr(self.service, "client", None)) <= QUEUED_PUSH_SECONDS):
+            return {}
+        return {key[1]: push for key in self.fresh
+                if key[0] == peer and (push := self.retained_push(key)) is not None}
+
+    def candidates(self):
+        while self.receipts:
+            oldest = next(iter(self.receipts))
+            if time.monotonic() - self.receipts[oldest].received <= _RECEIPT_SECONDS:
+                break
+            del self.receipts[oldest]
+        self._prune_rechecks()
+        waiting = [push for key in tuple(self.fresh)
+                   if (push := self.current_push(key)) is not None and push.durable is not None]
+        return sorted(waiting, key=lambda p: (p.job.kind != "photo", p.received))
 
     def __contains__(self, peer):
         return self.service is not None and peer in self.service.ready_peers
+
+    def task_done(self, _task):
+        self.queued.set()
 
     async def wait(self, delay):
         try:
@@ -316,7 +608,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     job = push.job
     kind_dir = "photos" if job.kind == "photo" else "videos"
-    if preview_policy.skips(push.message) or not ready.valid(push):
+    if push.durable is None or preview_policy.skips(push.message) or not ready.valid(push):
         return
     watch = slots.watch_push(account, push.item)
     if watch is None:
@@ -396,7 +688,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             # Cache preparation can await after admission. Check the local
             # manual gate at first dispatch without blocking the event loop on disk.
             key = job.peer_id, job.message_id
-            return slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
+            return ready.valid(push) and slots.file_tasks.permits(key) and slots.begin_push_transport(watch)
 
         stats = DownloadStats()
         await _download_with_retry(
@@ -510,22 +802,347 @@ async def record_push_backoff(path, account, job, cooldown, *, current=lambda: T
     await asyncio.to_thread(write)
 
 
-def start_fresh(ready, slots, account, workers, active):
-    """Reserve an existing base lane first, then a configured realtime-only lane."""
+RACE_WAITING = object()
+
+
+def start_fresh(ready, slots, account, workers, active, burst=None, defer_race=False):
+    """Cover distinct files first; spare live lanes can still race a sibling."""
     if not isinstance(ready, RealtimeDispatch):
         return None
     waiting = ready.candidates()
-    for extra in (False, True):
+    if not waiting:
+        return None
+    can_borrow = burst is not None and not burst.ordinary_turn and slots.available(account, workers)
+    borrow_peers = ready.service.ready_peers if can_borrow else ()
+    # Account loops run on different threads. Rank and reserve under the same
+    # short coordinator lock, without an await or a ledger read in between.
+    with slots.realtime_write_guard():
+        uncovered, racing = [], []
         for push in waiting:
             key = push.job.peer_id, push.job.message_id
-            if key in active:
-                continue
-            slot = slots.acquire(account, workers, key[0], file_key=key,
-                                 realtime_item=push.item, extra=extra)
-            if slot is not None:
-                ready.fresh.pop(key, None)
-                return key, slot, push
+            if key not in active:
+                group = uncovered if slots.file_available(key) else racing
+                group.append((key, push))
+        # Only idle ordinary permits may cover a new file. Keep preemption
+        # and the mandatory return turn in the existing burst policy.
+        for group, lane in (
+            (uncovered, "base"), (uncovered, "extra"), (uncovered, "borrow"),
+            (racing, "base"), (racing, "extra"),
+        ):
+            for key, push in group:
+                if lane == "borrow" and key[0] not in borrow_peers:
+                    continue
+                if group is racing and defer_race:
+                    # Do not reserve or consume a duplicate while the caller
+                    # looks for distinct work outside the coordinator lock.
+                    if (slots.matches(account, push.item)
+                            and slots.available(account, workers, key[0], file_key=key,
+                                                extra=lane == "extra")):
+                        return RACE_WAITING
+                    continue
+                slot = slots.acquire(account, workers, key[0], file_key=key, realtime_item=push.item,
+                                     extra=lane == "extra", borrow=lane == "borrow")
+                if slot is None:
+                    continue
+                handed_off = False
+                try:
+                    # Slot reservation can block after the candidate snapshot.
+                    if ready.current_push(key) is not push:
+                        continue
+                    transfer = key, slot, push.for_transfer()
+                    if lane == "borrow":
+                        burst.borrowed.add(key)
+                    del ready.fresh[key]
+                    ready.receipts.pop(key, None)
+                    handed_off = True
+                    return transfer
+                finally:
+                    if not handed_off:
+                        slots.release(slot)
+                        if lane == "borrow":
+                            burst.borrowed.discard(key)
     return None
+
+
+@dataclass(frozen=True)
+class _QueuedClaim:
+    path: Path
+    account: str
+    key: tuple[int, int]
+    token: str = field(repr=False)
+
+
+@dataclass
+class ClaimedPushAdmission:
+    """A locally substituted message must survive staging until the first RPC."""
+    ready: RealtimeDispatch
+    push: FreshPush | None = None
+    claim: _QueuedClaim | None = field(default=None, repr=False)
+    _retained_current: Callable[[], bool] | None = field(default=None, repr=False)
+    _deferred: bool = False
+    empty_receipt: _LiveReceipt | None = field(default=None, repr=False)
+    empty_recheck: float | None = None
+
+    @classmethod
+    def for_claim(cls, ready, path, account, key, token):
+        return cls(ready, claim=_QueuedClaim(path, account, key, token))
+
+    @property
+    def used_retained(self):
+        return self._retained_current is not None
+
+    def current(self) -> bool:
+        if self.push is None:
+            return True
+        if self._retained_current is not None:
+            if self._deferred:
+                raise RealtimeLookupInvalidated  # Other chunk lanes must also stop.
+            push = self.push
+            if (time.monotonic() - push.received > QUEUED_PUSH_SECONDS
+                    or not self._retained_current() or not self.ready.retained_binding(push)):
+                return False
+            if _getfile_delay(push.service.client):
+                # A wait appeared while staging. Return the compact hint only
+                # if it has not been superseded; never evict a newer receipt.
+                self._deferred = True
+                key = push.job.peer_id, push.job.message_id
+                if (len(self.ready.fresh) < MAX_FRESH_PUSHES and key not in self.ready.fresh
+                        and self.ready.recent.get(key) == (push.context, push.generation, push.received)):
+                    self.ready.fresh[key] = replace(push, selected=False, retained_message=push.message)
+                raise RealtimeLookupInvalidated
+            return True
+        return self.ready.valid(self.push)
+
+    def __call__(self) -> bool:
+        if not self.current():
+            return False
+        self.push = None  # An already-started file can drain normally.
+        return True
+
+
+def claim_monitor_job(history, ready, account, job, *, before_race):
+    key = job.peer_id, job.message_id
+    if not isinstance(job, PushRecheck):
+        return history.try_claim(account, *key, before_race=before_race)
+    if (not isinstance(ready, RealtimeDispatch)
+            or ready.due_rechecks(account, job.peer_id, history.path).get(job.message_id) != job.first_deadline):
+        return None
+    token = history.try_claim(account, *key, before_race=before_race, recheck_after=job.first_deadline)
+    if token is not None:
+        ready.rechecks[key].token = ready.recheck_reservation = token
+        ready.recheck_reserved_until = time.monotonic() + _RECHECK_INTERVAL
+    return token
+
+
+def finish_monitor_miss(history, account, job, token, admission):
+    key = job.peer_id, job.message_id
+    if admission is None:
+        return history.finish_unreadable_claim(account, *key, token=token)
+    receipt = admission.empty_receipt
+
+    def offer(deadline):
+        return admission.ready.offer_recheck(key, account, history.path, receipt, deadline)
+
+    return history.finish_unreadable_claim(
+        account, *key, token=token, offer_recheck=offer if receipt else None,
+        recheck_after=admission.empty_recheck,
+    )
+
+
+async def _read_recheck(client, job, ready, slots, account, admission, current):
+    from telethon import TelegramClient
+    from telethon.tl.types import Document, Photo
+    from tgdl.realtime import _TailHistory
+
+    key = job.peer_id, job.message_id
+    claim = admission.claim if admission is not None else None
+    pending = ready.rechecks.get(key)
+    if (pending is None or pending.deadline != job.first_deadline or claim is None
+            or admission.ready is not ready or not claim.token or claim.token != pending.token
+            or claim.account != account or claim.key != key):
+        raise RealtimeLookupInvalidated
+    receipt = pending.receipt
+
+    def eligible():
+        return (current() and slots.file_tasks.permits(key) and ready.service.client is client
+                and receipt.current(ready, job.peer_id, account, claim.path)
+                and time.time() < pending.deadline
+                and pending.due <= time.monotonic() <= pending.due + _RECEIPT_SECONDS)
+
+    async def validate():
+        try:
+            allowed = await asyncio.wait_for(read_ledger(
+                DownloadHistory.retained_realtime_claim, claim.path, account, *key, claim.token, pending.deadline,
+            ), _QUEUED_PROOF_TIMEOUT)
+        except (OSError, sqlite3.Error, asyncio.TimeoutError):
+            raise RealtimeLookupInvalidated from None
+        if not allowed or not eligible():
+            raise RealtimeLookupInvalidated
+
+    def preflight():
+        # Recovery or proof can outlive a reservation. Never release a
+        # replacement, or reinsert a receipt pruned while we were waiting.
+        if (ready.rechecks.get(key) is not pending or pending.token != claim.token
+                or ready.recheck_reservation != claim.token or not eligible()):
+            raise RealtimeLookupInvalidated
+        if _probe_blocked(client):
+            # Both workers release this exact lease and slot without backoff.
+            # Keep the original due time and expiry; nothing was sent yet.
+            pending.token = None
+            raise RealtimeLookupInvalidated
+
+    def begin():
+        preflight()
+        del ready.rechecks[key]  # Even a server FloodWait spends the one read.
+        ready.recheck_reservation = None
+        ready.next_recheck = time.monotonic() + _RECHECK_INTERVAL
+        return True
+
+    async def read():
+        # Neither a duplicate push nor the five-minute hint may stand in for
+        # this ID read. Do not re-resolve a username, retry, or change client settings.
+        if isinstance(client, TelegramClient):
+            reader = _TailHistory(client, begin)
+            preflight()  # Telethon can sleep or pop a short wait before sender.send.
+            return await TelegramClient.get_messages(reader, receipt.entity, ids=job.message_id)
+        begin()
+        return await client.get_messages(receipt.entity, ids=job.message_id)
+
+    try:
+        await validate()
+        message = await asyncio.wait_for(read(), timeout=15)
+    finally:
+        # Cancellation or an inconclusive proof leaves the ordinary hour
+        # intact. Only an unsent, deferred read gave back its exact token.
+        if ready.recheck_reservation == claim.token:
+            ready.recheck_reservation = None
+        if ready.rechecks.get(key) is pending and pending.token == claim.token:
+            del ready.rechecks[key]
+    await validate()
+    if message is None:
+        admission.empty_recheck = pending.deadline
+    elif (not _can_observe(message, key)
+          or not (isinstance(message.photo, Photo) or isinstance(message.document, Document))):
+        # An edit can replace the media or mark it as protected/ephemeral.
+        # Keep the ordinary hour rather than authorizing a transfer from it.
+        raise RealtimeLookupInvalidated
+    elif isinstance(client, TelegramClient):
+        message._client = client  # _IDsIter bound this fresh result to the one-shot reader.
+    return receipt.entity, message
+
+
+async def resolve_realtime_message(client, item, job, ready, slots, account, *, admission=None):
+    """A claimed file can receive its own push while looking up a sibling's job."""
+    from tgdl.realtime import resolve_realtime_peer
+
+    key = job.peer_id, job.message_id
+
+    async def lookup():
+        entity = await resolve_realtime_peer(client, item["target"], expected_peer_id=job.peer_id)
+        return entity, await client.get_messages(entity, ids=job.message_id)
+
+    # Standalone, unbound transfers have no listener to validate against.
+    # A configured peer whose service went away must instead release its claim.
+    if not isinstance(ready, RealtimeDispatch) or (ready.service is None and "peer_id" not in item):
+        if isinstance(job, PushRecheck):
+            raise RealtimeLookupInvalidated
+        return await lookup()
+
+    service = ready.service
+    context = ready.lookup_context(job.peer_id)
+
+    def current():
+        return (context is not None and ready.service is service
+                and ready.lookup_context(job.peer_id) is context and slots.matches(account, item))
+
+    def use_push(push):
+        if admission is not None:
+            admission.push = push.for_transfer()
+        del ready.fresh[key]
+        return push.entity, push.message
+
+    if not current():
+        raise RealtimeLookupInvalidated
+    receipt = ready.receipts.pop(key, None)
+    if isinstance(job, PushRecheck):
+        return await _read_recheck(client, job, ready, slots, account, admission, current)
+    if receipt is not None and not receipt.committed.is_set():
+        receipt = None  # This account has not independently committed its observation.
+    push = ready.current_push(key)
+    if push is not None:
+        return use_push(push)
+
+    claim = admission.claim if isinstance(admission, ClaimedPushAdmission) else None
+    if (claim is not None and claim.token and claim.account == account and claim.key == key
+            and admission.ready is ready and getattr(service, "account_id", None) == account
+            and getattr(service, "client", None) is client
+            and getattr(getattr(service, "history", None), "path", None) == claim.path
+            and (aged := ready.retained_push(key)) is not None):
+        def eligible():
+            return current() and slots.file_tasks.permits(key)
+
+        try:
+            allowed = await asyncio.wait_for(read_ledger(
+                DownloadHistory.retained_realtime_claim, claim.path, account, *key, claim.token,
+            ), _QUEUED_PROOF_TIMEOUT)
+        except (OSError, sqlite3.Error, asyncio.TimeoutError):
+            # A wait can race even a failed proof. Keep the hint for a
+            # fresh claim instead of converting uncertainty into a miss.
+            if _getfile_delay(client) and ready.retained_push(key) is aged:
+                raise RealtimeLookupInvalidated from None
+            allowed = False  # No wait: preserve the normal lookup fallback.
+        if not eligible() or allowed is None or not ready.retained_binding(aged):
+            raise RealtimeLookupInvalidated
+        if allowed and ready.retained_push(key) is aged:
+            if _getfile_delay(client):
+                # A wait can start after selection, including during SQLite
+                # proof. Release this claim without consuming the receipt.
+                raise RealtimeLookupInvalidated
+            admission._retained_current = eligible
+            admission.push = aged.for_transfer(retained=True)
+            del ready.fresh[key]
+            return aged.entity, admission.push.message
+        push = ready.current_push(key)
+        if push is not None:
+            return use_push(push)
+
+    arrived = ready.lookups[key] = asyncio.get_running_loop().create_future()
+    request = asyncio.create_task(lookup())
+    try:
+        await asyncio.wait((request, arrived), return_when=asyncio.FIRST_COMPLETED)
+        if not request.done() and current() and ready.current_push(key) is None:
+            # The signal alone isn't a usable push (e.g. eviction).
+            await request
+    finally:
+        del ready.lookups[key]
+        cancelled_here = not request.done()
+        if cancelled_here:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        elif not request.cancelled():
+            # The owner may itself have been cancelled as the RPC failed.
+            request.exception()
+
+    # Completed RPC errors win, including one raised during cancellation.
+    result = None if cancelled_here and request.cancelled() else request.result()
+    # Cancellation cleanup can yield to a reconnect. Do not consume a newer
+    # generation's push, or penalize a deferred one for the old empty read.
+    if not current():
+        raise RealtimeLookupInvalidated
+    push = ready.current_push(key)
+    if result is not None and (push is None or getattr(result[1], "date", None) is not None):
+        ready.fresh.pop(key, None)
+        # Telethon can collapse inaccessible/deleted IDs to None. Never
+        # infer a deletion from absence or retry an explicit invalid reply.
+        if (result[1] is None and receipt is not None and not getattr(result[0], "noforwards", False)
+                and claim is not None and claim.account == account
+                and claim.key == key and admission.ready is ready and service.client is client
+                and receipt.current(ready, job.peer_id, account, claim.path)):
+            admission.empty_receipt = receipt
+        return result  # A dated reread can reflect an edit newer than the push.
+    if push is None:
+        raise RealtimeLookupInvalidated
+    return use_push(push)
 
 
 @dataclass
@@ -637,17 +1254,30 @@ async def recover_claimed(history, account, peer, mid, *, token):
 
 
 async def supervise(*, account_id, slots, ready, get_client, active, finished,
-                    path, log, generation=lambda: None, draining=lambda: False):
+                    path, log, generation=lambda: None, draining=lambda: False,
+                    recovery_allowed=lambda: True):
     # This interval checks only local lifecycle/config; no Telegram polling.
     from tgdl.realtime import RealtimeMonitor
 
-    service = history = client = previous_generation = None
+    service = history = client = previous_generation = recovery = None
+
+    async def stop_recovery():
+        nonlocal recovery
+        if recovery is not None:
+            if not recovery.done():
+                recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+            recovery = None
 
     async def close():
         nonlocal service, history
+        await stop_recovery()
         ready.service = None
         ready.fresh.clear()
         ready.recent.clear()
+        ready.receipts.clear()
+        ready.rechecks.clear()
+        ready.recheck_reservation = None
         try:
             if service is not None:
                 await service.close()
@@ -667,6 +1297,10 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                 if (service is not None and ((not rows and not keep_draining) or current_client is not client
                                              or current_generation is not previous_generation)):
                     await close()
+                if recovery is not None and (
+                    recovery.done() or not rows or not recovery_allowed()
+                ):
+                    await stop_recovery()
                 if service is not None and keep_draining:
                     service.drain()
                 if rows and current_client is not None:
@@ -678,9 +1312,32 @@ async def supervise(*, account_id, slots, ready, get_client, active, finished,
                             return ((active() or draining()) and generation() is owner_generation and
                                     get_client() is owner_client and slots.matches(account_id, item))
 
+                        def terminal(failure, owner_generation=current_generation, owner_client=client):
+                            nonlocal recovery
+                            owner_service = service
+
+                            def owns_recovery():
+                                return (not finished() and active() and recovery_allowed()
+                                        and service is owner_service and generation() is owner_generation
+                                        and get_client() is owner_client and bool(slots.streams(account_id)))
+
+                            def rehook():
+                                if owns_recovery():
+                                    owner_service.update(slots.streams(account_id))
+
+                            if recovery is not None and recovery.done():
+                                if not recovery.cancelled():
+                                    recovery.exception()
+                                recovery = None
+                            begin = getattr(owner_client, "begin_monitor_recovery", None)
+                            if begin is not None and recovery is None:
+                                recovery = begin(failure, owns_recovery, log, rehook)
+                            return recovery is not None
+
                         service = RealtimeMonitor(client, history, account_id, log=log,
                                                   is_current=current, on_queued=ready.queued.set,
                                                   on_push=ready.push, accepting=active,
+                                                  on_terminal_disconnect=terminal,
                                                   write_guard=slots.realtime_write_guard)
                         ready.service = service
                     service.update(rows)  # idempotent; also detects manual reconnect of this client

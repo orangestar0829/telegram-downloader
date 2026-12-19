@@ -95,7 +95,8 @@ from tgdl.windows_volume import is_registered_windows_mount, windows_volume_guid
 PHOTO_TYPES = {"photo"}
 VIDEO_TYPES = {"video", "animation"}
 ALL_TYPES = PHOTO_TYPES | VIDEO_TYPES
-_COPY_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int | None], asyncio.Lock] = WeakValueDictionary()
+_COPY_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, object], asyncio.Lock] = WeakValueDictionary()
+_SSD_PREVIEW_PUBLICATION_LANE = object()
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv"}
@@ -527,8 +528,26 @@ def peer_download_folder(download_dir: Path, title: str, entity: object, *,
         return folder
 
 
+def _still_bound_monitor_folder(root: Path, peer_key: str, folder: Path) -> bool:
+    """Re-read one authoritative row instead of enumerating the bindings."""
+    index = root / _FOLDER_INDEX
+    if _unsafe_download_root(root) or is_link_or_reparse_point(index) or not index.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(index.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+            row = db.execute(
+                "SELECT relative_path FROM folders WHERE peer_key=?", (peer_key,),
+            ).fetchone()
+    except sqlite3.Error:
+        return False  # Preserve the authoritative normal-path handling.
+    if row != (str(folder.relative_to(root)),):
+        return False
+    _check_download_folder(root, folder)
+    return folder.is_dir()
+
+
 async def monitor_download_folder(root: Path, title: str, entity: object, *,
-                                  account_id: str = "default") -> Path:
+                                  account_id: str = "default", preparation=None) -> Path:
     """Reuse a binding without a writer, or register it independently of any job/lease."""
     root = Path(root)
     peer_key = download_peer_key(entity, account_id=account_id)
@@ -538,7 +557,21 @@ async def monitor_download_folder(root: Path, title: str, entity: object, *,
                                       create=False, bound_only=True)
         return folder if folder is not None and folder.is_dir() else None
 
-    bound = await read_disk(bound_folder, path=root, dedupe=("bound-folder", root, peer_key))
+    if preparation is None:
+        bound = await read_disk(bound_folder, path=root, dedupe=("bound-folder", root, peer_key))
+    else:
+        def checked_binding():
+            if preparation.previous is not None:
+                old_root, old_peer, folder = preparation.previous
+                if (old_root, old_peer) == (root, peer_key) and _still_bound_monitor_folder(root, peer_key, folder):
+                    return folder
+            return bound_folder()
+
+        bound = await read_disk(
+            checked_binding, path=root, dedupe=("prepared-bound-folder", root, peer_key, preparation.previous),
+        )
+        if bound is not None and preparation.next is not None:
+            preparation.next.verified = root, peer_key, bound
     if bound is not None:
         return bound
 
@@ -612,7 +645,7 @@ async def same_volume(source: Path, destination_directory: Path, *, ssd_source=F
     return None if dest is None else src == dest
 
 
-def _copy_lock(device: str | int | None) -> asyncio.Lock:
+def _copy_lock(device: object) -> asyncio.Lock:
     # One loop serves the GUI accounts. Values live only while a copier holds
     # or waits for the lock. Unknown volumes conservatively share one lane.
     key = asyncio.get_running_loop(), device
@@ -1213,10 +1246,13 @@ async def _owned_staging(parent: Path, prefix: str, *, defer_delete: Callable[[]
 
 
 async def _publish_on_destination(source, folder, size, suffix, publish, *, require_current,
-                                  committed, fresh_root=None, ssd_source=False, manual_link=False):
+                                  committed, fresh_root=None, ssd_source=False, manual_link=False,
+                                  on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
+                                  on_ssd_save_started: Callable[[], None] | None = None):
     """Publish once from local bytes, staging on the actual destination if needed."""
     await ledger_step(manual_link, require_current)
     same = await same_volume(source, folder, ssd_source=ssd_source)
+    cross_volume = same is False
     # Fresh pushes allocate in the controlled global cache before the channel
     # binding is known. On SMB there may be no volume ID even on the same
     # share. Try an atomic publish only for this verified root/child pair.
@@ -1232,22 +1268,61 @@ async def _publish_on_destination(source, folder, size, suffix, publish, *, requ
             # Only the atomic publication operation raises this exception.
             if committed():
                 raise
+            cross_volume = True
     await ledger_step(manual_link, require_current)
-    # This second stage has no source SSD reservation. Only reclaim it in
-    # the background after a confirmed commit and after closing its owner.
-    async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
-        partial = staging / f"data{suffix}"
-        # A Windows serial can collide (e.g. with a cloned volume); use
-        # the same actual volume identity as the publication decision.
-        device = (await read_disk(_volume_identity, folder)) or None
-        async with _copy_lock(device):
+    gate = (_copy_lock(_SSD_PREVIEW_PUBLICATION_LANE)
+            if cross_volume and ssd_source and on_ssd_handoff is not None else None)
+    if gate is not None:
+        # The next staged file still holds its network slot while queued here.
+        await gate.acquire()
+    handed_off = gate_released = False
+
+    def release_own_gate():
+        # Both the local exception path and the owning worker may request
+        # release. An old request must never release a successor's turn.
+        nonlocal gate_released
+        if gate is not None and not gate_released:
+            gate_released = True
+            gate.release()
+
+    try:
+        # This second stage has no source SSD reservation. Only reclaim it in
+        # the background after a confirmed commit and after closing its owner.
+        async with _owned_staging(folder, "tgdl-publish-", defer_delete=committed) as staging:
+            partial = staging / f"data{suffix}"
+            # A Windows serial can collide (e.g. with a cloned volume); use
+            # the same actual volume identity as the publication decision.
+            device = (await read_disk(_volume_identity, folder)) or None
+            async with _copy_lock(device):
+                await ledger_step(manual_link, require_current)
+                if gate is not None:
+                    loop = asyncio.get_running_loop()
+                    # The account worker releases this turn together with the
+                    # publication fence, after source cleanup and SQLite finalization.
+                    handed_off = bool(on_ssd_handoff(lambda: loop.call_soon_threadsafe(release_own_gate)))
+                    if handed_off and on_ssd_save_started is not None:
+                        on_ssd_save_started()
+                for copy_attempt in range(2 if handed_off else 1):
+                    await ledger_step(manual_link, require_current)
+                    try:
+                        stop = threading.Event()
+                        await finish_file_write(_copy_staged_media, source, partial, stop, on_cancel=stop.set)
+                        if handed_off and await read_disk(_regular_media_size, partial) != size:
+                            raise IOError("Staged media copy size mismatch")
+                        break
+                    except OSError:
+                        if not handed_off or copy_attempt:
+                            raise
+                        # Retry only the uncommitted copy, never refetch bytes
+                        # or replay a link/ledger transaction without a permit.
+                        await run_staging_write(partial.unlink, path=partial, missing_ok=True)
+            if not handed_off and await read_disk(_regular_media_size, partial) != size:
+                raise IOError("Staged media copy size mismatch")
             await ledger_step(manual_link, require_current)
-            stop = threading.Event()
-            await finish_file_write(_copy_staged_media, source, partial, stop, on_cancel=stop.set)
-        if await read_disk(_regular_media_size, partial) != size:
-            raise IOError("Staged media copy size mismatch")
-        await ledger_step(manual_link, require_current)
-        return await publish(partial)
+            return await publish(partial)
+    finally:
+        if not handed_off:
+            release_own_gate()
 
 
 def _diagnostic_file_key(peer_id: int | None, message: Message) -> tuple[int, int] | None:
@@ -1294,6 +1369,7 @@ async def _download_one(
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
     manual_admission: Callable | None = None,
+    on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
 ) -> Path | None:
     if preview_admission is not None:
         preview_admission.check(message)
@@ -1340,12 +1416,16 @@ async def _download_one(
         nonlocal transfer_started
         if transfer_started:
             return
-        if realtime_begin is not None and not realtime_begin():
+        retained = getattr(realtime_begin, "used_retained", False)
+        if realtime_begin is not None and not (realtime_begin.current() if retained else realtime_begin()):
             raise DownloadLeaseLost("Real-time subscription changed before the first media request")
         if has_claim:
             assert history is not None and peer_id is not None and account_id and claim_token
-            if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token):
+            guard = {"current": realtime_begin.current} if retained else {}
+            if not history.begin_media_transfer(account_id, peer_id, message.id, token=claim_token, **guard):
                 raise DownloadLeaseLost(f"Monitor lease cannot start media transfer for {message.id}")
+        if retained and not realtime_begin():
+            raise DownloadLeaseLost("Retained push changed while admitting the media lease")
         transfer_started = True
 
     def begin_transport() -> None:
@@ -1397,6 +1477,12 @@ async def _download_one(
     if skip_existing and expected_size is not None and expected_suffix is not None:
         existing = await read_disk(_existing_media, dest_dir, base, expected_suffix, expected_size)
         if existing is not None:
+            if getattr(realtime_begin, "used_retained", False):
+                from tgdl.realtime_runtime import RealtimeLookupInvalidated
+
+                # A historical hint is not enough to adopt a local file.
+                # The next normal read may still reuse it as usual.
+                raise RealtimeLookupInvalidated
             if has_claim:
                 # Recheck before the short SQLite commit, never under its lock.
                 if await adopt_existing(existing, expected_size) is not None:
@@ -1779,9 +1865,23 @@ async def _download_one(
             if realtime_publish is not None:
                 final_path, published = await realtime_publish(saved_path, size, suffix, on_outcome=finish)
                 return final_path if published else None
+            def handoff(release_publication_turn) -> bool:
+                return (on_ssd_handoff is not None and cache_lease is not None
+                        and on_ssd_handoff(release_publication_turn))
+
+            def save_started():
+                # Display errors are not publication errors and cannot revoke
+                # a transferred permit or destroy validated local media.
+                try:
+                    transfer.emit("正在保存", done=size, total=size, force=True)
+                except Exception as exc:
+                    print(f"[进度] 保存状态通知失败：{type(exc).__name__}")
+
             return await _publish_on_destination(
                 saved_path, dest_dir, size, suffix, publish_ready,
                 require_current=require_claim, committed=committed, ssd_source=ssd_parent is not None,
+                **({"on_ssd_handoff": handoff, "on_ssd_save_started": save_started}
+                   if on_ssd_handoff is not None else {}),
                 **({"manual_link": True} if manual_link else {}),
             )
 
@@ -1816,10 +1916,23 @@ async def _download_with_retry(
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
     manual_admission: Callable | None = None,
+    on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
 ) -> Path | None:
     preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
     last_progress = None
+    saving_without_slot = False
+    saved_before, skipped_before = stats.saved, stats.skipped
+
+    def handoff(release_publication_turn) -> bool:
+        nonlocal saving_without_slot
+        if on_ssd_handoff is None:
+            return False
+        # If admission throws, do not assume it still holds a network slot.
+        # A normal False can safely preserve the original retry behavior.
+        saving_without_slot = True
+        saving_without_slot = bool(on_ssd_handoff(release_publication_turn))
+        return saving_without_slot
     # Override only the visible text, including synthetic preflight/retry events.
     display_label = f"{progress_source} / {base}" if progress_source else None
 
@@ -1873,6 +1986,7 @@ async def _download_with_retry(
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"manual_admission": manual_admission} if manual_admission else {}),
+                **({"on_ssd_handoff": handoff} if on_ssd_handoff is not None else {}),
                 **({"thread_reference": True} if refresh_message is not None else {}),
                 **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
@@ -1888,6 +2002,14 @@ async def _download_with_retry(
             report("已取消", existing_only=True)
             raise
         except Exception as exc:
+            if saving_without_slot:
+                # No network retry is legal after returning the permit. A
+                # durable publication intent, if created, belongs to recovery.
+                if (stats.saved, stats.skipped) == (saved_before, skipped_before):
+                    stats.failed += 1
+                    report("失败")
+                    print(f"[跨盘保存未完成] 消息 {message.id}：{exc}")
+                return None
             # Retrying more files with a denied session or unwritable destination
             # cannot repair this one-off job. Surface the cause to its caller.
             if manual_admission and isinstance(exc, TGDLInputError):
@@ -1901,6 +2023,19 @@ async def _download_with_retry(
             ):
                 report("失败")
                 raise
+            if getattr(realtime_begin, "used_retained", False):
+                from tgdl.realtime_runtime import RealtimeLookupInvalidated
+
+                if isinstance(exc, RealtimeLookupInvalidated):
+                    raise  # Preserve a neutral requeue raised before media admission.
+                if isinstance(exc, (
+                    FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
+                    FilerefUpgradeNeededError,
+                )):
+                    # The old receipt is already consumed. Do not retry it or
+                    # charge a cooldown; the durable queue will read normally.
+                    report("等待刷新引用", existing_only=True)
+                    raise RealtimeLookupInvalidated from None
             if refresh_message is not None and isinstance(exc, (
                 FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError,
                 FilerefUpgradeNeededError,
@@ -2053,23 +2188,9 @@ async def download_many(
         raise ValueError("retries must be between 0 and 5")
     if not 1 <= chunk_concurrency <= 8:
         raise ValueError("chunk_concurrency must be between 1 and 8")
-    pending: set[asyncio.Task[Path | None]] = set()
+    from tgdl.manual_queue import run_ordinary_items
+
     saved: list[Path] = []
-
-    async def collect_one() -> None:
-        nonlocal pending
-        finished, pending = await asyncio.wait(
-            pending, return_when=asyncio.FIRST_COMPLETED
-        )
-        # Retrieve even simultaneous terminal errors; the first still stops
-        # this batch and the outer finally drains unfinished transfers.
-        outcomes = await asyncio.gather(*finished, return_exceptions=True)
-        for path in outcomes:
-            if isinstance(path, BaseException):
-                raise path
-            if path is not None:
-                saved.append(path)
-
     waiting_for_capacity = False
 
     async def transfer(message, dest_dir, base):
@@ -2147,18 +2268,9 @@ async def download_many(
             if token is not None:
                 gui_slots.release(token)
 
-    try:
-        async for message, dest_dir, base in jobs:
-            while len(pending) >= concurrency:
-                await collect_one()
-            if stop_event is not None and stop_event.is_set():
-                break
-            pending.add(asyncio.create_task(transfer(message, dest_dir, base)))
-        while pending:
-            await collect_one()
-    finally:
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+    await run_ordinary_items(
+        jobs, lambda item: transfer(*item), concurrency=concurrency,
+        stopped=stop_event.is_set if stop_event is not None else None,
+        on_result=lambda path: saved.append(path) if path is not None else None,
+    )
     return saved
