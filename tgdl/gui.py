@@ -67,13 +67,13 @@ from tgdl.manual_queue_ui import ManualQueueUI
 from tgdl.log_format import LogChunk, TimestampedLines
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
-    MonitorEdit, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
+    MonitorEdit, MonitorFolderLookahead, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
     load_channels, normalize_channels,
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
-from tgdl.slots import SlotCoordinator, make_plan
+from tgdl.slots import SlotCoordinator, make_plan, ssd_publish_handoff_enabled
 from tgdl.realtime_runtime import (
     ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
     RACE_WAITING, claim_monitor_job, finish_monitor_miss, recover_claimed, resolve_realtime_message,
@@ -2215,6 +2215,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
         active = {}
         active_jobs = {}
         active_slots = {}
+        saving_slots = {}
+        preview_ssd_handoff = ssd_publish_handoff_enabled()
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
         claims: dict[tuple[int, int], str | None] = {}
@@ -2242,6 +2244,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         tdln_batches = TdlnBatches()
         tdln_turns = TdlnChannelTurns()
 
+        folder_lookahead = MonitorFolderLookahead()
         ready_dispatch = getattr(self, "_realtime_ready", None)
         self._monitor_worker_wake = (
             (asyncio.get_running_loop(), ready_dispatch.queued)
@@ -2258,9 +2261,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 await asyncio.sleep(delay)
 
         def release_slot(key):
-            slot = active_slots.pop(key, None)
-            if slot is not None:
-                slots.release(slot)
+            slots.release(active_slots.pop(key, None))
+            slots.release(saving_slots.pop(key, None))
 
         def resume_scheduled(key, slot, item):
             active_slots[key] = slot
@@ -2274,7 +2276,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
             self._monitor_progress_state(key[0], key[1], "恢复中")
             dispatch_log.add("resumed", item.get("name") or item["target"])
 
-        def launch(item, job, workers, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT):
+        def launch(item, job, workers, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT,
+                   candidates=()):
             nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
             if not realtime and comment_media.directly_reserved(item, job.peer_id, slots.reserved_peers()):
@@ -2303,8 +2306,28 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     chunks=lambda: governor.effective_chunks,
                 )
                 settings = self.settings
+                prepared_folder = (folder_lookahead.prepare(
+                    item, job, settings.download_dir, self._monitor_download_stop, candidates, active,
+                ) if not realtime and tdln_session is None else None)
                 if settings.temp_download_dir is not None:
                     staged_jobs.add(key)
+
+                def handoff_publication(release_turn) -> bool:
+                    permit = active_slots.get(key)
+                    if (self._monitor_download_stop.is_set() or key in retiring or pause.requested
+                            or permit is None or not slots.handoff_scheduled_publication(
+                                permit, release_turn=release_turn,
+                            )):
+                        return False
+                    saving_slots[key] = active_slots.pop(key)
+                    target = active_target[key]
+                    occupied_seconds[target] = occupied_seconds.get(target, 0.0) + max(
+                        0.0, time.monotonic() - active_started[key]
+                    )
+                    suspended_accounted.add(key)
+                    if isinstance(ready_dispatch, RealtimeDispatch):
+                        ready_dispatch.queued.set()
+                    return True
 
                 async def transfer(job=job, flow=flow, target=item["target"],
                                    media_types=item.get("types", "photo,video"),
@@ -2389,6 +2412,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                         channel_folder = await monitor_download_folder(
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
+                            **({"preparation": prepared_folder} if prepared_folder is not None else {}),
                         )
                         leaf = "photos" if kind == "photo" else "videos"
                         folder = (await comment_download_folder(channel_folder, job.peer_id, leaf)
@@ -2411,6 +2435,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"on_ssd_handoff": handoff_publication}
+                               if preview_ssd_handoff and not realtime and tdln_session is None else {}),
                             **({"refresh_message": refresh_comment,
                                 "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                             **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
@@ -2475,13 +2501,13 @@ class _App(LinkDownloadUI, ManualQueueUI):
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                if isinstance(ready_dispatch, RealtimeDispatch):
+                    active[key].add_done_callback(ready_dispatch.task_done)
                 slots.file_tasks.track(key, "default", active[key])
                 active_jobs[key] = job
                 active_slots[key] = slot
                 if realtime:
                     realtime_jobs.add(key)
-                    if isinstance(ready_dispatch, RealtimeDispatch):
-                        active[key].add_done_callback(ready_dispatch.task_done)
                     last_realtime_peer = job.peer_id
                     if borrow:
                         burst.borrowed.add(key)
@@ -2957,7 +2983,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                                 continue
                             resume_scheduled(key, slot, item)
                             continue
-                        if not launch(item, job, file_cap):
+                        if not launch(item, job, file_cap, candidates=channel_jobs):
                             await wait_for_work(0.03)
                             continue
                         self._monitor_active_transfers = len(running_keys) + 1
@@ -4173,7 +4199,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 old["expires"] = now + 5
             else:
                 old.pop("expires", None)
-        running, paused = [], []
+        running, paused, saving = [], [], []
         total_speed = 0.0
         for key, entry in list(self._progress_entries.items()):
             file_key = self._monitor_file_key(key)[1]
@@ -4230,6 +4256,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 self.progress_tree.insert("", "end", iid=key, **row)
             if display_status == "已暂停":
                 paused.append(entry)
+            elif display_status == "正在保存":
+                saving.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
                 if fresh_speed:
@@ -4237,9 +4265,10 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self._refresh_progress_actions()
         self.progress_summary.set(
             f"正在下载 {len(running)} 个文件"
+            + (f"，正在保存 {len(saving)} 个" if saving else "")
             + (f"，已暂停 {len(paused)} 个" if paused else "")
             + f"，合计速度 {format_transfer_rate(total_speed)}"
-            if running or paused else "当前没有正在下载的文件"
+            if running or paused or saving else "当前没有正在下载的文件"
         )
 
     def _drain_log(self) -> None:

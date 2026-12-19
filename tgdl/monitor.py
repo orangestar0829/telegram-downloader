@@ -216,6 +216,43 @@ def choose_monitor_download(
 
 
 
+@dataclass
+class _NextMonitorFolder:
+    item: dict
+    job: PendingMedia
+    root: Path
+    generation: object
+    verified: object | None = None
+
+
+@dataclass(frozen=True)
+class MonitorFolderPreparation:
+    previous: object | None
+    next: _NextMonitorFolder | None
+
+
+class MonitorFolderLookahead:
+    """One candidate from an already-read scheduled row, never a permit."""
+
+    def __init__(self):
+        self._next: _NextMonitorFolder | None = None
+
+    def prepare(self, item, job, root, generation, channel_jobs, active):
+        previous, self._next = self._next, None
+        root = Path(root)
+        verified = (previous.verified if previous and previous.root == root and previous.job == job
+                    and previous.item == item and previous.generation is generation else None)
+        jobs = next((jobs for row, jobs in channel_jobs if row is item), ())
+        following = next((candidate for candidate in jobs
+                          if candidate.peer_id == job.peer_id and candidate.message_id != job.message_id
+                          and (candidate.peer_id, candidate.message_id) not in active), None)
+        if following is not None:
+            self._next = _NextMonitorFolder(dict(item), following, root, generation)
+        if verified is not None or self._next is not None:
+            return MonitorFolderPreparation(verified, self._next)
+        return None
+
+
 def configure_monitor_mode(row: dict, old: dict | None, mode: str, dialogs) -> None:
     """Prepare a mode edit without mutating the existing saved row."""
     row["mode"] = mode

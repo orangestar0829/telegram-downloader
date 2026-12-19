@@ -1,13 +1,19 @@
 """Fixed GUI file slots. Network connections, scan coroutines and chunks are not slots."""
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from tgdl.file_controls import MonitorFileTasks
 from tgdl.realtime_race import RealtimeRaces
+
+
+def ssd_publish_handoff_enabled() -> bool:
+    """Opt in until a packaged Windows build is verified across physical volumes."""
+    return os.environ.get("TGDL_PREVIEW_SSD_PUBLISH_HANDOFF") == "1"
 
 
 @dataclass(frozen=True)
@@ -116,6 +122,9 @@ class SlotCoordinator:
         self.realtime_races = RealtimeRaces()
         self._manual_waiters: dict[str, int] = {}
         self._active: dict[object, _Permit] = {}
+        # At most one file can return its network permit before publishing.
+        # Its file fence is retained until the owning coroutine has drained.
+        self._publishing: tuple[object, _Permit, Callable[[], None] | None] | None = None
         # Suspended scheduled work still holds its database claim and bytes.
         # A fresh push does not use that claim, so keep a file fence even
         # after the worker gives up its base permit to another download.
@@ -271,7 +280,8 @@ class SlotCoordinator:
     def file_available(self, file_key: tuple[int, int], *, resuming: str | None = None) -> bool:
         with self._lock:
             suspended = self._suspended.get(file_key)
-            return ((suspended is None or suspended.account == resuming)
+            return (not (self._publishing and self._publishing[1].key == file_key)
+                    and (suspended is None or suspended.account == resuming)
                     and not any(slot.key == file_key for slot in self._active.values()))
 
     def covered_files(self, account_id: str, peer_id: int) -> int:
@@ -285,6 +295,8 @@ class SlotCoordinator:
                   file_key: tuple[int, int] | None = None, borrow: bool = False,
                   extra: bool = False, resuming: bool = False) -> bool:
         with self._lock:
+            if file_key is not None and self._publishing and self._publishing[1].key == file_key:
+                return False
             active = self._active.values()
             suspended = self._suspended.get(file_key)
             if suspended is not None and not (resuming and suspended.account == account_id):
@@ -397,6 +409,19 @@ class SlotCoordinator:
             )
             return token
 
+    def handoff_scheduled_publication(
+        self, token: object, *, release_turn: Callable[[], None] | None = None,
+    ) -> bool:
+        """Convert one scheduled network slot to a local-only publication fence."""
+        with self._lock:
+            permit = self._active.get(token)
+            if (self._publishing is not None or permit is None or not permit.scheduled
+                    or permit.key is None or permit.extra or permit.lane is not None
+                    or permit.borrowed_peer is not None or permit.tdln_session is not None):
+                return False
+            self._publishing = token, self._active.pop(token), release_turn
+            return True
+
     def suspend_scheduled(self, token: object) -> bool:
         """Yield capacity, unless a live reservation already took over this peer."""
         with self._lock:
@@ -445,5 +470,12 @@ class SlotCoordinator:
                 self._suspended.pop(file_key)
 
     def release(self, token: object | None) -> None:
+        release_turn = None
         with self._lock:
-            self._active.pop(token, None)
+            if self._publishing is not None and self._publishing[0] is token:
+                _, _, release_turn = self._publishing
+                self._publishing = None
+            else:
+                self._active.pop(token, None)
+        if release_turn is not None:
+            release_turn()
