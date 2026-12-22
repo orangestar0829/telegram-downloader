@@ -232,6 +232,20 @@ def test_cancel_transfer_then_resend_only_one_journal_entry(session, monkeypatch
         assert ledger._connection.execute("SELECT media_id,message_id FROM bot_queue").fetchall() == [(123, 99)]
 
 
+def test_bot_completion_accounting_is_in_its_own_journal(session):
+    ticket = session.ticket(_msg(8))
+    assert session.run(ticket).downloaded == 1
+    assert session.run(ticket).downloaded == 0
+    with closing(queue._Journal(ticket)) as ledger:
+        assert ledger._connection.execute(
+            "SELECT account_id, source_kind, peer_id, message_id, saved_bytes "
+            "FROM download_completion_events"
+        ).fetchall() == [("a", "bot", 777, 8, 4)]
+        assert ledger._connection.execute(
+            "SELECT COUNT(*) FROM download_completion_events WHERE occurred_ms IS NOT NULL"
+        ).fetchone() == (1,)
+
+
 def test_crash_between_verified_publication_and_ledger_commit(session, tmp_path):
     ticket = session.ticket(_msg(8))
     dest = tmp_path / "published.mp4"

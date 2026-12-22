@@ -81,6 +81,7 @@ def test_fresh_publish_cancel_discards_slow_read_probe(tmp_path, monkeypatch):
         with closing(DownloadHistory(db)) as c:
             assert not c.contains(LIVE_PEER, 99)
             assert c.publication_intent(LIVE_PEER, 99) is None
+            assert c._connection.execute("SELECT COUNT(*) FROM download_completion_events").fetchone() == (0,)
 
     with closing(DownloadHistory(db)) as h:
         h.start_realtime("a", LIVE_PEER, "epoch", 98)
@@ -224,10 +225,16 @@ def test_read_only_probe_releases_global_crossvolume_copy_lock(tmp_path, monkeyp
                 await asyncio.wait_for(b, 1)
                 assert not a.done()
                 assert history.contains(202, 2)
+                assert history._connection.execute(
+                    "SELECT peer_id, saved_bytes FROM download_completion_events"
+                ).fetchall() == [(202, len(PAYLOAD))]
             finally:
                 release.set()
                 await asyncio.gather(a, b)
             assert history.contains(202, 2)
+            assert history._connection.execute(
+                "SELECT peer_id, saved_bytes FROM download_completion_events ORDER BY peer_id"
+            ).fetchall() == [(201, len(PAYLOAD)), (202, len(PAYLOAD))]
 
     asyncio.run(run())
 

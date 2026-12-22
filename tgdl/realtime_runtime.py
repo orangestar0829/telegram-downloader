@@ -501,6 +501,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                         pending_path=pending, candidate=candidate, recovered=recovered,
                         existing=existing, publish=publish_current, claim_token=claim_token,
                         defer_commit=True, inactive_intent=inactive_intent, hold_revision=hold_revision,
+                        verified_size=size,
                     )
 
                 # If a manual heartbeat sees a lost lease, it waits only for this

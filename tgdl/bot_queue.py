@@ -293,6 +293,8 @@ class _Journal(DownloadHistory):
     CD2 deletion cannot turn a committed file back into a pending one.
     """
 
+    completion_source_kind = "bot"
+
     def __init__(self, ticket):
         scope = _identity(ticket, ticket.account_id, ticket.user_id, ticket.manifest.bot_id)
         path = _journal_path(scope)

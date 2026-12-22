@@ -15,6 +15,8 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tgdl.download_ledger import (accounting_write, finish_publication_event,
+                                  initialize_publication_events, prepare_publication_event)
 from tgdl.paths import prepare_data_dir
 from tgdl.publication_marker import defer_marker_removal, marker_identity
 from tgdl.temp_cleanup import _lock as lock_file, _unlock as unlock_file
@@ -133,6 +135,8 @@ class DownloadHistory:
     file after cloud backup does not remove the row.
     """
 
+    completion_source_kind = "telegram"
+
     def __init__(self, path: Path | None = None, *,
                  busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> None:
         self.path = Path(path) if path is not None else default_history_path()
@@ -170,6 +174,7 @@ class DownloadHistory:
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
+            initialize_publication_events(self._connection)
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS scan_state (
                     peer_id INTEGER PRIMARY KEY,
@@ -1607,8 +1612,12 @@ class DownloadHistory:
         return f"sha256:{read}:{digest.hexdigest()}"
 
     def _replace_realtime_completion_locked(
-        self, peer: int, mid: int, kind: str, path: Path, account: str,
+        self, peer: int, mid: int, kind: str, path: Path, account: str, *,
+        publication_token: str, recovered: bool,
     ) -> None:
+        with accounting_write(self._connection):
+            finish_publication_event(self._connection, peer, mid, publication_token, account,
+                                     recovered=recovered)
         self._connection.execute(
             "DELETE FROM downloaded_media WHERE peer_id=? AND message_id=?", (peer, mid),
         )
@@ -1660,7 +1669,8 @@ class DownloadHistory:
                     return False
             elif not self._owns_claim_locked(claim[0], peer, mid, claim[1], now):
                 return False
-            self._replace_realtime_completion_locked(peer, mid, intent[3], path, intent[4])
+            self._replace_realtime_completion_locked(peer, mid, intent[3], path, intent[4],
+                                                     publication_token=intent[0], recovered=True)
             return True
 
     def publication_intent(self, peer: int, mid: int):
@@ -1915,7 +1925,7 @@ class DownloadHistory:
         pending_path: Path | None, candidate: Path | None, recovered: Path | None,
         existing: Path | None, publish: Callable[[Path, Path], None],
         claim_token: str | None = None, defer_commit: bool = False, inactive_intent=None,
-        hold_revision: int | None = None,
+        hold_revision: int | None = None, verified_size: int | None = None,
     ) -> tuple[str, tuple[Path, bool] | None]:
         """Fence intent, publish without a SQLite lock, then commit that exact intent."""
         peer, mid = job.peer_id, job.message_id
@@ -1939,7 +1949,8 @@ class DownloadHistory:
             if self.realtime_publication_state(peer, mid) != snapshot:
                 return "changed", None
             if recovered is not None:
-                self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4])
+                self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4],
+                                                         publication_token=intent[0], recovered=True)
                 return "finished", (recovered, False)
             if existing is not None:
                 return "finished", (existing, False)
@@ -1951,6 +1962,10 @@ class DownloadHistory:
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (peer, mid, token, account, kind, str(candidate), identity),
                 )
+                if verified_size is not None:
+                    with accounting_write(self._connection):
+                        prepare_publication_event(self._connection, peer, mid, token,
+                                                  self.completion_source_kind, verified_size)
                 return "prepared", None
             if intent is None or intent != (token, str(pending_path), identity, kind, account):
                 return "finished", None
@@ -1976,7 +1991,11 @@ class DownloadHistory:
             if not eligible or self.realtime_publication_state(peer, mid) != snapshot:
                 # Do not consume a newer claim or replace a newer ledger entry.
                 return "finished", None
-            self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account)
+            intent = snapshot[0]
+            if intent is None:  # A finalization must have a persisted publication intent.
+                return "finished", None
+            self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account,
+                                                     publication_token=intent[0], recovered=False)
             return "finished", (pending_path, True)
 
     def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
@@ -2004,7 +2023,7 @@ class DownloadHistory:
                 phase, result = self.finish_realtime_publication_step(
                     job, account_id, epoch, kind, token, source, identity, snapshot,
                     pending_path=pending, candidate=candidate, recovered=recovered,
-                    existing=existing, publish=publish, hold_revision=revision,
+                    existing=existing, publish=publish, hold_revision=revision, verified_size=size,
                 )
                 if phase in ("finished", "busy"):
                     return result
@@ -2050,6 +2069,7 @@ class DownloadHistory:
             if recovered is not None:
                 self._replace_realtime_completion_locked(
                     peer_id, message_id, intent[3], recovered, intent[4],
+                    publication_token=intent[0], recovered=True,
                 )
                 return True, (recovered, False)
         result = publish()
