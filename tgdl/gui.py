@@ -35,7 +35,7 @@ from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.account_context import current_account_id
 from tgdl.account_identity import account_identity
 from tgdl.account_view import monitor_enabled_label, progress_owner
-from tgdl.log_store import DailyLogStore
+from tgdl.log_store import DailyLogStore, redact
 
 from tgdl.browser import list_media, save_items
 from tgdl.channels import list_media_dialogs
@@ -64,7 +64,7 @@ from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.manual_action import ManualAction
 from tgdl.manual_queue_ui import ManualQueueUI
-from tgdl.log_format import LogChunk, TimestampedLines
+from tgdl.log_format import LogChunk, LogLevel, TimestampedLines, render_runtime, runtime_description
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
     MonitorEdit, MonitorFolderLookahead, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
@@ -90,8 +90,8 @@ from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl import ui_theme
 from tgdl.window_state import (
-    load_sidebar_state, load_window_geometry, minimum_size, primary_client_area,
-    save_sidebar_state, save_window_geometry,
+    load_runtime_log_levels, load_sidebar_state, load_window_geometry, minimum_size, primary_client_area,
+    save_runtime_log_levels, save_sidebar_state, save_window_geometry,
 )
 
 from tgdl import downloader as _downloader
@@ -193,26 +193,74 @@ class AsyncLoop:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
+def _route_runtime(sink, formatter, owner, text, *, persist=None, minimum=LogLevel.DEBUG,
+                   fallback=LogLevel.INFO):
+    # Each logical line gets exactly one timestamp shared by UI and file. Never
+    # rewrite persisted text: existing parsers consume the original diagnostics.
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        level, display = runtime_description(line, fallback)
+        stamp = formatter.header(f"[账号:{account_identity.label(owner)}] ")
+        sink.put(LogChunk(owner, stamp + render_runtime(level, redact(display)) + "\n", level))
+        if persist is not None and level >= minimum:
+            persist(stamp + line + "\n")
+
+
 class _QueueWriter:
+    """Reassemble print() fragments independently for each stream, thread and account."""
     def __init__(self, sink: "queue.Queue[LogChunk]", formatter: TimestampedLines | None = None,
-                 persist: Callable[[str], None] | None = None) -> None:
+                 persist: Callable[[str], None] | None = None, *, minimum=lambda: LogLevel.DEBUG,
+                 fallback=LogLevel.INFO) -> None:
         self._sink = sink
         self._formatter = formatter or TimestampedLines()
         self._persist = persist
+        self._minimum = minimum
+        self._fallback = fallback
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._closed = False
+
+    def _emit(self, owner, line):
+        _route_runtime(self._sink, self._formatter, owner, line, persist=self._persist,
+                       minimum=self._minimum(), fallback=self._fallback)
 
     def write(self, text: str) -> int:
-        if text:
-            owner = current_account_id.get()
-            formatted = self._formatter.format(
-                text, prefix=f"[账号:{account_identity.label(owner)}] "
-            )
-            self._sink.put(LogChunk(owner, formatted))
-            if self._persist is not None:
-                self._persist(formatted)
+        if not text:
+            return 0
+        owner = current_account_id.get()
+        with self._lock:
+            if self._closed:
+                return len(text)
+            key = (threading.current_thread(), owner)
+            left = self._pending.pop(key, "")
+            for part in text.splitlines(keepends=True):
+                # Drop an overlong line as a whole instead of separating a secret
+                # from its key. A normal print() writes the newline separately.
+                if left is not None:
+                    left = left + part if len(left) + len(part) <= 64 * 1024 else None
+                if part.endswith(("\n", "\r")):
+                    self._emit(owner, self._finish(left))
+                    left = ""
+            if left != "":
+                self._pending[key] = left
         return len(text)
 
+    @staticmethod
+    def _finish(fragment):
+        return fragment if fragment is not None else "[日志] 单条诊断过长，已省略"
+
     def flush(self) -> None:
+        # Completed lines are already submitted. Arbitrary flushes do not end
+        # a record: exposing its tail separately can defeat secret redaction.
         pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for (_, owner), fragment in self._pending.items():
+                self._emit(owner, self._finish(fragment))
+            self._pending.clear()
 
 
 def run_gui() -> None:
@@ -278,6 +326,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self._default_status_text = "未登录"
         self._account_dialog_cache = {}
         self._account_dialog_fetches = set()
+        self._runtime_display_level, self._runtime_file_level = load_runtime_log_levels()
+        self._timestamp_formatter = TimestampedLines()
         self._log_store = DailyLogStore(data_dir() / "logs")
         self._run_log_records = deque(maxlen=5000)
         self._download_log_records = deque(maxlen=5000)
@@ -410,12 +460,12 @@ class _App(LinkDownloadUI, ManualQueueUI):
         # 3096) must never cause a live bandwidth change.
 
         self._stdout, self._stderr = sys.stdout, sys.stderr
-        self._timestamp_formatter = TimestampedLines()
         self._download_timestamp_formatter = TimestampedLines()
-        writer = _QueueWriter(self.log_queue, self._timestamp_formatter,
-                              persist=self._log_store.write)
-        sys.stdout = writer
-        sys.stderr = writer
+        def runtime_writer(fallback):
+            return _QueueWriter(self.log_queue, self._timestamp_formatter, self._log_store.write,
+                                minimum=lambda: self._runtime_file_level, fallback=fallback)
+        sys.stdout = runtime_writer(LogLevel.INFO)
+        sys.stderr = runtime_writer(LogLevel.ERROR)
         self._telethon_diag_uninstall = install_telethon_diagnostics(self._log)
         self._log("[网络诊断] 已启用 Telethon FloodWait、连接恢复和分块停顿诊断\n")
 
@@ -653,6 +703,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self._runtime_tab, self._downloads_tab = runtime_tab, downloads_tab
         self.log_tabs.add(runtime_tab, text="运行日志")
         self.log_tabs.add(downloads_tab, text="下载记录")
+        self._build_runtime_log_controls(runtime_tab)
         self.log = self.scrolledtext.ScrolledText(runtime_tab, height=10, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
         self.download_log = self.scrolledtext.ScrolledText(downloads_tab, height=10, wrap="word",
@@ -3562,16 +3613,14 @@ class _App(LinkDownloadUI, ManualQueueUI):
 
     # ---------- helpers ----------
     def _log_startup(self, text: str) -> None:
-        owner = "default"
-        self.log_queue.put(LogChunk(owner, f"[账号:{account_identity.label(owner)}] {text}"))
+        self._log(text, owner_id="default")
 
     def _log(self, text: str, *, owner_id: str | None = None) -> None:
         owner = current_account_id.get() if owner_id is None else owner_id
-        line = self._timestamp_formatter.format(text, prefix=f"[账号:{account_identity.label(owner)}] ")
-        self.log_queue.put(LogChunk(owner, line))
         store = getattr(self, "_log_store", None)
-        if store is not None:
-            store.write(line)
+        _route_runtime(self.log_queue, self._timestamp_formatter, owner, text,
+                       persist=store.write if store is not None else None,
+                       minimum=getattr(self, "_runtime_file_level", LogLevel.DEBUG))
 
     def _log_download(self, text: str, *, owner_id: str | None = None) -> None:
         owner = current_account_id.get() if owner_id is None else owner_id
@@ -4115,26 +4164,78 @@ class _App(LinkDownloadUI, ManualQueueUI):
         if var is not None and var.get() not in choices:
             var.set("全部账号")
 
-    def _log_visible(self, chunk: LogChunk) -> bool:
+    def _build_runtime_log_controls(self, parent) -> None:
+        """Runtime-only controls stay out of the shared account/popup toolbar."""
+        row = self.ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, self._px(4)))
+        labels = ("调试", "信息", "警告", "错误")
+        levels = (LogLevel.DEBUG, LogLevel.INFO, LogLevel.WARNING, LogLevel.ERROR)
+
+        def selector(caption, current):
+            self.ttk.Label(row, text=caption).pack(side="left")
+            box = self.ttk.Combobox(row, values=labels, width=5, state="readonly")
+            box.current(levels.index(current))
+            box.pack(side="left", padx=(self._px(4), self._px(10)))
+            return box
+
+        display = selector("界面最低级别", getattr(self, "_runtime_display_level", LogLevel.INFO))
+        file = selector("文件最低级别", getattr(self, "_runtime_file_level", LogLevel.DEBUG))
+
+        def apply(_event):
+            display_idx, file_idx = display.current(), file.current()
+            if min(display_idx, file_idx) < 0:
+                return
+            new_display, new_file = levels[display_idx], levels[file_idx]
+            if not self._set_runtime_log_levels(new_display, new_file):
+                display.current(levels.index(getattr(self, "_runtime_display_level", LogLevel.INFO)))
+                file.current(levels.index(getattr(self, "_runtime_file_level", LogLevel.DEBUG)))
+                self.messagebox.showwarning(
+                    "日志级别未更改", "未能保存设置，请检查数据目录能否写入。", parent=self.root,
+                )
+
+        display.bind("<<ComboboxSelected>>", apply)
+        file.bind("<<ComboboxSelected>>", apply)
+
+    def _set_runtime_log_levels(self, display: LogLevel, file: LogLevel) -> bool:
+        old_display = getattr(self, "_runtime_display_level", LogLevel.INFO)
+        old_file = getattr(self, "_runtime_file_level", LogLevel.DEBUG)
+        if (display, file) == (old_display, old_file):
+            return True
+        if not save_runtime_log_levels(display, file):
+            return False
+        # Worker threads consult plain immutable values, never Tk controls.
+        self._runtime_display_level, self._runtime_file_level = display, file
+        if old_display != display:
+            self._refresh_log_views(runtime_only=True)
+        return True
+
+    def _log_visible(self, chunk: LogChunk, *, runtime: bool = False) -> bool:
+        if runtime and chunk.level < getattr(self, "_runtime_display_level", LogLevel.INFO):
+            return False
         var = getattr(self, "log_account_filter", None)
         selected = self._log_filter_options.get(var.get()) if var is not None else None
         return selected is None or selected == chunk.owner_id
 
-    def _refresh_log_views(self) -> None:
-        for widget, records, popup in (
-            (self.log, getattr(self, "_run_log_records", ()), self._log_popup_text),
-            (self.download_log, getattr(self, "_download_log_records", ()), self._download_popup_text),
+    def _refresh_log_views(self, *, runtime_only: bool = False) -> None:
+        for widget, records, popup, runtime in (
+            (self.log, getattr(self, "_run_log_records", ()), self._log_popup_text, True),
+            (self.download_log, getattr(self, "_download_log_records", ()), self._download_popup_text, False),
         ):
-            visible = "".join(chunk.text for chunk in records if self._log_visible(chunk))
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("end", visible)
-            widget.configure(state="disabled")
-            if popup is not None:
-                popup.configure(state="normal")
-                popup.delete("1.0", "end")
-                popup.insert("end", visible)
-                popup.configure(state="disabled")
+            if runtime_only and not runtime:
+                continue
+            visible = "".join(chunk.text for chunk in records if self._log_visible(chunk, runtime=runtime))
+            for view in (widget, popup):
+                if view is None:
+                    continue
+                top, bottom = view.yview()
+                view.configure(state="normal")
+                view.delete("1.0", "end")
+                view.insert("end", visible)
+                view.configure(state="disabled")
+                if bottom >= 0.999:
+                    view.see("end")
+                else:
+                    view.yview_moveto(top)
 
     def _update_download_progress(self, key: str, label: str, done: int, total: int,
                                   status: str, *rate: float) -> None:
@@ -4284,7 +4385,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 records = getattr(self, "_run_log_records", None)
                 if records is not None:
                     records.append(chunk)
-                if self._log_visible(chunk):
+                if self._log_visible(chunk, runtime=True):
                     self._append_to_log(self.log, chunk.text)
                     if self._log_popup_text is not None:
                         self._append_to_log(self._log_popup_text, chunk.text)
@@ -5518,6 +5619,9 @@ class _App(LinkDownloadUI, ManualQueueUI):
 
     def _destroy_after_disconnect(self) -> None:
         self._telethon_diag_uninstall()
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _QueueWriter):
+                stream.close()
         sys.stdout, sys.stderr = self._stdout, self._stderr
         store = getattr(self, "_log_store", None)
         if store is not None:
