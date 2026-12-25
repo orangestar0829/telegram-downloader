@@ -18,6 +18,7 @@ from collections.abc import Callable
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.monitor_rpc import MediaFetchTimeout
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
@@ -197,9 +198,9 @@ async def monitor_download_document(
         cap = flow.chunks()
         policy = flow.limiter.auto_throttle
         if policy is None or not policy.enabled or not isinstance(dc, int) or dc <= 0:
-            return cap, None
+            return cap, None, cap
         window = flow.limiter.download_windows.get(client, dc, policy.generation)
-        return (min(cap, window.limit), window) if window is not None else (cap, None)
+        return (window.effective(cap), window, cap) if window is not None else (cap, None, cap)
 
     def notify():
         nonlocal changed
@@ -278,7 +279,7 @@ async def monitor_download_document(
                                 # receive a short server wait late in the block;
                                 # don't consume a chunk retry while honoring it.
                                 idle = MediaIdle(client, CHUNK_IDLE_TIMEOUT)
-                                allowed, sample = limits()
+                                allowed, sample, ceiling = limits()
                                 # Probe upward only with available work and when
                                 # existing lanes are busy. Tiny serial windows
                                 # cannot establish a higher useful lane budget.
@@ -289,10 +290,15 @@ async def monitor_download_document(
                                 started = time.monotonic()
                                 try:
                                     block = await idle.run(next_block())
-                                except (MediaIdleTimeout, ConnectionError, TimeoutError):
-                                    if (sample is not None and limits()[1] is sample
+                                except (MediaFetchTimeout, ConnectionError, TimeoutError):
+                                    active, current, _ = limits()
+                                    # DiagnosticTelegramClient wraps exhausted
+                                    # media RPC timeouts in MediaFetchTimeout.
+                                    # Observe it here, but let the same exception
+                                    # reach the existing file retry policy.
+                                    if (sample is not None and current is sample
                                             and not idle.server_wait_until
-                                            and sample.stall(epoch, time.monotonic())):
+                                            and sample.stall(epoch, min(allowed, active), time.monotonic())):
                                         notify()
                                     raise
                             except StopAsyncIteration as exc:
@@ -305,9 +311,11 @@ async def monitor_download_document(
                             # Ignore server-directed sleeps. Measure only the
                             # network await, never the writer or local pacing.
                             finished = time.monotonic()
-                            if (sample is not None and saturated and limits()[1] is sample
+                            _, current, current_ceiling = limits()
+                            if (sample is not None and saturated and current is sample
                                     and not idle.server_wait_until and count == REQUEST_BYTES
-                                    and sample.success(epoch, flow.chunks(), finished - started, finished)):
+                                    and sample.success(epoch, min(ceiling, current_ceiling),
+                                                       finished - started, finished)):
                                 notify()
                             await writer.commit(position, memoryview(block)[:count])
                             position += count

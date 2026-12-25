@@ -1,6 +1,7 @@
 """Deterministic coverage for the monitor's bounded, client-local lane policy."""
 import asyncio
 import gc
+import time
 from types import SimpleNamespace
 from weakref import ref
 
@@ -9,26 +10,43 @@ import pytest
 from tgdl import monitor_flow
 from tgdl.download_window import DownloadWindows, LaneWindow
 from tgdl.media_idle import current_media_idle
+from tgdl.monitor_rpc import MediaFetchTimeout
 
 
 def test_loss_feedback_and_recovery_use_only_current_samples():
     window = LaneWindow()
+    assert window.limit is None and window.effective(4) == 4
+    assert window.effective(8) == 8
     for _ in range(4):
-        window.success(0, 4, 0.1, 1)
-    assert window.limit == 3
-    assert not window.stall(0, 2)  # Old completion from the previous window.
-    assert not window.stall(1, 2)
-    assert window.limit == 3
-    assert window.stall(1, 3)
-    assert window.limit == 1
+        assert not window.success(0, 4, 0.1, 1)
+    assert window.limit is None
+    assert not window.stall(0, 4, 2)
+    assert window.stall(0, 4, 3)
+    assert window.limit == 2
+    assert not window.stall(0, 4, 4)  # Old completion from pre-loss window.
     for _ in range(5):
-        assert not window.success(2, 4, 0.1, 4)
-    assert not window.success(2, 4, 9, 12)  # Slow read is not healthy evidence.
-    assert window.success(2, 4, 0.1, 12)
-    assert window.limit == 2
+        assert not window.success(1, 4, 0.1, 4)
+    assert not window.success(1, 4, 9, 12)  # Slow read is not healthy evidence.
+    assert window.success(1, 4, 0.1, 12)
+    assert window.limit == 3
     for _ in range(8):
-        assert not window.success(3, 2, 0.01, 15)  # Manual cap.
-    assert window.limit == 2
+        assert not window.success(2, 2, 0.01, 15)  # Manual cap.
+    assert window.effective(2) == 2
+    assert window.limit == 3
+
+
+def test_feedback_respects_current_manual_and_governor_ceiling():
+    window = LaneWindow()
+    assert window.effective(1) == 1
+    assert not window.stall(0, 1, 1)
+    assert not window.stall(0, 1, 2)
+    assert window.limit is None
+    assert window.effective(8) == 8  # A temporary floor did not create another one.
+    assert not window.stall(1, 8, 3)
+    assert window.stall(1, 6, 4)
+    assert window.limit == 3
+    assert window.effective(2) == 2
+    assert window.effective(6) == 3
 
 
 def test_feedback_never_pins_clients_or_crosses_dc_generation_idle_or_lru():
@@ -81,6 +99,11 @@ def test_monitor_uses_only_healthy_network_bytes(tmp_path, monkeypatch, governed
         client = Client()
         flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), limiter, lambda: 4)
         settled = limiter.download_windows.get(client, 2, policy.generation)
+        # Set up a prior, cooled-off loss: unthrottled clients now start at
+        # the normal ceiling, so prove that *recovery* ignores server sleeps.
+        old = time.monotonic() - 20
+        settled.stall(0, 4, old - 1)
+        assert settled.stall(0, 4, old)
         for index in range(2):
             target = tmp_path / str(index)
             await monitor_flow.monitor_download_document(client, doc, target, flow)
@@ -114,7 +137,102 @@ def test_monitor_stalls_cut_lanes_but_preserve_all_bytes(tmp_path, monkeypatch):
         flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), limiter, lambda: 4)
         window = limiter.download_windows.get(client, 1, policy.generation)
         target = await monitor_flow.monitor_download_document(client, doc, tmp_path / "stalls", flow)
-        assert errors == 2 and window.limit == 1
+        assert errors == 2 and window.limit == 2
         assert target.read_bytes() == b"".join(bytes([i])*B for i in range(8))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mib,ceiling", [(16, 4), (16, 8), (32, 8)])
+def test_fresh_monitor_uses_full_existing_ceiling(tmp_path, mib, ceiling):
+    B = monitor_flow.REQUEST_BYTES
+    size = mib * 1024 * 1024
+    required = min(ceiling, size // monitor_flow.WINDOW_BYTES)
+
+    async def run():
+        started = set()
+        all_started = asyncio.Event()
+        release = asyncio.Event()
+
+        class Client:
+            def iter_download(self, doc, *, offset, limit, **kw):
+                async def blocks():
+                    started.add(offset)
+                    if len(started) == required:
+                        all_started.set()
+                    await release.wait()
+                    for i in range(limit):
+                        yield bytes([offset // B + i]) * B
+                return blocks()
+
+        limiter = monitor_flow.SharedSpeedLimiter()
+        policy = limiter.bind_auto_throttle(log=lambda _: None)
+        policy.set_flow_ceiling(1, ceiling)
+        policy.configure(0, True)
+        flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), limiter, lambda: policy.effective_chunks)
+        client = Client()
+        file = tmp_path / "cold"
+        task = asyncio.create_task(monitor_flow.monitor_download_document(
+            client, SimpleNamespace(size=size, dc_id=2), file, flow,
+        ))
+        try:
+            # Logical barrier: no first block can return before every original
+            # lane has started. Timeout solely bounds a failed test, not an A/B
+            # performance threshold.
+            await asyncio.wait_for(all_started.wait(), 3)
+            assert started == {n * monitor_flow.WINDOW_BYTES for n in range(required)}
+        finally:
+            release.set()
+            await task
+        assert file.read_bytes() == b"".join(bytes([i])*B for i in range(size//B))
+        assert limiter.download_windows.get(client, 2, policy.generation).limit is None
+
+    asyncio.run(run())
+
+
+def test_real_exhausted_rpc_timeout_feedback_preserves_file_retry_boundary(tmp_path, monkeypatch):
+    B = monitor_flow.REQUEST_BYTES
+    monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", B)
+
+    async def run():
+        class Client:
+            def __init__(self):
+                self.timeout = None
+                self.requests = []
+            def iter_download(self, doc, *, offset, **kw):
+                async def blocks():
+                    self.requests.append(offset)
+                    if self.timeout is not None:
+                        if offset == 0:
+                            raise self.timeout
+                        await asyncio.Future()  # Cancellation must join sibling lanes.
+                    yield bytes([offset // B]) * B
+                return blocks()
+
+        limiter = monitor_flow.SharedSpeedLimiter()
+        policy = limiter.bind_auto_throttle(log=lambda _: None)
+        policy.set_flow_ceiling(1, 4)
+        policy.configure(0, True)
+        flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), limiter, lambda: policy.effective_chunks)
+        client = Client()
+        doc = SimpleNamespace(size=B*8, dc_id=1)
+        window = limiter.download_windows.get(client, 1, policy.generation)
+        for index in range(2):
+            # Telethon's exhausted RPC is normalized to this ValueError subclass
+            # by DiagnosticTelegramClient._call. Keep its exact type, identity,
+            # and original monitor-level retry boundary.
+            client.timeout = MediaFetchTimeout("Telegram 取文件请求超时")
+            client.requests.clear()
+            with pytest.raises(MediaFetchTimeout) as raised:
+                await monitor_flow.monitor_download_document(client, doc, tmp_path / str(index), flow)
+            assert raised.value is client.timeout
+            assert client.requests.count(0) == 1
+            assert window.limit == (None if index == 0 else 2)
+        client.timeout = None
+        client.requests.clear()
+        file = await monitor_flow.monitor_download_document(client, doc, tmp_path / "healthy", flow)
+        assert sorted(client.requests) == [n*B for n in range(8)]
+        assert file.read_bytes() == b"".join(bytes([i])*B for i in range(8))
+        assert window.limit == 2  # Immediate recovery does not bypass cooling.
 
     asyncio.run(run())

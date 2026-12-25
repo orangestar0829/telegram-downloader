@@ -14,14 +14,18 @@ from weakref import ReferenceType, ref
 
 @dataclass
 class LaneWindow:
-    limit: int = 2
+    # None leaves the existing flow ceiling alone: no cold-start penalty.
+    limit: int | None = None
     successes: int = 0
     last_failure: float | None = None
     changed: float = float("-inf")
     epoch: int = 0
 
+    def effective(self, ceiling: int) -> int:
+        return ceiling if self.limit is None else min(ceiling, self.limit)
+
     def success(self, epoch: int, ceiling: int, duration: float, end: float) -> bool:
-        if self.epoch != epoch or self.limit >= ceiling or duration >= 8:
+        if self.epoch != epoch or self.limit is None or self.limit >= ceiling or duration >= 8:
             return False
         # Only use new evidence, never simultaneous completions from a previous
         # window. After loss, keep the lower pressure for at least 8 seconds.
@@ -34,7 +38,7 @@ class LaneWindow:
         self.epoch += 1
         return True
 
-    def stall(self, epoch: int, end: float) -> bool:
+    def stall(self, epoch: int, ceiling: int, end: float) -> bool:
         if self.epoch != epoch:
             return False
         self.successes = 0
@@ -44,9 +48,13 @@ class LaneWindow:
         self.last_failure = None
         self.changed = end
         self.epoch += 1
-        old = self.limit
-        self.limit = max(1, self.limit // 2)
-        return old != self.limit
+        old = self.effective(ceiling)
+        # No additional reduction is available at a user/governor ceiling of
+        # one. Keep any earlier history without imposing a new one-lane cap.
+        if old <= 1:
+            return False
+        self.limit = max(1, old // 2)
+        return True
 
 
 class DownloadWindows:
