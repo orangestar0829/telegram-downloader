@@ -64,6 +64,7 @@ from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.manual_action import ManualAction
 from tgdl.manual_queue_ui import ManualQueueUI
+from tgdl.media_transport import MAX_REQUESTS
 from tgdl.log_format import LogChunk, LogLevel, TimestampedLines, render_runtime, runtime_description
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
@@ -373,7 +374,6 @@ class _App(LinkDownloadUI, ManualQueueUI):
         self.realtime_extra_slots_var = tk.StringVar(value=env["realtime_extra_slots"])
         self.media_concurrency_var = tk.StringVar(value=env["media_concurrency"])
         self.media_retries_var = tk.StringVar(value=env["media_retries"])
-        self.chunk_concurrency_var = tk.StringVar(value=env["chunk_concurrency"])
         self.media_speed_kib_var = tk.StringVar(value=env.get("media_speed_kib", "0"))
         self.monitor_auto_throttle_var = tk.BooleanVar(
             value=parse_monitor_auto_throttle(env.get("monitor_auto_throttle"))
@@ -1982,7 +1982,6 @@ class _App(LinkDownloadUI, ManualQueueUI):
             raw = (
                 self.media_concurrency_var.get(),
                 self.media_retries_var.get(),
-                self.chunk_concurrency_var.get(),
                 self.media_speed_kib_var.get(),
             )
             settings = tuple(int(value.strip()) for value in raw)
@@ -1993,12 +1992,11 @@ class _App(LinkDownloadUI, ManualQueueUI):
         except (ValueError, TypeError, AttributeError):
             self.messagebox.showwarning("下载设置", "请填写完整的整数参数，未应用任何更改")
             return
-        workers, retries, chunks, speed = settings
+        workers, retries, speed = settings
         auto_throttle = self.monitor_auto_throttle_var.get()
-        if not (1 <= workers <= 8 and 0 <= retries <= 5
-                and 1 <= chunks <= 8 and 0 <= speed <= 1048576):
+        if not (1 <= workers <= 8 and 0 <= retries <= 5 and 0 <= speed <= 1048576):
             self.messagebox.showwarning(
-                "下载设置", "并发/分块范围 1-8，失败重试范围 0-5，总限速范围 0-1048576 KiB/s"
+                "下载设置", "文件并发范围 1-8，失败重试范围 0-5，总限速范围 0-1048576 KiB/s"
             )
             return
         account_id = self._selected_view_account()
@@ -2014,8 +2012,11 @@ class _App(LinkDownloadUI, ManualQueueUI):
             values = read_env_values(path) if path is not None else read_env_values()
             if tdln_controls_locked(values) and (speed != 0 or auto_throttle):
                 raise ValueError("当前账号已启用 tdln；修改总限速或自动降速前，请先关闭 tdln。")
-            proposed = dict(media_concurrency=workers, media_retries=retries,
-                            chunk_concurrency=chunks, media_speed_kib=speed)
+            # Existing external backend retains its old stored thread count.
+            # There is no longer a native user-editable range count.
+            chunks = int(values.get("chunk_concurrency", "1") or "1")
+            settings = (workers, retries, chunks, speed)
+            proposed = dict(media_concurrency=workers, media_retries=retries, media_speed_kib=speed)
             if extra_slots is not None:
                 proposed["realtime_extra_slots"] = extra_slots
             edits = {}
@@ -2043,7 +2044,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         if account_id != DEFAULT_ACCOUNT:
             self._log_account(account_id, (
                 f"[下载设置] 已保存｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜限速{speed} KiB/s｜自动降速降流{auto_label}；监控运行中自动读取\n"
+                f"原生请求窗自动｜限速{speed} KiB/s｜自动降速降流{auto_label}；监控运行中自动读取\n"
             ))
             return
         self._applied_media_settings = settings
@@ -2053,7 +2054,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         if previous != settings or previous_auto_throttle != auto_throttle:
             self._log(
                 f"[下载设置] 已应用｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜监控总限速{speed} KiB/s｜自动降速降流{auto_label}"
+                f"原生请求窗自动｜监控总限速{speed} KiB/s｜自动降速降流{auto_label}"
                 "（0=不限速；运行中的监控下载逐步生效）\n"
             )
 
@@ -2355,6 +2356,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     pause=pause,
                     limiter=limiter,
                     chunks=lambda: governor.effective_chunks,
+                    tdln_chunks=lambda: getattr(self, "_monitor_live_chunks", None) or chunks,
                 )
                 settings = self.settings
                 prepared_folder = (folder_lookahead.prepare(
@@ -2594,7 +2596,9 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     getattr(self, "_monitor_live_speed_kib", 0),
                 ))
                 configured_workers = getattr(self, "_monitor_live_concurrency", None) or concurrency
-                governor.set_flow_ceiling(configured_workers, getattr(self, "_monitor_live_chunks", None) or chunks)
+                governor.set_flow_ceiling(configured_workers,
+                    MAX_REQUESTS if getattr(self.client, "_tgdl_transport", None) is not None
+                    else getattr(self, "_monitor_live_chunks", None) or chunks)
                 governor.configure(manual_kib=baseline, enabled=enabled)
                 now_lease = time.monotonic()
                 finished = [key for key, task in active.items() if task.done()]
@@ -2788,7 +2792,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 if fresh is not None:
                     key, permit, push = fresh
                     pause = MonitorPause()
-                    flow = MonitorFlow(pause=pause, limiter=limiter, chunks=lambda: governor.effective_chunks)
+                    flow = MonitorFlow(pause=pause, limiter=limiter, chunks=lambda: governor.effective_chunks,
+                                       tdln_chunks=lambda: getattr(self, "_monitor_live_chunks", None) or chunks)
                     active[key] = asyncio.create_task(transfer_push(
                         push, ready=live, slots=slots, client=self.client, account="default", path=history.path,
                         root=self.settings.download_dir, flow=flow, log=print,
@@ -3547,7 +3552,6 @@ class _App(LinkDownloadUI, ManualQueueUI):
         for row, col, title, hint, var in (
             (1, 0, "文件并发数", "1–8", self.media_concurrency_var),
             (1, 3, "失败重试", "0–5", self.media_retries_var),
-            (2, 0, "单文件分块并发", "1–8", self.chunk_concurrency_var),
             (2, 3, "监控总限速 (KiB/s)", "0 = 不限", self.media_speed_kib_var),
             (3, 0, "实时额外名额", "0–8", self.realtime_extra_slots_var),
         ):
@@ -3558,6 +3562,9 @@ class _App(LinkDownloadUI, ManualQueueUI):
                 row=row, column=col + 2, sticky="w", padx=(0, p(28)))
             if var is self.media_speed_kib_var:
                 self._tdln_incompatible_widgets.append(entry)
+        ttk.Label(frame, text="原生请求窗口").grid(row=2, column=0, sticky="w", pady=p(4))
+        ttk.Label(frame, text="自动（每DC 4起步，账号上限16）", style="Muted.TLabel").grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=(p(10), p(6)), pady=p(4))
         throttle_row = ttk.Frame(frame)
         throttle_row.grid(row=4, column=0, columnspan=6, sticky="w", pady=(p(8), p(2)))
         auto = ttk.Checkbutton(
@@ -3976,7 +3983,6 @@ class _App(LinkDownloadUI, ManualQueueUI):
             ("proxy_password", self.proxy_password_var),
             ("media_concurrency", self.media_concurrency_var),
             ("media_retries", self.media_retries_var),
-            ("chunk_concurrency", self.chunk_concurrency_var),
             ("media_speed_kib", self.media_speed_kib_var),
         ):
             var.set(env.get(name, ""))

@@ -156,6 +156,7 @@ class MediaWaitDeadlines:
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], float] = time.time) -> None:
         self._mirror = mirror
+        self._authority = self
         self._clock = clock
         self._wall_clock = wall_clock
         self._pending = WeakKeyDictionary()
@@ -165,35 +166,52 @@ class MediaWaitDeadlines:
         # actual native callers might still be handling them.
         self._raw_errors = WeakKeyDictionary()
 
-    def watch(self, request, future, scope: ParallelMediaWaits | None) -> None:
-        if future in self._seen:
+    def share_authority(self, owner: MediaWaitDeadlines) -> None:
+        """A newly created CDN child shares its account's true deadlines.
+
+        Native Telethon cache/provenance stays with the actual caller, not
+        with the account owner. No timing state is merged from an unrelated
+        already-used client, and other Telegram methods stay independent.
+        """
+        authority = owner._authority
+        if self._authority is authority:
             return
-        self._seen.add(future)
-        self._pending[future] = request.CONSTRUCTOR_ID, scope
+        if self._authority is not self or self._pending or self._latest:
+            raise RuntimeError("Media deadline authority must be bound before the first media send")
+        self._authority = authority
+
+    def watch(self, request, future, scope: ParallelMediaWaits | None) -> None:
+        authority = self._authority
+        if future in authority._seen:
+            return
+        authority._seen.add(future)
+        authority._pending[future] = self, request.CONSTRUCTOR_ID, scope
         if future.done():
-            self._finish(future)
+            authority._finish(future)
         else:
-            future.add_done_callback(self._finish)
+            future.add_done_callback(authority._finish)
 
     def _finish(self, future) -> None:
         receipt = self._pending.pop(future, None)
         if receipt is None or future.cancelled():
             return
         error = future.exception()
-        method, scope = receipt
+        actual, method, scope = receipt
         if not isinstance(error, MEDIA_WAIT_ERRORS):
             return
         seconds = max(1, error.seconds)
         deadline = _MethodDeadline(type(error), self._clock() + seconds, self._wall_clock() + seconds)
-        self._raw_errors[error] = (method, deadline)
+        actual._raw_errors[error] = (method, deadline)
         prior = self._latest.get(method)
         if prior is None or deadline.until > prior.until:
             self._latest[method] = deadline
         if scope is not None:
             scope.observe_deadline(_WaitDeadline(error, deadline.until, deadline.wall_until))
-        self._mirror(method, deadline)
+        actual._mirror(method, deadline)
 
     def blocked(self, request) -> MediaSendDeferred | None:
+        if self._authority is not self:
+            return self._authority.blocked(request)
         requests = tuple(media_requests(request))
         if not requests:
             return None
@@ -222,10 +240,10 @@ class MediaWaitDeadlines:
             return
         method, deadline = receipt
         written = cache.get(method)
-        wall = self._wall_clock()
+        wall = self._authority._wall_clock()
         if written is None or abs(written - (wall + error.seconds)) > 0.1:
             return
-        remaining = max(0.0, deadline.until - self._clock())
+        remaining = max(0.0, deadline.until - self._authority._clock())
         due = wall + remaining
         if written > due:
             if remaining:
@@ -234,7 +252,7 @@ class MediaWaitDeadlines:
                 cache.pop(method, None)
 
     def remaining(self, blocked: MediaSendDeferred) -> float:
-        return max(0.0, blocked.deadline.until - self._clock())
+        return max(0.0, blocked.deadline.until - self._authority._clock())
 
     def as_error(self, blocked: MediaSendDeferred, scope: ParallelMediaWaits | None):
         error = blocked.deadline.error_type(request=blocked.request, capture=math.ceil(self.remaining(blocked)))

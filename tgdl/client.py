@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
@@ -23,6 +24,10 @@ from telethon.utils import parse_phone
 
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import current_media_idle, defer_server_wait
+from tgdl.media_transport import (
+    MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
+    media_transport_scope, require_native_sender_ready, wait_native_sender_ready,
+)
 from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines,
     capture_request, exhausted_request, current_file_key, current_parallel_waits,
@@ -107,6 +112,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_monitor_recovery_due = 0.0
         self._tgdl_monitor_connection_unverified = False
         self._tgdl_media_waits = MediaWaitDeadlines(self._tgdl_mirror_media_wait)
+        self._tgdl_transport = MediaTransport()
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
 
@@ -452,6 +458,8 @@ class DiagnosticTelegramClient(TelegramClient):
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         owner = getattr(self, "_tgdl_cdn_parent", self)
+        if owner is not self:
+            self._tgdl_media_waits.share_authority(owner._tgdl_media_waits)
         waits = current_parallel_waits(owner)
         carries_media = next(media_requests(request), None) is not None
         if not carries_media and waits is None and _parallel_rpc_client.get() is None:
@@ -465,7 +473,12 @@ class DiagnosticTelegramClient(TelegramClient):
         # actual-client token (it has no matching parallel file scope).
         token = _parallel_rpc_client.set(self)
         try:
-            return await self._call_with_diagnostics(sender, request, ordered, flood_sleep_threshold)
+            # Real transfer scopes cover every block of a file. A standalone
+            # single media RPC (e.g. a preview) gets an anonymous token, so
+            # it shares the account's budget without claiming a file slot.
+            scope = media_transport_scope(owner) if carries_media and not isinstance(request, (list, tuple)) else nullcontext()
+            with scope:
+                return await self._call_with_diagnostics(sender, request, ordered, flood_sleep_threshold)
         finally:
             _parallel_rpc_client.reset(token)
 
@@ -519,6 +532,9 @@ class DiagnosticTelegramClient(TelegramClient):
         scope = current_parallel_waits(owner)
         blocked = ledger.blocked(request)
         if blocked is not None:
+            transport = current_file_transport(owner)
+            if transport is not None:
+                transport.waited = True
             remaining = ledger.remaining(blocked)
             threshold = self.flood_sleep_threshold if flood_sleep_threshold is None else flood_sleep_threshold
             if ceil(remaining) > threshold:
@@ -536,6 +552,7 @@ class DiagnosticTelegramClient(TelegramClient):
             blocked = ledger.blocked(request)
             if blocked is not None:
                 raise ledger.as_error(blocked, scope)
+        await wait_native_sender_ready(sender, owner)
         try:
             return await super()._call(sender, request, ordered, flood_sleep_threshold)
         except MediaSendDeferred as deferred:
@@ -556,56 +573,83 @@ class DiagnosticTelegramClient(TelegramClient):
             raise
 
     def _tgdl_observe_sender(self, sender) -> None:
+        # Main and CDN clients are constructed before connect. Exported
+        # senders are also preinstalled at their existing factory below.
+        install_native_sender(sender)
         if getattr(sender, "_tgdl_observed", False):
             return
         send_original = sender.send
 
         def observing_send(request, ordered=False):
-            if (getattr(self, "_tgdl_monitor_connection_unverified", False)
-                    and sender is getattr(self, "_sender", None)
-                    and not self._tgdl_monitor_control_call(request)):
-                # is_connected flips before the replacement handshake has
-                # finished. Reject application RPCs on that main connection;
-                # an already authorized exported media connection is separate.
-                raise ConnectionError("Telegram 主连接尚未确认")
             actual = _parallel_rpc_client.get() or self
-            blocked = actual._tgdl_media_waits.blocked(request)
-            if blocked is not None:
-                raise blocked
-            result = send_original(request, ordered=ordered)
-            requests = list(request) if isinstance(request, (tuple, list)) else [request]
-            futures = result if isinstance(result, list) else [result]
-            owner = getattr(self, "_tgdl_cdn_parent", self)
-            idle = current_media_idle(owner)
-            waits = current_parallel_waits(getattr(actual, "_tgdl_cdn_parent", actual))
-            for req, future in zip(requests, futures):
-                raw = getattr(req, "query", req)
-                if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
-                    actual._tgdl_media_waits.watch(raw, future, waits)
-                if idle is not None:
-                    future.add_done_callback(partial(defer_server_wait, idle))
-                call = _media_call.get()
-                if call is not None and call.sender is sender:
-                    # receive_updates=False may wrap the original object.
-                    if getattr(req, "query", req) is call.request:
+            owner = getattr(actual, "_tgdl_cdn_parent", actual)
+            if owner is not actual:
+                actual._tgdl_media_waits.share_authority(owner._tgdl_media_waits)
+            scope = current_file_transport(owner)
+
+            def perform_send(permit=None):
+                if (getattr(self, "_tgdl_monitor_connection_unverified", False)
+                        and sender is getattr(self, "_sender", None)
+                        and not self._tgdl_monitor_control_call(request)):
+                    # A main connection waiting for verification is not an
+                    # authorization failure of the separate exported sender.
+                    raise ConnectionError("Telegram 主连接尚未确认")
+                if permit is not None and scope.before_send is not None:
+                    scope.before_send()
+                blocked = actual._tgdl_media_waits.blocked(request)
+                if blocked is not None:
+                    if scope is not None:
+                        scope.waited = True
+                    raise blocked
+                # Nothing may suspend between the final absolute server
+                # deadline check and the true Telethon sender enqueue.
+                if permit is not None:
+                    require_native_sender_ready(sender)
+                    # Telethon's actual MessagePacker may select this same
+                    # state after another request has reported a longer wait,
+                    # including a library-internal requeue on reconnect.
+                    def wait_remaining():
+                        deferred = actual._tgdl_media_waits.blocked(request)
+                        return actual._tgdl_media_waits.remaining(deferred) if deferred is not None else 0.0
+                    permit.wait_remaining = wait_remaining
+                    permit.sending(sender)
+                result = send_original(request, ordered=ordered)
+                requests = list(request) if isinstance(request, (tuple, list)) else [request]
+                futures = result if isinstance(result, list) else [result]
+                idle = current_media_idle(owner)
+                waits = current_parallel_waits(owner)
+                for req, future in zip(requests, futures):
+                    raw = getattr(req, "query", req)
+                    if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                        actual._tgdl_media_waits.watch(raw, future, waits)
+                    if idle is not None:
+                        future.add_done_callback(partial(defer_server_wait, idle))
+                    call = _media_call.get()
+                    if call is not None and call.sender is sender and raw is call.request:
                         if future.done():
                             call.observe(future)
                         else:
                             future.add_done_callback(call.observe)
-                if isinstance(req, GetFileRequest):
-                    # Snapshot at send time: the callback may run after this file's scope ends.
-                    future.add_done_callback(partial(
-                        self._tgdl_record_getfile_result, captured=capture_request(self, sender),
-                        file_key=current_file_key(self),
-                    ))
-                elif isinstance(req, GetCdnFileRequest):
-                    # Successful CDN media also proves healthy downloading.
-                    # Its errors are NOT GetFile incidents or diagnostic counts.
-                    owner = getattr(self, "_tgdl_cdn_parent", self)
-                    captured = capture_request(owner, sender)
-                    if captured is not None:
-                        future.add_done_callback(partial(self._tgdl_record_cdn_bytes, captured))
-            return result
+                    if isinstance(raw, GetFileRequest):
+                        future.add_done_callback(partial(
+                            actual._tgdl_record_getfile_result, captured=capture_request(owner, sender),
+                            file_key=current_file_key(owner),
+                            accept_success=permit.healthy_consumer if permit is not None else None,
+                        ))
+                    elif isinstance(raw, GetCdnFileRequest):
+                        captured = capture_request(owner, sender)
+                        if captured is not None:
+                            future.add_done_callback(partial(actual._tgdl_record_cdn_bytes, captured,
+                                                            accept_success=permit.healthy_consumer if permit is not None else None))
+                return result
+
+            raw = getattr(request, "query", request)
+            if scope is not None and isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                return owner._tgdl_transport.send(scope, actual_media_dc(actual, sender), raw.limit, perform_send)
+            # Low-level batch send/ordered dependencies and all non-media
+            # RPCs retain the original Telethon contract. TGD's actual native
+            # download iterators issue individual media requests.
+            return perform_send()
 
         sender.send = observing_send
         sender._tgdl_observed = True
@@ -619,8 +663,8 @@ class DiagnosticTelegramClient(TelegramClient):
         )
 
     @staticmethod
-    def _tgdl_record_cdn_bytes(captured: MediaRequest, future) -> None:
-        if not future.cancelled() and future.exception() is None:
+    def _tgdl_record_cdn_bytes(captured: MediaRequest, future, *, accept_success=None) -> None:
+        if not future.cancelled() and future.exception() is None and (accept_success is None or accept_success()):
             DiagnosticTelegramClient._tgdl_record_media_bytes(captured, future)
 
     @staticmethod
@@ -633,13 +677,13 @@ class DiagnosticTelegramClient(TelegramClient):
 
     def _tgdl_record_getfile_result(
         self, future, *, captured: MediaRequest | None = None,
-        file_key: tuple[int, int] | None = None,
+        file_key: tuple[int, int] | None = None, accept_success=None,
     ) -> None:
         if future.cancelled():
             return
         exc = future.exception()
         if exc is None:
-            if captured is not None:
+            if captured is not None and (accept_success is None or accept_success()):
                 self._tgdl_record_media_bytes(captured, future)
             return
         detail = f"｜频道ID={file_key[0]} 消息ID={file_key[1]}" if file_key else ""
@@ -678,7 +722,9 @@ class DiagnosticTelegramClient(TelegramClient):
         client = await super()._get_cdn_client(cdn_redirect)
         # Telethon may delegate the file to a child with a separate sender.
         # Only its successful CDN bytes may belong to this account's scope.
-        client._tgdl_cdn_parent = self
+        owner = getattr(self, "_tgdl_cdn_parent", self)
+        client._tgdl_cdn_parent = owner
+        client._tgdl_media_waits.share_authority(owner._tgdl_media_waits)
         return client
 
     async def _create_exported_sender(self, dc_id):
@@ -692,6 +738,7 @@ class DiagnosticTelegramClient(TelegramClient):
             proxy=self._proxy, local_addr=self._local_addr,
         )
         sender = MTProtoSender(None, loggers=self._log)
+        install_native_sender(sender)
         try:
             await sender.connect(wire)
             auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))

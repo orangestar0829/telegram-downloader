@@ -717,3 +717,51 @@ def test_queued_media_reads_only_unfinished_batches_of_this_login_and_bot(sessio
     store.cancel(legacy.key, "a")
     assert queue.queued_media(store, "a", 123, 777) == frozenset()
     assert queue.queued_media(ManualQueue(tmp_path / "missing.sqlite3"), "a", 123, 777) == frozenset()
+
+
+def test_bot_confirmed_native_transfer_does_not_inherit_legacy_lane_count(session, tmp_path, monkeypatch):
+    from tests.test_parallel_native_cleanup import offline
+    from tgdl.client import DiagnosticTelegramClient
+    from tgdl.media_transport import MAX_REQUESTS, REQUEST_BYTES, MAX_REQUEST_BYTES
+
+    payload = bytes(range(256)) * (8 * 1024 * 1024 // 256)
+    size = len(payload)
+    monkeypatch.setattr(queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=queue.MIN_FREE_BYTES + size))
+    session.settings = replace(session.settings, chunk_concurrency=2, media_concurrency=2)
+    ticket = session.ticket(_msg(8, 400, size=size))
+    client = offline(DiagnosticTelegramClient)
+    client.session.set_dc(2, "192.0.2.1", 443)
+    client._mb_entity_cache.set_self_user(session.me, False, None)
+    client.get_me, client.get_entity, client.get_messages = session.get_me, session.get_entity, session.get_messages
+    peak = requests = 0
+    pending = set()
+
+    def send(req, ordered=False):
+        nonlocal peak, requests
+        assert req.limit == REQUEST_BYTES
+        assert session.slots.base_in_use(ticket.account_id) == 1
+        offset = req.offset
+        future = asyncio.get_running_loop().create_future()
+        pending.add(future)
+        requests += 1
+        peak = max(peak, len(pending))
+        assert len(pending) <= MAX_REQUESTS and len(pending) * REQUEST_BYTES <= MAX_REQUEST_BYTES
+        def reply():
+            pending.discard(future)
+            if not future.done():
+                future.set_result(tl.upload.File(tl.storage.FileUnknown(), 0, payload[offset:offset+REQUEST_BYTES]))
+        asyncio.get_running_loop().call_later(.02, reply)
+        return future
+
+    client._sender.send = send
+    client._sender._tgdl_observed = False
+    client._tgdl_observe_sender(client._sender)
+
+    async def run():
+        report = await queue.download_confirmed(
+            client, session.settings, ticket, account_id=ticket.account_id, slots=session.slots,
+        )
+        assert report.downloaded == 1 and not report.error
+    asyncio.run(run())
+    assert peak > 4 and requests == size // REQUEST_BYTES and not pending
+    assert (session.settings.download_dir / "Bot/777/3-2/videos/video_400.mp4").read_bytes() == payload

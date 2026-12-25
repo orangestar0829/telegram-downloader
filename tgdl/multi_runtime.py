@@ -39,6 +39,7 @@ from tgdl.monitor import (
     choose_monitor_download, load_channels,
 )
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
+from tgdl.media_transport import MAX_REQUESTS
 from tgdl.realtime_burst import (
     RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
 )
@@ -444,7 +445,7 @@ class AccountMonitorRuntime:
                 pause=pause if pause is not None else MonitorPause(),
                 limiter=limiter, chunks=lambda: (
                     limiter.auto_throttle.effective_chunks if limiter.auto_throttle is not None else chunks
-                ),
+                ), tdln_chunks=lambda: chunks,
             )
             pending_transfer = stats
             path = await _download_with_retry(
@@ -784,7 +785,9 @@ class AccountMonitorRuntime:
                         governor = limiter.bind_auto_throttle(log=self.log)
                         governor_generation = generation
                         self._monitor_throttle = governor
-                    governor.set_flow_ceiling(workers, chunks)
+                    governor.set_flow_ceiling(workers, (
+                        MAX_REQUESTS if getattr(self.client, "_tgdl_transport", None) is not None else chunks
+                    ))
                     governor.configure(manual_kib=manual_kib, enabled=auto_throttle)
                     last_refresh = now
                 try:
@@ -887,7 +890,7 @@ class AccountMonitorRuntime:
                         pause = MonitorPause()
                         storage = self._configured_paths
                         flow = MonitorFlow(pause=pause, limiter=limiter,
-                                           chunks=lambda: governor.effective_chunks)
+                                           chunks=lambda: governor.effective_chunks, tdln_chunks=lambda: chunks)
                         task = asyncio.create_task(transfer_push(
                             push, ready=live, slots=slots, client=self.client, account=account_id,
                             root=settings.download_dir if storage is None else storage[0],

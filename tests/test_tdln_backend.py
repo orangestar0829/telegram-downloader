@@ -114,6 +114,7 @@ def run_download(history, client, msg, target, settings, flow, account="default"
 
 def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
     settings, flow, msg, job = fixture(tmp_path)
+    flow = replace(flow, chunks=lambda: 16, tdln_chunks=lambda: 2)
     calls, parents = bind_child(monkeypatch, tmp_path)
     with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
         path, stats = run_download(history, Client(), msg, job.dest, settings, flow)
@@ -122,6 +123,8 @@ def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
         assert history.try_claim("secondary", PEER, MID) is None
     assert parents == [job.directory] and not job.directory.exists()
     assert len(calls) == 2
+    args, _ = calls[-1]
+    assert args[args.index("-t")+1] == args[args.index("--pool")+1] == "2"
 
 
 @pytest.mark.parametrize("reused", [0, 3, len(DATA)])

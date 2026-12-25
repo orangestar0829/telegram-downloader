@@ -69,6 +69,7 @@ from tgdl.chunked import (
     document_suffix, download_chunked,
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_transport import MAX_LOGICAL_RANGES, MAX_REQUESTS, media_transport_scope
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaTransferFailure, exhausted_request, media_file_diagnostics,
@@ -1507,8 +1508,11 @@ async def _download_one(
     rpc_before = rpc_snapshot() if callable(rpc_snapshot) else None
     mode = "普通下载"
     chunk_timings: dict[str, float] = {}
+    native_engine = (isinstance(client, DiagnosticTelegramClient) and tdln is None
+                     and not ({"iter_download", "download_media"} & vars(client).keys()))
+    ranges_cap = MAX_LOGICAL_RANGES if native_engine else chunk_concurrency
     document = chunkable_document(
-        target, max(2, chunk_concurrency) if monitor_flow is not None else chunk_concurrency
+        target, max(2, ranges_cap) if monitor_flow is not None else ranges_cap
     )
     use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
     transfer = TransferProgress(
@@ -1559,9 +1563,24 @@ async def _download_one(
             if manual_link:
                 await ledger_step(True, admit_lease)
             tdln_resumed = None
+            # The native engine owns technical request permits only. Pass
+            # the existing outer admission check as an opaque callback so
+            # a queued request cannot outlive a user/lease invalidation.
+            native_scope = (
+                media_transport_scope(
+                    client, before_send=begin_manual_chunk if manual_link else begin_transport,
+                    pause=monitor_flow.pause if monitor_flow is not None else None,
+                    cap=lambda: (getattr(governor, "effective_chunks", MAX_REQUESTS) if governor is not None and governor.enabled
+                                 else MAX_REQUESTS),
+                    rate=lambda: monitor_flow.limiter.bytes_per_second if monitor_flow is not None else 0,
+                    summary=True,
+                    diagnostic_label=(f"｜频道ID={peer_id} 消息ID={message.id}" if peer_id is not None else ""),
+                ) if native_engine else nullcontext()
+            )
             with (
                 realtime_ticket.transport() if realtime_ticket is not None else nullcontext(),
                 media_file_diagnostics(client, _diagnostic_file_key(peer_id, message)),
+                native_scope,
                 (monitor_media_requests(client, governor) if monitor_flow is not None else nullcontext()),
                 tqdm(unit="B", unit_scale=True, desc=base, leave=False) as bar,
             ):
@@ -1606,7 +1625,6 @@ async def _download_one(
                     # mode change can still land after the caller queued it.
                     if manual_link:
                         manual_link()
-                    begin_transport()
                     # Standard Telethon documents and remote photos await a
                     # stream's write. Optional/custom clients keep the
                     # path-based protocol, including their returned filenames.
@@ -1617,6 +1635,7 @@ async def _download_one(
                     photo = media if isinstance(media, Photo) else getattr(media, "photo", None)
                     if not (isinstance(client, DiagnosticTelegramClient) and expected_suffix is not None
                             and isinstance(document if document is not None else photo, (Document, Photo))):
+                        begin_transport()
                         return await client.download_media(wire_target, file=file, progress_callback=callback)
 
                     sink = StreamWriter(Path(file), idle, on_restart=reset_monitored_progress)
@@ -1626,11 +1645,14 @@ async def _download_one(
                         # These variants are already inline with the message,
                         # and Telethon writes them synchronously. Fetch only
                         # this bounded inline payload in memory without pacing.
+                        begin_transport()
                         cached = await client.download_media(wire_target, file=bytes)
                         if not cached:
                             return None
                         await sink.write(cached)
                     else:
+                        if not native_engine:
+                            begin_transport()  # Custom/injected stream implementations.
                         result = await client.download_media(wire_target, file=sink, progress_callback=callback)
                         if result is None:
                             return None
@@ -1690,7 +1712,7 @@ async def _download_one(
                         saved = await monitor_download_document(
                             client, document, chunk_output, monitor_flow,
                             on_bytes=chunk_bytes,
-                            before_request=begin_transport,
+                            before_request=None if native_engine else begin_transport,
                         )
                         mode = "监控动态分块"
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
@@ -1709,11 +1731,11 @@ async def _download_one(
                     try:
                         saved = await download_chunked(
                             client, document, chunk_output,
-                            parts=chunk_concurrency, on_bytes=lambda n: (
+                            parts=ranges_cap, on_bytes=lambda n: (
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
-                            **({"before_request": begin_manual_chunk} if manual_link else {}),
+                            **({"before_request": begin_manual_chunk} if manual_link and not native_engine else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
@@ -1733,7 +1755,8 @@ async def _download_one(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
                         )
                     else:
-                        mode = f"分块{len(byte_ranges(document.size, chunk_concurrency))}路"
+                        mode = ("原生自动分块" if native_engine else
+                                f"分块{len(byte_ranges(document.size, ranges_cap))}路")
                 else:
                     file = Path(temporary)
                     if expected_suffix is not None:

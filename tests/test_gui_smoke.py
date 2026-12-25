@@ -77,8 +77,10 @@ def test_batch_and_download_settings_are_separate_tabs():
                and "自动降速" in w.get("text", "") for w in settings)
     assert {w.get("textvariable") for w in settings} - {None} == {
         app.media_concurrency_var, app.media_retries_var,
-        app.chunk_concurrency_var, app.media_speed_kib_var, app.realtime_extra_slots_var,
+        app.media_speed_kib_var, app.realtime_extra_slots_var,
     }
+    assert any("账号上限16" in w.get("text", "") for w in settings)
+    assert not any("单文件分块并发" in w.get("text", "") for w in settings)
 
 
 def test_split_prefers_full_log_height_when_space_is_available():

@@ -212,15 +212,15 @@ def test_cdn_media_counts_only_successful_bodies_never_cdn_floods(monkeypatch):
         req = object.__new__(GetCdnFileRequest)
         policy = Recorder()
         with monitor_media_requests(account, policy):
-            for sender in (main, child):
-                ok = sender.send(req)
+            # Both callers send before either real CDN wait is observed.
+            pending = [(sender.send(req), sender.send(req)) for sender in (main, child)]
+            for ok, failure in pending:
                 ok.set_result(SimpleNamespace(bytes=b"cdn"))
-                failure = sender.send(req)
                 error = FloodWaitError(req, capture=7)
                 failure.set_exception(error)
                 await asyncio.sleep(0)
                 assert failure.exception() is error
-        cdn.test_time += 7
+        account.test_time += 7  # Shared account CDN-method deadline elapsed.
         outside = child.send(req)
         outside.set_result(SimpleNamespace(bytes=b"manual"))
         await asyncio.sleep(0)

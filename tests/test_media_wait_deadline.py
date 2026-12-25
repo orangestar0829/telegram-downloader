@@ -382,3 +382,55 @@ def test_actual_download_paths_share_deadline_after_earlier_file_retires(tmp_pat
         assert client.flood_snapshot()["FLOOD_PREMIUM_WAIT"] == (1, 45)
 
     asyncio.run(run())
+
+
+def test_cdn_children_share_account_method_deadline_but_keep_native_cache_ownership(monkeypatch):
+    async def run():
+        clock = Clock(monkeypatch)
+        parent, first, second, fresh, other = [offline(DiagnosticTelegramClient) for _ in range(5)]
+        for client in (parent, first, second, fresh, other):
+            clock.attach(client)
+            client.flood_sleep_threshold = 0
+        for child in (first,second,fresh):
+            child._tgdl_cdn_parent = parent
+        first_wire, second_wire = Wire(first), Wire(second)
+        fresh_wire, parent_wire, other_wire = Wire(fresh), Wire(parent), Wire(other)
+        start = clock.now
+        tasks = [asyncio.create_task(first._call(first_wire.sender, getcdn())),
+                 asyncio.create_task(second._call(second_wire.sender, getcdn(B)))]
+        await first_wire.count(1)
+        await second_wire.count(1)
+        first_wire.fail(0, errors.FloodPremiumWaitError, 45)
+        with pytest.raises(errors.FloodPremiumWaitError):
+            await tasks[0]
+        second_wire.fail(0, errors.FloodWaitError, 30)
+        with pytest.raises(errors.FloodWaitError):
+            await tasks[1]
+        method = getcdn().CONSTRUCTOR_ID
+        assert parent._tgdl_media_waits._latest[method].until == start+45
+        assert parent._tgdl_media_waits._authority is first._tgdl_media_waits._authority
+        assert round(first._flood_waited_requests[method] - clock.wall()) == 45
+        assert round(second._flood_waited_requests[method] - clock.wall()) == 30
+        assert method not in parent._flood_waited_requests and method not in fresh._flood_waited_requests
+        clock.now = start + 35
+        for child,wire in ((first,first_wire),(second,second_wire),(fresh,fresh_wire)):
+            with pytest.raises(errors.FloodPremiumWaitError) as blocked:
+                await child._call(wire.sender,getcdn(2*B))
+            assert blocked.value.seconds == 10
+        assert len(first_wire.requests) == len(second_wire.requests) == 1 and not fresh_wire.requests
+        assert method not in fresh._flood_waited_requests
+        # The other physical method and an independent account remain free.
+        normal = asyncio.create_task(parent._call(parent_wire.sender,getfile()))
+        separate = asyncio.create_task(other._call(other_wire.sender,getcdn()))
+        await parent_wire.count(1);await other_wire.count(1)
+        parent_wire.succeed(0);other_wire.succeed(0)
+        assert (await normal).bytes == (await separate).bytes == b"ok"
+        clock.now = start+45
+        actual = asyncio.create_task(fresh._call(fresh_wire.sender,getcdn()))
+        await fresh_wire.count(1)
+        fresh_wire.succeed(0)
+        assert (await actual).bytes == b"ok"
+        assert method not in parent._tgdl_media_waits._latest
+        assert not parent._tgdl_media_waits._pending
+        assert parent._tgdl_transport._reserved == other._tgdl_transport._reserved == 0
+    asyncio.run(run())

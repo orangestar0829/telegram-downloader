@@ -17,6 +17,8 @@ from typing import Callable
 from telethon.client.downloads import _CdnRedirect, _DirectDownloadIter
 
 from tgdl.async_cleanup import join_cleanup
+from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_transport import MAX_LOGICAL_RANGES
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, parallel_media_waits
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
@@ -149,8 +151,8 @@ def byte_ranges(size: int, parts: int) -> list[tuple[int, int]]:
     """Return disjoint ranges, balancing whole request blocks over actual lanes."""
     if size <= 0:
         raise ValueError("size must be positive")
-    if not 1 <= parts <= 8:
-        raise ValueError("chunk concurrency must be 1-8")
+    if not 1 <= parts <= MAX_LOGICAL_RANGES:
+        raise ValueError(f"chunk concurrency must be 1-{MAX_LOGICAL_RANGES}")
     blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
     lanes = min(parts, blocks)
     whole, extra = divmod(blocks, lanes)
@@ -247,9 +249,18 @@ async def download_chunked(
 
                 while offset < end:
                     try:
-                        chunk = await asyncio.wait_for(
-                            next_block(), timeout=idle_timeout
-                        )
+                        if getattr(client, "_tgdl_transport", None) is not None:
+                            # Gate admission and server waits are local wait,
+                            # not data starvation. Each actual block retains
+                            # the previous network idle timeout.
+                            idle = MediaIdle(client, idle_timeout)
+                            state["idle"] = idle
+                            try:
+                                chunk = await idle.run(next_block())
+                            finally:
+                                state["idle"] = None
+                        else:
+                            chunk = await asyncio.wait_for(next_block(), timeout=idle_timeout)
                     except StopAsyncIteration as exc:
                         raise ChunkDownloadStalled(
                             f"Range {start}:{end} ended at {offset}"
@@ -259,7 +270,7 @@ async def download_chunked(
                     if state["warned"]:
                         print(
                             f"[分块诊断] {diagnostic_label} 路{index + 1} 数据恢复，"
-                            f"此前等待{now - state['last']:.1f}s"
+                            f"此前网络等待{state.get('warned_idle', now - state['last']):.1f}s"
                         )
                     state["writing"] = True
                     try:
@@ -276,7 +287,7 @@ async def download_chunked(
                 return
             except ChunkWriteError:
                 raise
-            except (TimeoutError, OSError) as exc:
+            except (TimeoutError, OSError, MediaIdleTimeout) as exc:
                 print(
                     f"[分块诊断] {diagnostic_label} 路{index + 1} 请求异常："
                     f"{type(exc).__name__}，已收{state['bytes'] / 1048576:.1f} MiB，"
@@ -306,7 +317,15 @@ async def download_chunked(
             for index, state in enumerate(states):
                 if state["done"] or state.get("writing"):
                     continue
-                idle = now - state["last"]
+                deadline = state.get("idle")
+                if deadline is not None:
+                    if deadline.in_local_wait or deadline.timer is None:
+                        continue
+                    # Count only elapsed network-idle budget. Local permit
+                    # or explicit server waits are not a stalled request.
+                    idle = max(0.0, deadline.seconds - max(0.0, deadline.timer.when() - deadline.loop.time()))
+                else:
+                    idle = now - state["last"]
                 if idle < diagnostic_idle_seconds or now < state["next_log"]:
                     continue
                 print(
@@ -315,6 +334,7 @@ async def download_chunked(
                     f"尝试次数{state['attempt']}"
                 )
                 state["warned"] = True
+                state["warned_idle"] = idle
                 state["next_log"] = now + diagnostic_repeat_seconds
 
     transfer_started = time.perf_counter()

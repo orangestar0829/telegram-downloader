@@ -450,15 +450,16 @@ def test_raw_wait_cache_is_on_actual_sending_client_and_does_not_extend(monkeypa
                 assert method not in parent._flood_waited_requests
         # Receipt retired with the file; the actual method cache remains.
         assert waits.pending() is None
-        until = sender_client._tgdl_media_waits._latest[method].until
+        authority = sender_client._tgdl_media_waits._authority
+        until = authority._latest[method].until
         monkeypatch.setattr(users, "time", SimpleNamespace(time=lambda: due-7))
-        sender_client._tgdl_media_waits._clock = lambda: until-7
+        authority._clock = lambda: until-7
         with pytest.raises(errors.FloodPremiumWaitError) as remaining:
             await sender_client._call(actual_sender, request, flood_sleep_threshold=0)
         assert remaining.value.seconds == 7 and len(calls) == 1
         assert sender_client._flood_waited_requests[method] == due
         monkeypatch.setattr(users, "time", SimpleNamespace(time=lambda: due+1))
-        sender_client._tgdl_media_waits._clock = lambda: until+1
+        authority._clock = lambda: until+1
         assert (await sender_client._call(actual_sender, request, flood_sleep_threshold=0)).bytes == b"ok"
         assert len(calls) == 2
 

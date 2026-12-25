@@ -16,6 +16,7 @@ from collections.abc import Callable
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_transport import MAX_LOGICAL_RANGES, MAX_REQUESTS, current_file_transport
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
@@ -29,11 +30,25 @@ from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 WINDOW_BYTES = 4 * 1024 * 1024
 
 
-def _window_span(size: int) -> int:
-    # Distribute a small file over every available lane, even if the caller
-    # initially chooses fewer than eight (the live cap can increase later).
+def _window_span(size: int, lanes: int = 8) -> int:
+    # Legacy/custom flow: distribute small files over the available lanes.
     blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
-    return min(WINDOW_BYTES, max(1, blocks // 8) * REQUEST_BYTES)
+    return min(WINDOW_BYTES, max(1, blocks // lanes) * REQUEST_BYTES)
+
+
+def _balanced_regions(size: int, lanes: int) -> tuple[int, int]:
+    """Uniform whole blocks across enough complete waves of logical lanes.
+
+    A fixed 4MiB region can otherwise leave a final 2MiB range on just one
+    lane of a large file, serially fetching all sixteen 128KiB blocks at
+    high RTT. Plan lazily, within the same 4MiB bound; no huge region list.
+    """
+    blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
+    max_blocks = max(1, WINDOW_BYTES // REQUEST_BYTES)
+    needed = (blocks + max_blocks - 1) // max_blocks
+    waves = (needed + lanes - 1) // lanes
+    regions = min(blocks, max(1, waves) * lanes)
+    return divmod(blocks, regions)
 
 
 class MonitorPause:
@@ -46,6 +61,7 @@ class MonitorPause:
     def __init__(self) -> None:
         self._resume = asyncio.Event()
         self._resume.set()
+        self._requested = asyncio.Event()
         self._stopped = asyncio.Event()
         self._lanes = 0
         self._waiting = 0
@@ -84,11 +100,16 @@ class MonitorPause:
 
     def pause(self) -> None:
         self._resume.clear()
+        self._requested.set()
         self._sync()
 
     def resume(self) -> None:
         self._resume.set()
+        self._requested.clear()
         self._sync()
+
+    async def wait_requested(self) -> None:
+        await self._requested.wait()
 
     async def wait_suspended(self) -> None:
         await self._stopped.wait()
@@ -169,6 +190,10 @@ class MonitorFlow:
     pause: MonitorPause
     limiter: SharedSpeedLimiter
     chunks: Callable[[], int]
+    tdln_chunks: Callable[[], int] | None = None
+
+    def external_chunks(self) -> int:
+        return self.tdln_chunks() if self.tdln_chunks is not None else self.chunks()
 
 
 async def monitor_download_document(
@@ -182,8 +207,9 @@ async def monitor_download_document(
 ) -> Path:
     """Download a document with independently placed windows of up to 4 MiB.
 
-    Eight lane tasks are available, but only the first configured number may
-    fetch. Each window is exclusively owned by one task; within the window
+    Native logical lanes allow bounded backpressure while the account's
+    actual request gate owns network admission. Custom flows keep their
+    configured lane cap. Each window is exclusively owned by one task; within
     we check pause/rate at each Telegram block. A reduced lane limit returns
     unfinished aligned ranges to a shared queue after the current block, so
     the remaining active lanes can finish them without discarding bytes.
@@ -196,7 +222,12 @@ async def monitor_download_document(
     output = Path(output)
     await run_staging_write(prepare_staging_file, output, size, path=output)
     writer = ChunkWriter(output, retries=CHUNK_RETRIES)
+    shared_window = (getattr(client, "_tgdl_transport", None) is not None
+                     and current_file_transport(client) is not None)
+    lanes = MAX_LOGICAL_RANGES if shared_window else 8
     span = _window_span(size)
+    region_blocks, extra_regions = _balanced_regions(size, lanes) if shared_window else (0, 0)
+    region_index = 0
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
@@ -204,8 +235,16 @@ async def monitor_download_document(
     dc = getattr(document, "dc_id", None)
 
     def limits():
-        cap = flow.chunks()
         policy = flow.limiter.auto_throttle
+        if shared_window:
+            # The shared network arbiter is the only native feedback window.
+            # A stricter existing monitor governor still bounds this file.
+            cap = getattr(policy, "effective_chunks", MAX_REQUESTS) if policy is not None and policy.enabled else MAX_REQUESTS
+            # Keep at most one logical lane per potential request slot,
+            # independently of a stricter per-DC live pressure window.
+            logical_cap = min(MAX_LOGICAL_RANGES, cap)
+            return logical_cap, None, logical_cap
+        cap = flow.chunks()
         if policy is None or not policy.enabled or not isinstance(dc, int) or dc <= 0:
             return cap, None, cap
         window = flow.limiter.download_windows.get(client, dc, policy.generation)
@@ -217,7 +256,7 @@ async def monitor_download_document(
         changed = asyncio.Event()
 
     async def worker(lane: int) -> None:
-        nonlocal next_window, in_flight
+        nonlocal next_window, in_flight, region_index
         while True:
             if next_window >= size and not returned_ranges and not in_flight:
                 return
@@ -248,7 +287,12 @@ async def monitor_download_document(
                     start = next_window
                     if start >= size:
                         continue
-                    end = min(size, start + span)
+                    if shared_window:
+                        count = region_blocks + int(region_index < extra_regions)
+                        end = min(size, start + count * REQUEST_BYTES)
+                        region_index += 1
+                    else:
+                        end = min(size, start + span)
                     next_window = end
                 in_flight += 1
                 owns_window = True
@@ -354,7 +398,7 @@ async def monitor_download_document(
                 flow.pause.unregister()
 
     with parallel_media_waits(client) as observed_waits:
-        tasks = [asyncio.create_task(worker(i)) for i in range(8)]
+        tasks = [asyncio.create_task(worker(i)) for i in range(min(lanes, (size + REQUEST_BYTES - 1)//REQUEST_BYTES))]
         await await_parallel_lanes(tasks, observed_waits)
     if (await run_staging_write(output.stat, path=output)).st_size != size:
         raise IOError("Monitor document file size mismatch")
