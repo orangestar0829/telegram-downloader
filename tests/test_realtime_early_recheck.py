@@ -126,12 +126,46 @@ def test_recent_push_can_become_readable_without_an_hour_of_delay(
             advance(89)
             await settle(ready, history, owner, monkeypatch)
             assert client.lookups == [5]
+            # The due ID read, media transfer and durable publication are
+            # distinct milestones. Slow successful disk probes must not spend
+            # the entire fixture watchdog before the next milestone can run.
+            looked_up, transferred, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            loop = asyncio.get_running_loop()
+            lookup, transfer = client.get_messages, client.download_media
+            commit = ledger.DownloadHistory.commit_published
+
+            async def observe_lookup(entity, *, ids):
+                result = await lookup(entity, ids=ids)
+                if ids == KEY[1]:
+                    looked_up.set()
+                return result
+
+            async def observe_transfer(message, **kwargs):
+                result = await transfer(message, **kwargs)
+                if message.id == KEY[1]:
+                    transferred.set()
+                return result
+
+            def observe_commit(db, job, account, *args, **kwargs):
+                result = commit(db, job, account, *args, **kwargs)
+                if ((job.peer_id, job.message_id) == KEY and account == owner
+                        and result[0] == "finished" and result[1] is not None and result[1][1]):
+                    loop.call_soon_threadsafe(published.set)
+                return result
+
+            monkeypatch.setattr(client, "get_messages", observe_lookup)
+            monkeypatch.setattr(client, "download_media", observe_transfer)
+            monkeypatch.setattr(ledger.DownloadHistory, "commit_published", observe_commit)
             advance(1)
             assert history.try_claim(owner, *KEY) is None  # ordinary claim stays blocked
+            ready.queued.set()
+            await asyncio.wait_for(looked_up.wait(), 5)
+            await asyncio.wait_for(transferred.wait(), 5)
+            await asyncio.wait_for(published.wait(), 5)
             await settle(ready, history, owner, monkeypatch)
             assert client.lookups == [5, 5]
             assert leases == [[(*KEY, owner)]] and client.refs == [b"new"]
-            assert history.contains(*KEY) and not history.pending_count()
+            assert history.contains(*KEY) and not history.pending_count() and not history.active_claims()
             assert failures(history, owner) == (None, None, None)
             assert [p.read_bytes() for p in published_photos(tmp_path)] == [payload(5)]
 
