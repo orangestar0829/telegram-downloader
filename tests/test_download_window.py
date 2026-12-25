@@ -18,19 +18,19 @@ def test_loss_feedback_and_recovery_use_only_current_samples():
     assert window.limit is None and window.effective(4) == 4
     assert window.effective(8) == 8
     for _ in range(4):
-        assert not window.success(0, 4, 0.1, 1)
+        assert not window.success(0, 4, 0.1, 1, 512*1024)
     assert window.limit is None
     assert not window.stall(0, 4, 2)
     assert window.stall(0, 4, 3)
     assert window.limit == 2
     assert not window.stall(0, 4, 4)  # Old completion from pre-loss window.
     for _ in range(5):
-        assert not window.success(1, 4, 0.1, 4)
-    assert not window.success(1, 4, 9, 12)  # Slow read is not healthy evidence.
-    assert window.success(1, 4, 0.1, 12)
+        assert not window.success(1, 4, 0.1, 4, 512*1024)
+    assert not window.success(1, 4, 9, 12, 512*1024)  # Slow read is not healthy evidence.
+    assert window.success(1, 4, 0.1, 12, 512*1024)
     assert window.limit == 3
     for _ in range(8):
-        assert not window.success(2, 2, 0.01, 15)  # Manual cap.
+        assert not window.success(2, 2, 0.01, 15, 512*1024)  # Manual cap.
     assert window.effective(2) == 2
     assert window.limit == 3
 
@@ -47,6 +47,18 @@ def test_feedback_respects_current_manual_and_governor_ceiling():
     assert window.limit == 3
     assert window.effective(2) == 2
     assert window.effective(6) == 3
+
+
+def test_recovery_needs_same_healthy_bytes_with_128_kib_requests():
+    window = LaneWindow()
+    window.stall(0, 8, 1)
+    assert window.stall(0, 8, 2)
+    assert window.limit == 4
+    for _ in range(15):
+        assert not window.success(1, 8, 0.1, 11, 128*1024)
+    assert window.limit == 4
+    assert window.success(1, 8, 0.1, 11, 128*1024)
+    assert window.limit == 5
 
 
 def test_feedback_never_pins_clients_or_crosses_dc_generation_idle_or_lru():
@@ -95,7 +107,7 @@ def test_monitor_uses_only_healthy_network_bytes(tmp_path, monkeypatch, governed
         limiter = monitor_flow.SharedSpeedLimiter()
         policy = limiter.bind_auto_throttle(log=lambda _: None)
         policy.configure(0, governed)
-        doc = SimpleNamespace(size=B * 12, dc_id=2)
+        doc = SimpleNamespace(size=B * 64, dc_id=2)
         client = Client()
         flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), limiter, lambda: 4)
         settled = limiter.download_windows.get(client, 2, policy.generation)
@@ -107,8 +119,8 @@ def test_monitor_uses_only_healthy_network_bytes(tmp_path, monkeypatch, governed
         for index in range(2):
             target = tmp_path / str(index)
             await monitor_flow.monitor_download_document(client, doc, target, flow)
-            assert target.read_bytes() == b"".join(bytes([n]) * B for n in range(12))
-        assert sorted(starts) == sorted([n * B for n in range(12)] * 2)
+            assert target.read_bytes() == b"".join(bytes([n]) * B for n in range(64))
+        assert sorted(starts) == sorted([n * B for n in range(64)] * 2)
         assert settled.limit == (4 if governed and not server_wait else 2)
 
     asyncio.run(run())
@@ -143,26 +155,34 @@ def test_monitor_stalls_cut_lanes_but_preserve_all_bytes(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mib,ceiling", [(16, 4), (16, 8), (32, 8)])
-def test_fresh_monitor_uses_full_existing_ceiling(tmp_path, mib, ceiling):
+@pytest.mark.parametrize("size,ceiling", [
+    (16*1024**2, 4), (16*1024**2, 8), (32*1024**2, 8),
+    (monitor_flow.REQUEST_BYTES+1, 8), (4*monitor_flow.REQUEST_BYTES, 4),
+    (7*monitor_flow.REQUEST_BYTES-1, 8), (9*monitor_flow.REQUEST_BYTES, 8),
+])
+def test_fresh_monitor_uses_full_existing_ceiling(tmp_path, size, ceiling):
     B = monitor_flow.REQUEST_BYTES
-    size = mib * 1024 * 1024
-    required = min(ceiling, size // monitor_flow.WINDOW_BYTES)
+    blocks = (size + B - 1) // B
+    required = min(ceiling, blocks)
 
     async def run():
         started = set()
         all_started = asyncio.Event()
         release = asyncio.Event()
+        requests = []
 
         class Client:
-            def iter_download(self, doc, *, offset, limit, **kw):
+            def iter_download(self, doc, *, offset, limit, chunk_size, request_size, **kw):
+                assert chunk_size == request_size == 128*1024
                 async def blocks():
                     started.add(offset)
                     if len(started) == required:
                         all_started.set()
                     await release.wait()
                     for i in range(limit):
-                        yield bytes([offset // B + i]) * B
+                        position = offset + i*B
+                        requests.append(position)
+                        yield bytes([position//B]) * min(B, size-position)
                 return blocks()
 
         limiter = monitor_flow.SharedSpeedLimiter()
@@ -176,15 +196,14 @@ def test_fresh_monitor_uses_full_existing_ceiling(tmp_path, mib, ceiling):
             client, SimpleNamespace(size=size, dc_id=2), file, flow,
         ))
         try:
-            # Logical barrier: no first block can return before every original
-            # lane has started. Timeout solely bounds a failed test, not an A/B
-            # performance threshold.
+            # No block may complete before the physically possible lanes begin.
             await asyncio.wait_for(all_started.wait(), 3)
-            assert started == {n * monitor_flow.WINDOW_BYTES for n in range(required)}
+            assert started == {n * monitor_flow._window_span(size) for n in range(required)}
         finally:
             release.set()
             await task
-        assert file.read_bytes() == b"".join(bytes([i])*B for i in range(size//B))
+        assert sorted(requests) == [i*B for i in range(blocks)]
+        assert file.read_bytes() == b"".join(bytes([i])*min(B, size-i*B) for i in range(blocks))
         assert limiter.download_windows.get(client, 2, policy.generation).limit is None
 
     asyncio.run(run())

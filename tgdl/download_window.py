@@ -11,12 +11,14 @@ import time
 from collections.abc import Callable
 from weakref import ReferenceType, ref
 
+RECOVERY_BYTES = 2 * 1024 * 1024  # Four original 512 KiB network blocks.
+
 
 @dataclass
 class LaneWindow:
     # None leaves the existing flow ceiling alone: no cold-start penalty.
     limit: int | None = None
-    successes: int = 0
+    healthy_bytes: int = 0
     last_failure: float | None = None
     changed: float = float("-inf")
     epoch: int = 0
@@ -24,16 +26,16 @@ class LaneWindow:
     def effective(self, ceiling: int) -> int:
         return ceiling if self.limit is None else min(ceiling, self.limit)
 
-    def success(self, epoch: int, ceiling: int, duration: float, end: float) -> bool:
+    def success(self, epoch: int, ceiling: int, duration: float, end: float, amount: int) -> bool:
         if self.epoch != epoch or self.limit is None or self.limit >= ceiling or duration >= 8:
             return False
         # Only use new evidence, never simultaneous completions from a previous
         # window. After loss, keep the lower pressure for at least 8 seconds.
-        self.successes += 1
-        if self.successes < 4 or end < self.changed + 8:
+        self.healthy_bytes = min(RECOVERY_BYTES, self.healthy_bytes + amount)
+        if self.healthy_bytes < RECOVERY_BYTES or end < self.changed + 8:
             return False
         self.limit += 1
-        self.successes = 0
+        self.healthy_bytes = 0
         self.last_failure = None
         self.epoch += 1
         return True
@@ -41,7 +43,7 @@ class LaneWindow:
     def stall(self, epoch: int, ceiling: int, end: float) -> bool:
         if self.epoch != epoch:
             return False
-        self.successes = 0
+        self.healthy_bytes = 0
         if self.last_failure is None or end - self.last_failure > 120:
             self.last_failure = end
             return False

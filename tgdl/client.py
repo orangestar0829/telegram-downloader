@@ -21,10 +21,12 @@ from telethon import errors
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
 from telethon.utils import parse_phone
 
+from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.monitor_rpc import (
-    MediaFetchTimeout, MediaRequest, MediaTransferFailure, capture_request, exhausted_request,
-    current_file_key, in_monitor_media_transfer,
+    MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines,
+    capture_request, exhausted_request, current_file_key, current_parallel_waits,
+    in_monitor_media_transfer, media_requests,
 )
 from tgdl.config import SESSION_PATH, Settings
 from tgdl.errors import TGDLInputError
@@ -48,6 +50,7 @@ class _MediaCall:
 
 
 _media_call: ContextVar[_MediaCall | None] = ContextVar("tgdl_media_call", default=None)
+_parallel_rpc_client: ContextVar[object | None] = ContextVar("tgdl_parallel_rpc_client", default=None)
 
 _MONITOR_RECONNECT_DELAYS = (5.0, 15.0, 45.0)
 _MONITOR_RECONNECT_TIMEOUT = 20.0
@@ -82,8 +85,9 @@ class _MonitorRecoveryDeferred(Exception):
 class DiagnosticTelegramClient(TelegramClient):
     """Observe actual RPC exceptions before Telethon handles/retries them.
 
-    The send result and error are returned to Telethon unchanged. Borrowed
-    media DC senders are instrumented independently of the primary sender.
+    Actual send results and errors are returned to Telethon unchanged.
+    A separately observed server deadline may defer the next media send.
+    Borrowed media DC senders are instrumented independently of the primary.
     """
 
     def __init__(self, *args, **kwargs):
@@ -102,6 +106,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_monitor_recovery_disabled = False
         self._tgdl_monitor_recovery_due = 0.0
         self._tgdl_monitor_connection_unverified = False
+        self._tgdl_media_waits = MediaWaitDeadlines(self._tgdl_mirror_media_wait)
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
 
@@ -446,6 +451,25 @@ class DiagnosticTelegramClient(TelegramClient):
         return min(configured, 15) if call.waits < 2 else 0
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        owner = getattr(self, "_tgdl_cdn_parent", self)
+        waits = current_parallel_waits(owner)
+        carries_media = next(media_requests(request), None) is not None
+        if not carries_media and waits is None and _parallel_rpc_client.get() is None:
+            return await self._call_with_diagnostics(sender, request, ordered, flood_sleep_threshold)
+        # A CDN client may use a sender already observed by its parent. The
+        # actual _call client, not the original sender wrapper's closure,
+        # owns Telethon's method-specific flood cache.
+        if carries_media:
+            self._tgdl_observe_sender(sender)
+        # Even an unrelated nested call must not inherit another account's
+        # actual-client token (it has no matching parallel file scope).
+        token = _parallel_rpc_client.set(self)
+        try:
+            return await self._call_with_diagnostics(sender, request, ordered, flood_sleep_threshold)
+        finally:
+            _parallel_rpc_client.reset(token)
+
+    async def _call_with_diagnostics(self, sender, request, ordered=False, flood_sleep_threshold=None):
         # Telethon 1.46 normally replaces the last RPC exception with a
         # generic ValueError. Keep its retries and all other calls unchanged.
         owner = getattr(self, "_tgdl_cdn_parent", self)
@@ -459,7 +483,7 @@ class DiagnosticTelegramClient(TelegramClient):
             self._tgdl_observe_sender(sender)
         if (not isinstance(request, (GetFileRequest, GetCdnFileRequest))
                 or not in_monitor_media_transfer(owner)):
-            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
         self._tgdl_observe_sender(sender)
         call = _MediaCall(sender, request, self)
         # Telethon sleeps a cached wait (>3s) before even calling sender.send.
@@ -470,7 +494,7 @@ class DiagnosticTelegramClient(TelegramClient):
             call.waits = 1
         token = _media_call.set(call)
         try:
-            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
         except ValueError as exc:
             if not exhausted_request(exc):
                 raise
@@ -487,6 +511,50 @@ class DiagnosticTelegramClient(TelegramClient):
         finally:
             _media_call.reset(token)
 
+    async def _tgdl_call_with_media_deadline(self, sender, request, ordered, flood_sleep_threshold):
+        if next(media_requests(request), None) is None:
+            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        ledger = self._tgdl_media_waits
+        owner = getattr(self, "_tgdl_cdn_parent", self)
+        scope = current_parallel_waits(owner)
+        blocked = ledger.blocked(request)
+        if blocked is not None:
+            remaining = ledger.remaining(blocked)
+            threshold = self.flood_sleep_threshold if flood_sleep_threshold is None else flood_sleep_threshold
+            if ceil(remaining) > threshold:
+                raise ledger.as_error(blocked, scope)
+            # Once, and with the original cached-wait policy. Never hold a
+            # network request while sleeping. If another response extends
+            # the due time, hand it back to the existing caller/scheduler.
+            call = _media_call.get()
+            if call is not None and call.client is self:
+                call.waits = max(1, call.waits)
+            idle = current_media_idle(owner)
+            if idle is not None:
+                idle.server_wait(remaining)
+            await asyncio.sleep(remaining)
+            blocked = ledger.blocked(request)
+            if blocked is not None:
+                raise ledger.as_error(blocked, scope)
+        try:
+            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except MediaSendDeferred as deferred:
+            # The original retry loop has already checked its own mutable
+            # cache. A fresh/longer deadline can arise since that check or
+            # during its internal retries. Do not feed a synthetic response
+            # into Telethon's FLOOD exception handler or restart that loop.
+            raise ledger.as_error(deferred, scope) from None
+        except (FloodWaitError, FloodPremiumWaitError) as raw:
+            if (isinstance(request, (GetFileRequest, GetCdnFileRequest)) and not self._no_updates
+                    and raw.seconds > self.flood_sleep_threshold):
+                # Pinned Telethon writes a direct media method's cache and
+                # immediately re-raises a long raw wait without suspension.
+                # That write can be delayed relative to the raw receipt.
+                # Correct only this provably same response, not an unrelated
+                # or exhausted native wait/cache entry.
+                ledger.reconcile_raised_cache(request, raw, self._flood_waited_requests)
+            raise
+
     def _tgdl_observe_sender(self, sender) -> None:
         if getattr(sender, "_tgdl_observed", False):
             return
@@ -500,12 +568,20 @@ class DiagnosticTelegramClient(TelegramClient):
                 # finished. Reject application RPCs on that main connection;
                 # an already authorized exported media connection is separate.
                 raise ConnectionError("Telegram 主连接尚未确认")
+            actual = _parallel_rpc_client.get() or self
+            blocked = actual._tgdl_media_waits.blocked(request)
+            if blocked is not None:
+                raise blocked
             result = send_original(request, ordered=ordered)
             requests = list(request) if isinstance(request, (tuple, list)) else [request]
             futures = result if isinstance(result, list) else [result]
             owner = getattr(self, "_tgdl_cdn_parent", self)
             idle = current_media_idle(owner)
+            waits = current_parallel_waits(getattr(actual, "_tgdl_cdn_parent", actual))
             for req, future in zip(requests, futures):
+                raw = getattr(req, "query", req)
+                if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                    actual._tgdl_media_waits.watch(raw, future, waits)
                 if idle is not None:
                     future.add_done_callback(partial(defer_server_wait, idle))
                 call = _media_call.get()
@@ -533,6 +609,14 @@ class DiagnosticTelegramClient(TelegramClient):
 
         sender.send = observing_send
         sender._tgdl_observed = True
+
+    def _tgdl_mirror_media_wait(self, constructor_id: int, deadline) -> None:
+        # Retain compatibility with Telethon's existing cached checks, but its
+        # shorter writes and early pop never waive our monotonic deadline.
+        # No synthetic response or extra diagnostic is created.
+        self._flood_waited_requests[constructor_id] = max(
+            self._flood_waited_requests.get(constructor_id, 0.0), deadline.wall_until,
+        )
 
     @staticmethod
     def _tgdl_record_cdn_bytes(captured: MediaRequest, future) -> None:
@@ -636,6 +720,13 @@ class DiagnosticTelegramClient(TelegramClient):
         sender = await super()._borrow_exported_sender(dc_id)
         self._tgdl_observe_sender(sender)
         return sender
+
+    async def _return_exported_sender(self, sender):
+        # Telethon's iterator clears its sender reference in finally, even
+        # when canceled awaiting the shared borrow lock. Finish this *one*
+        # real return before honoring cancellation, including an implicit
+        # close after reading the last short block.
+        await join_cleanup(super()._return_exported_sender(sender))
 
 
 def build_client(settings: Settings) -> TelegramClient:

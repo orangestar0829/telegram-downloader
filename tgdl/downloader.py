@@ -65,7 +65,8 @@ from tgdl.realtime_race import RealtimeSiblingSaved
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.chunk_io import ChunkWriteError
 from tgdl.chunked import (
-    ChunkDownloadStalled, chunkable_document, document_suffix, download_chunked,
+    ChunkDownloadRedirect, ChunkDownloadStalled, byte_ranges, chunkable_document,
+    document_suffix, download_chunked,
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
@@ -1692,10 +1693,12 @@ async def _download_one(
                             before_request=begin_transport,
                         )
                         mode = "监控动态分块"
-                    except ChunkDownloadStalled as exc:
-                        # Preserve the existing fallback if Telegram never
-                        # completes a window despite bounded retries.
-                        print(f"[监控分块] {base} 请求停顿：{exc}；回退普通下载")
+                    except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
+                        # Preserve ordinary fallback for bounded stalls and
+                        # leave CDN redirect handling to native Telethon.
+                        transfer.emit("普通下载回退", done=0, force=True)
+                        reason = "CDN 重定向" if isinstance(exc, ChunkDownloadRedirect) else "请求停顿"
+                        print(f"[监控分块] {base} {reason}：{exc}；回退普通下载")
                         await run_staging_write(chunk_output.unlink, path=chunk_output, missing_ok=True)
                         saved = await monitored_direct_download(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
@@ -1713,10 +1716,11 @@ async def _download_one(
                             **({"before_request": begin_manual_chunk} if manual_link else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
-                    except ChunkDownloadStalled as exc:
+                    except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
                         chunk_timings.clear()
                         transfer.emit("普通下载回退", done=0, force=True)
-                        print(f"[分块] {base} 超时/失败: {exc}; 自动退回普通下载")
+                        reason = "CDN 重定向" if isinstance(exc, ChunkDownloadRedirect) else "超时/失败"
+                        print(f"[分块] {base} {reason}: {exc}; 自动退回普通下载")
                         # The chunked file is preallocated at full size.
                         # Delete it BEFORE normal fallback, so SSD staging
                         # never needs space for two full copies of one media.
@@ -1729,7 +1733,7 @@ async def _download_one(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
                         )
                     else:
-                        mode = f"分块{chunk_concurrency}路"
+                        mode = f"分块{len(byte_ranges(document.size, chunk_concurrency))}路"
                 else:
                     file = Path(temporary)
                     if expected_suffix is not None:

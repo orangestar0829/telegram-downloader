@@ -68,6 +68,8 @@ def test_speed_limit_change_wakes_existing_download_quickly():
 
 def test_document_dynamic_lanes_and_pause(tmp_path, monkeypatch):
     monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", monitor_flow.REQUEST_BYTES * 2)
+    # Pin this regression's original forced window layout, not the new planner.
+    monkeypatch.setattr(monitor_flow, "_window_span", lambda _: monitor_flow.WINDOW_BYTES)
     size = monitor_flow.REQUEST_BYTES * 8
     document = SimpleNamespace(size=size)
 
@@ -121,6 +123,8 @@ def test_document_dynamic_lanes_and_pause(tmp_path, monkeypatch):
 
 def test_reducing_lanes_hands_unfinished_range_to_active_lane(tmp_path, monkeypatch):
     monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", monitor_flow.REQUEST_BYTES * 4)
+    # Pin this regression's original forced window layout, not the new planner.
+    monkeypatch.setattr(monitor_flow, "_window_span", lambda _: monitor_flow.WINDOW_BYTES)
     size = monitor_flow.REQUEST_BYTES * 8
     first_window = monitor_flow.WINDOW_BYTES
     document = SimpleNamespace(size=size)
@@ -174,6 +178,8 @@ def test_reducing_lanes_hands_unfinished_range_to_active_lane(tmp_path, monkeypa
 
 def test_window_timeout_retries_from_last_committed_offset(tmp_path, monkeypatch):
     monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", monitor_flow.REQUEST_BYTES * 2)
+    # Pin this regression's original forced window layout, not the new planner.
+    monkeypatch.setattr(monitor_flow, "_window_span", lambda _: monitor_flow.WINDOW_BYTES)
     monkeypatch.setattr(monitor_flow, "CHUNK_IDLE_TIMEOUT", 0.04)
     monkeypatch.setattr(monitor_flow, "CHUNK_RETRIES", 1)
     document = SimpleNamespace(size=2 * monitor_flow.REQUEST_BYTES)
@@ -220,6 +226,8 @@ def test_window_timeout_retries_from_last_committed_offset(tmp_path, monkeypatch
 def test_last_ineligible_lane_can_return_work_after_fast_lane_finishes(tmp_path, monkeypatch):
     block = monitor_flow.REQUEST_BYTES
     monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", block * 2)
+    # Pin this regression's original forced window layout, not the new planner.
+    monkeypatch.setattr(monitor_flow, "_window_span", lambda _: monitor_flow.WINDOW_BYTES)
     slow_offset = monitor_flow.WINDOW_BYTES
 
     async def scenario():

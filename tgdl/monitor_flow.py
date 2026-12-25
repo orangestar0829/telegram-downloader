@@ -7,8 +7,6 @@ numeric settings; it never manipulates asyncio events from the Tk thread.
 from __future__ import annotations
 
 import asyncio
-import inspect
-import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -18,14 +16,24 @@ from collections.abc import Callable
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.monitor_rpc import MediaFetchTimeout
+from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
+    aligned_stream_limit, await_parallel_lanes, checked_block_size, close_chunk_stream,
 )
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 
-WINDOW_BYTES = 8 * REQUEST_BYTES
+# Keep the earlier 4 MiB maximum region (now 32 requests) so large files
+# do not create four times as many iterators or borrow/return cycles.
+WINDOW_BYTES = 4 * 1024 * 1024
+
+
+def _window_span(size: int) -> int:
+    # Distribute a small file over every available lane, even if the caller
+    # initially chooses fewer than eight (the live cap can increase later).
+    blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
+    return min(WINDOW_BYTES, max(1, blocks // 8) * REQUEST_BYTES)
 
 
 class MonitorPause:
@@ -172,7 +180,7 @@ async def monitor_download_document(
     on_bytes: Callable[[int], None] | None = None,
     before_request: Callable[[], None] | None = None,
 ) -> Path:
-    """Download a document with independently placed 4MiB windows.
+    """Download a document with independently placed windows of up to 4 MiB.
 
     Eight lane tasks are available, but only the first configured number may
     fetch. Each window is exclusively owned by one task; within the window
@@ -188,6 +196,7 @@ async def monitor_download_document(
     output = Path(output)
     await run_staging_write(prepare_staging_file, output, size, path=output)
     writer = ChunkWriter(output, retries=CHUNK_RETRIES)
+    span = _window_span(size)
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
@@ -239,7 +248,7 @@ async def monitor_download_document(
                     start = next_window
                     if start >= size:
                         continue
-                    end = min(size, start + WINDOW_BYTES)
+                    end = min(size, start + span)
                     next_window = end
                 in_flight += 1
                 owns_window = True
@@ -260,12 +269,16 @@ async def monitor_download_document(
                         if stream is None:
                             stream = client.iter_download(
                                 document, offset=position,
-                                limit=math.ceil((end - position) / REQUEST_BYTES),
+                                limit=aligned_stream_limit(position, end, REQUEST_BYTES),
                                 chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
                                 file_size=size,
                             )
                             iterator = aiter(stream)
-                        return await anext(iterator)
+                        try:
+                            return await anext(iterator)
+                        except MEDIA_WAIT_ERRORS as wait:
+                            observed_waits.observe_raised(wait)
+                            raise
 
                     try:
                         while position < end:
@@ -305,9 +318,7 @@ async def monitor_download_document(
                                 raise ChunkDownloadStalled(
                                     f"Monitor window {start}:{end} ended at {position}"
                                 ) from exc
-                            count = min(len(block), end - position)
-                            if count <= 0:
-                                raise ChunkDownloadStalled("Telegram returned empty monitor block")
+                            count = checked_block_size(block, end - position, REQUEST_BYTES)
                             # Ignore server-directed sleeps. Measure only the
                             # network await, never the writer or local pacing.
                             finished = time.monotonic()
@@ -315,7 +326,7 @@ async def monitor_download_document(
                             if (sample is not None and saturated and current is sample
                                     and not idle.server_wait_until and count == REQUEST_BYTES
                                     and sample.success(epoch, min(ceiling, current_ceiling),
-                                                       finished - started, finished)):
+                                                       finished - started, finished, count)):
                                 notify()
                             await writer.commit(position, memoryview(block)[:count])
                             position += count
@@ -331,17 +342,7 @@ async def monitor_download_document(
                             ) from exc
                         await asyncio.sleep(min(2 ** attempt, 8))
                     finally:
-                        close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
-                        if close is not None:
-                            try:
-                                closing = close()
-                                if inspect.isawaitable(closing):
-                                    await closing
-                            except AttributeError as exc:
-                                # Telethon 1.46 may be canceled during initial
-                                # sender acquisition, before _sender exists.
-                                if exc.name != "_sender" or exc.obj is not stream:
-                                    raise
+                        await close_chunk_stream(stream)
                     if handed_off:
                         break
                 if position != end and not handed_off:
@@ -352,14 +353,9 @@ async def monitor_download_document(
                     notify()
                 flow.pause.unregister()
 
-    tasks = [asyncio.create_task(worker(i)) for i in range(8)]
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    with parallel_media_waits(client) as observed_waits:
+        tasks = [asyncio.create_task(worker(i)) for i in range(8)]
+        await await_parallel_lanes(tasks, observed_waits)
     if (await run_staging_write(output.stat, path=output)).st_size != size:
         raise IOError("Monitor document file size mismatch")
     return output

@@ -1,4 +1,4 @@
-"""Bounded parallel byte-range downloads for large Telegram documents.
+"""Bounded parallel byte-range downloads for Telegram documents.
 
 A single video is downloaded in non-overlapping ranges using Telethon's
 iter_download, with separate file descriptors per range. FFmpeg is unnecessary.
@@ -7,18 +7,23 @@ The caller must use a temporary path and publish only after validation.
 from __future__ import annotations
 
 import asyncio
-import math
+import inspect
 import mimetypes
 import re
 import time
 from pathlib import Path
 from typing import Callable
 
+from telethon.client.downloads import _CdnRedirect, _DirectDownloadIter
+
+from tgdl.async_cleanup import join_cleanup
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
+from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, parallel_media_waits
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 
-REQUEST_BYTES = 512 * 1024
-MIN_CHUNKED_BYTES = 16 * 1024 * 1024
+REQUEST_BYTES = 128 * 1024
+# Only the physical requirement for two nonempty request blocks remains.
+MIN_CHUNKED_BYTES = REQUEST_BYTES + 1
 CHUNK_IDLE_TIMEOUT = 45
 CHUNK_RETRIES = 2
 
@@ -27,8 +32,88 @@ class ChunkDownloadStalled(IOError):
     """Chunk transfer exhausted its idle/retry budget; use regular download."""
 
 
+class ChunkDownloadRedirect(RuntimeError):
+    """Native download_media must handle Telegram's CDN redirection."""
+
+
+def raise_cdn_fallback(error: BaseException, outcomes: list, observed_waits: ParallelMediaWaits) -> None:
+    """Translate only Telethon 1.46's exact CDN control signal, after joining lanes."""
+    if type(error) is not _CdnRedirect:
+        return
+    for outcome in outcomes:
+        observed_waits.observe_raised(outcome)
+    waiting = observed_waits.pending()
+    if waiting is not None:
+        # A raw future can receive a wait before its awaiting task resumes,
+        # or its lane can be canceled during iterator close. Preserve the
+        # still-active original server deadline instead of starting fallback.
+        raise waiting
+    raise ChunkDownloadRedirect("Telegram 要求 CDN 重定向") from error
+
+
+async def await_parallel_lanes(tasks: list[asyncio.Task], observed_waits: ParallelMediaWaits) -> None:
+    group = asyncio.gather(*tasks)
+    try:
+        # Intercept the first caller cancellation promptly, then explicitly
+        # cancel the network lanes. Do not let repeated cancellation of the
+        # gather itself interrupt a sender return or replace the first stop.
+        await asyncio.shield(group)
+    except BaseException as error:
+        for task in tasks:
+            task.cancel()
+        outcomes = await join_cleanup(
+            asyncio.gather(group, *tasks, return_exceptions=True),
+            cancellation=error if isinstance(error, asyncio.CancelledError) else None,
+        )
+        raise_cdn_fallback(error, outcomes, observed_waits)
+        raise
+
+
+async def close_chunk_stream(stream, *, timeout: float | None = None) -> None:
+    """Close once; cancellation must not interrupt an already-owned sender return."""
+    close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+    if close is None:
+        return
+    try:
+        closing = close()
+        if inspect.isawaitable(closing):
+            # Keep the fixed path's old close deadline for custom streams.
+            # Telethon's close can await its shared sender lock, so canceling
+            # that operation on a deadline would strand a borrowed sender.
+            if timeout is not None and not isinstance(stream, _DirectDownloadIter):
+                closing = asyncio.wait_for(closing, timeout=timeout)
+            await join_cleanup(closing)
+    except AttributeError as exc:
+        # Telethon 1.46 may be canceled before initial sender acquisition.
+        if exc.name != "_sender" or exc.obj is not stream:
+            raise
+
+
+def aligned_stream_limit(offset: int, end: int, request_bytes: int) -> int:
+    """Choose an iterator bound that keeps Telethon in its raw Direct path.
+
+    Besides byte alignment Telethon 1.46 checks offset % limit == 0, with
+    limit measured in chunks. The Generic iterator can conceal malformed
+    raw responses by slicing them before our exact block validation. A
+    power-of-two bound divides all normal aligned offsets (including after
+    retry), for Telegram's supported document sizes. The caller stops at its
+    actual range end, not this rounded iterator bound.
+    """
+    blocks = (end - offset + request_bytes - 1) // request_bytes
+    if blocks <= 0 or offset % request_bytes:
+        raise ChunkDownloadStalled("Unaligned Telegram download range")
+    limit = 1 << (blocks - 1).bit_length()
+    if offset % limit:
+        raise ChunkDownloadStalled("Cannot use a direct iterator for this range")
+    return limit
+
+
 def chunkable_document(source: object, parts: int) -> object | None:
-    """Choose a large Telegram document; photos and small files use Telethon."""
+    """Choose a known-size document with at least two request blocks.
+
+    Native photos, unknown-size media, and a manual request for one lane keep
+    the ordinary Telethon path. No artificial large-file size gate remains.
+    """
     if parts <= 1:
         return None
     media = getattr(source, "media", source)
@@ -61,15 +146,37 @@ def document_suffix(document: object) -> str:
 
 
 def byte_ranges(size: int, parts: int) -> list[tuple[int, int]]:
-    """Return disjoint (start, end) ranges aligned to MTProto 512 KiB blocks."""
+    """Return disjoint ranges, balancing whole request blocks over actual lanes."""
     if size <= 0:
         raise ValueError("size must be positive")
     if not 1 <= parts <= 8:
         raise ValueError("chunk concurrency must be 1-8")
-    blocks = math.ceil(size / REQUEST_BYTES)
-    blocks_per_range = math.ceil(blocks / min(parts, blocks))
-    span = blocks_per_range * REQUEST_BYTES
-    return [(start, min(size, start + span)) for start in range(0, size, span)]
+    blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
+    lanes = min(parts, blocks)
+    whole, extra = divmod(blocks, lanes)
+    ranges = []
+    start = 0
+    for lane in range(lanes):
+        end = min(size, start + (whole + (lane < extra)) * REQUEST_BYTES)
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+def checked_block_size(block: bytes | memoryview, remaining: int, request_bytes: int) -> int:
+    """Only advance an aligned range by a full block or its legitimate tail.
+
+    A malformed short non-tail response outside the final range must not make
+    the next Telethon request start at an unaligned position. Reject it before
+    the caller commits bytes or advances progress; the existing retry policy
+    reopens the same offset. An oversized response is also rejected: silently
+    clipping to the declared file length could publish a truncated file.
+    """
+    expected = min(remaining, request_bytes)
+    take = len(block)
+    if take != expected or take <= 0:
+        raise ChunkDownloadStalled(f"Unexpected Telegram block length {take}; expected {expected}")
+    return take
 
 
 async def download_chunked(
@@ -124,24 +231,30 @@ async def download_chunked(
                 before_request()
             stream = client.iter_download(
                 document, offset=offset,
-                limit=math.ceil((end - offset) / REQUEST_BYTES),
+                limit=aligned_stream_limit(offset, end, REQUEST_BYTES),
                 chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
                 file_size=size,
             )
             try:
                 iterator = aiter(stream)
+
+                async def next_block():
+                    try:
+                        return await anext(iterator)
+                    except MEDIA_WAIT_ERRORS as wait:
+                        observed_waits.observe_raised(wait)
+                        raise
+
                 while offset < end:
                     try:
                         chunk = await asyncio.wait_for(
-                            anext(iterator), timeout=idle_timeout
+                            next_block(), timeout=idle_timeout
                         )
                     except StopAsyncIteration as exc:
                         raise ChunkDownloadStalled(
                             f"Range {start}:{end} ended at {offset}"
                         ) from exc
-                    take = min(len(chunk), end - offset)
-                    if take == 0:
-                        raise ChunkDownloadStalled("Telegram returned an empty chunk")
+                    take = checked_block_size(chunk, end - offset, REQUEST_BYTES)
                     now = time.monotonic()
                     if state["warned"]:
                         print(
@@ -179,14 +292,12 @@ async def download_chunked(
                       f"({attempt + 1}/{retries}): {exc}")
                 await asyncio.sleep(delay)
             finally:
-                close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
-                if close is not None:
-                    try:
-                        await asyncio.wait_for(close(), timeout=idle_timeout)
-                    except (TimeoutError, OSError):
-                        # A failed network iterator may also fail to close.
-                        # The next attempt or outer fallback still owns recovery.
-                        pass
+                try:
+                    await close_chunk_stream(stream, timeout=idle_timeout)
+                except (TimeoutError, OSError):
+                    # A failed network iterator may also fail to close.
+                    # The next attempt or outer fallback still owns recovery.
+                    pass
 
     async def monitor_ranges() -> None:
         while True:
@@ -207,18 +318,18 @@ async def download_chunked(
                 state["next_log"] = now + diagnostic_repeat_seconds
 
     transfer_started = time.perf_counter()
-    tasks = [asyncio.create_task(fetch_range(i, a, b)) for i, (a, b) in enumerate(ranges)]
-    monitor = asyncio.create_task(monitor_ranges())
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    finally:
-        monitor.cancel()
-        await asyncio.gather(monitor, return_exceptions=True)
+    with parallel_media_waits(client) as observed_waits:
+        tasks = [asyncio.create_task(fetch_range(i, a, b)) for i, (a, b) in enumerate(ranges)]
+        monitor = asyncio.create_task(monitor_ranges())
+        cancelled = None
+        try:
+            await await_parallel_lanes(tasks, observed_waits)
+        except asyncio.CancelledError as error:
+            cancelled = error
+            raise
+        finally:
+            monitor.cancel()
+            await join_cleanup(asyncio.gather(monitor, return_exceptions=True), cancellation=cancelled)
 
     actual_size = (await run_staging_write(output.stat, path=output)).st_size
     if actual_size != size:

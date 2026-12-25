@@ -1,9 +1,11 @@
 """Real DiagnosticTelegramClient sender hooks, no MTProto connection or credentials."""
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
 from telethon import TelegramClient
+from telethon.sessions import MemorySession
 from telethon.errors import FloodPremiumWaitError, FloodWaitError, RpcCallFailError
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser
@@ -40,9 +42,9 @@ class Sender:
 
 
 def offline():
-    client = object.__new__(DiagnosticTelegramClient)
-    client._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
-    client._tgdl_rpc_counts = {}
+    client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
+    client.test_time = time.monotonic()
+    client._tgdl_media_waits._clock = lambda: client.test_time
     sender = Sender()
     client._tgdl_observe_sender(sender)
     return client, sender
@@ -78,18 +80,20 @@ def test_borrowed_sender_preserves_batch_identity_and_gates_outcomes(monkeypatch
             assert policy.waits == [("FLOOD_PREMIUM_WAIT", 8)]
             assert policy.sizes == [2]
 
+            client.test_time += 8  # The original 8-second server wait elapsed.
             old = main.send(req)
             policy.enabled = False
             policy.generation += 1
             off = main.send(req)
             policy.enabled = True
             policy.generation += 1
-            old.set_exception(FloodWaitError(req, capture=10))
-            off.set_result(SimpleNamespace(bytes=b"during disable"))
             across_reconnect = main.send(req)
             main._send_loop_handle = object()  # Telethon did an automatic reconnect
             across_reconnect.set_result(SimpleNamespace(bytes=b"slow resend"))
             retired = main.send(req)
+            # These requests had all gone out before the actual wait arrived.
+            old.set_exception(FloodWaitError(req, capture=10))
+            off.set_result(SimpleNamespace(bytes=b"during disable"))
             await asyncio.sleep(0)
         with media_file_diagnostics(client, (5, 123)):
             retired.set_exception(FloodWaitError(req, capture=30))
@@ -127,6 +131,11 @@ def test_real_file_paths_isolate_concurrent_manual_and_other_account(tmp_path, m
             f = s.send(req)
             if isinstance(result, Exception):
                 f.set_exception(result)
+                # This fake RPC models Telethon's completed inline wait, not
+                # a second send before the requested server deadline.
+                source = client if s is sender else other
+                source._tgdl_media_waits.blocked(req)
+                source.test_time += result.seconds
             else:
                 f.set_result(SimpleNamespace(bytes=result))
             try:
@@ -211,6 +220,7 @@ def test_cdn_media_counts_only_successful_bodies_never_cdn_floods(monkeypatch):
                 failure.set_exception(error)
                 await asyncio.sleep(0)
                 assert failure.exception() is error
+        cdn.test_time += 7
         outside = child.send(req)
         outside.set_result(SimpleNamespace(bytes=b"manual"))
         await asyncio.sleep(0)
@@ -318,15 +328,21 @@ def test_inline_and_repeated_wait_never_spend_file_retry(wait_class, cdn, retrie
     from telethon.tl.types import InputDocumentFileLocation
 
     sleeps = []
+    now = [time.monotonic()]
+    wall = time.time() - now[0]
 
     async def no_sleep(delay):
         sleeps.append(delay)
+        now[0] += delay
         await asyncio.sleep(0)
 
     monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_sleep))
+    monkeypatch.setattr(users, "time", SimpleNamespace(time=lambda: now[0] + wall))
 
     async def scenario():
         client = DiagnosticTelegramClient(MemorySession(), 123, "x", request_retries=retries)
+        client._tgdl_media_waits._clock = lambda: now[0]
+        client._tgdl_media_waits._wall_clock = lambda: now[0] + wall
         req = (GetCdnFileRequest(b"token", 0, 4096) if cdn else
                GetFileRequest(InputDocumentFileLocation(1, 2, b"ref", ""), 0, 4096))
 
