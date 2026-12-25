@@ -24,7 +24,9 @@ def getcdn(offset=0):
 
 class Clock:
     def __init__(self, monkeypatch):
-        self.now = time.monotonic()
+        # Integral virtual origin keeps exact integer-duration assertions
+        # independent of binary rounding at the runner's uptime boundary.
+        self.now = 1024.0
         self.wall_base = time.time() - self.now
         self.sleeps = []
         monkeypatch.setattr(users, "time", SimpleNamespace(time=self.wall))
