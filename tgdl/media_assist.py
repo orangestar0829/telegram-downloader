@@ -9,10 +9,11 @@ import asyncio
 import ipaddress
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
+from weakref import ref
 
 from telethon import errors, functions, types
 from telethon.crypto import AuthKey
@@ -21,6 +22,7 @@ from telethon.network.mtprotosender import MTProtoSender
 from telethon.tl.alltlobjects import LAYER
 
 from tgdl.async_cleanup import join_cleanup
+from tgdl.media_routes import SenderPoolPolicy, supplied_sender_gate
 from tgdl.media_transport import (
     MediaAuthorizationCapacityUnavailable, MediaAuthorizationUnavailable, actual_media_dc, install_native_sender,
 )
@@ -166,6 +168,7 @@ class _Auxiliary:
     close_task: asyncio.Task | None = None
     primary_watch: asyncio.Task | None = None
     terminal_error: Exception | None = None
+    routes: SenderPoolPolicy | None = None
 
 
 @dataclass(eq=False)
@@ -422,14 +425,17 @@ class MediaAssist:
                 and self._route_valid(primary, dc))
 
     def _current_primary(self, a: _Auxiliary) -> bool:
-        return bool(self._base_valid(a.primary, a.dc) and a.primary._connection is a.connection
+        return bool(supplied_sender_gate(a.primary) is self.owner._tgdl_transport
+                    and (a.sender is None or supplied_sender_gate(a.sender) is self.owner._tgdl_transport)
+                    and self._base_valid(a.primary, a.dc) and a.primary._connection is a.connection
                     and a.primary._send_loop_handle is a.primary_loop
                     and a.authorization.context == self._owner_context()
                     and a.authorization.key_id == _key_identity(a.primary)
                     and (a.sender is None or a.authorization.key_id == _key_identity(a.sender)))
 
     def _qualifies(self, primary, dc, scope) -> bool:
-        return (not self.media_authorization_blocked(self.authorization_identity(primary, dc)) and self._base_valid(primary, dc)
+        return (supplied_sender_gate(primary) is self.owner._tgdl_transport
+                and not self.media_authorization_blocked(self.authorization_identity(primary, dc)) and self._base_valid(primary, dc)
                 and not self.owner._tgdl_media_waits.has_active_wait()
                 and self.owner._tgdl_transport.wants_assist(dc, scope, primary))
 
@@ -490,7 +496,7 @@ class MediaAssist:
                     if a.initializing:
                         return primary
                     a.initializing = True
-                elif len(a.sender._tgdl_native_media_futures) >= len(primary._tgdl_native_media_futures):
+                elif a.routes is None or a.routes.choose(request.limit) is not a.sender:
                     return primary
                 a.calls += 1
                 self._touch(a)
@@ -520,6 +526,9 @@ class MediaAssist:
                                         connect_timeout=CONNECT_SECONDS)
         if not sender.auth_key or _key_identity(sender) != a.authorization.key_id:
             raise MediaAssistUnavailable("原有授权不可核实")
+        # Only this already verified provider's newly constructed sender
+        # inherits its original factory owner; observation cannot claim one.
+        sender._tgdl_native_route_owner = ref(self.owner)
         a.sender = sender
         sender.dc_id = a.dc
         sender._tgdl_media_assist_owner = self
@@ -605,6 +614,27 @@ class MediaAssist:
         self._raw_auth_observations[future] = None, False, _selected_call.get(), identity
         future.add_done_callback(self._media_done)
 
+    def _activate_routes(self, a: _Auxiliary) -> bool:
+        # Keep the existing verified endpoint/provider and account gate.
+        # Only the first accepted media reply activates the stricter
+        # per-sender window; never create more senders here.
+        if (self.aux is not a or a.retiring or not self._current_primary(a)
+                or not self._endpoint_current(a) or self.owner._tgdl_media_waits.has_active_wait()):
+            self._request_retire(a, "媒体路由代际已变化，沿用原调度")
+            return False
+        pool = SenderPoolPolicy(self.owner._tgdl_transport, a.dc,
+                                retire=lambda route, reason: self._request_retire(
+                                    a, "逐连接真实超时达到阈值，停止辅助线分派"))
+        try:
+            pool.register(a.primary, warm_primary=True)
+            pool.register(a.sender)
+            self.owner._tgdl_transport.set_route_policy(pool)
+        except ValueError:
+            self._request_retire(a, "媒体路由代际已变化，沿用原调度")
+            return False
+        a.routes = pool
+        return True
+
     def _media_done(self, future):
         info = self._raw_auth_observations.pop(future, None)
         if info is None:
@@ -615,7 +645,8 @@ class MediaAssist:
             if not future.cancelled() and error is None and isinstance(future.result(), (types.upload.File,types.upload.FileCdnRedirect)):
                 if not a.retiring:
                     a.ready = True
-                    self._log_event("辅助媒体线首个真实响应确认，仍共享原请求上限")
+                    if self._activate_routes(a):
+                        self._log_event("辅助媒体线首个真实响应确认，独立冷窗4，仍共享原请求上限")
             else:
                 self._request_retire(a,"辅助媒体线首个响应未确认，停止试用")
         if a is not None and isinstance(error, MEDIA_WAIT_ERRORS):
@@ -638,7 +669,7 @@ class MediaAssist:
             asyncio.get_running_loop().call_soon(self._retire_if_quiet,a)
 
     @contextmanager
-    def selected_call(self, sender, primary, *, media):
+    def selected_call(self, sender, primary, *, media, amount=0):
         if not media or not self.enabled:
             yield
             return
@@ -646,8 +677,10 @@ class MediaAssist:
         call = _SelectedCall(a)
         token = _selected_call.set(call)
         failure = None
+        routes = self.aux.routes if self.aux is not None else None
         try:
-            yield
+            with routes.selection(sender, amount) if routes is not None else nullcontext():
+                yield
         except BaseException as exc:
             failure = exc
             raise
@@ -692,6 +725,10 @@ class MediaAssist:
         first = not a.retiring
         a.retiring = True
         a.reusable = reusable
+        if a.routes is not None and (route := a.routes.routes.get(a.sender)) is not None:
+            # No new choices on a retiring route. Its already accepted
+            # raw states keep the stricter packing budget until settlement.
+            a.routes.retire(route, a.routes.gate._clock(), reason="provider", notify=False)
         if first:
             self._log_event(reason)
         if a.idle_timer is not None:
@@ -799,6 +836,8 @@ class MediaAssist:
             a.close_task = None
             return
         if self.aux is a:
+            if a.routes is not None:
+                self.owner._tgdl_transport.clear_route_policy(a.routes)
             self.aux = None
             if a.reusable and not self.closed:
                 # Healthy idle retirement is allowed to re-open later, but
@@ -820,6 +859,8 @@ class MediaAssist:
         if a is None:
             return
         a.retiring = True
+        if a.routes is not None:
+            a.routes.closed = True  # Retain bounds, discard all new evidence during close.
         if a.idle_timer is not None:
             a.idle_timer.cancel()
         if a.close_task is None:

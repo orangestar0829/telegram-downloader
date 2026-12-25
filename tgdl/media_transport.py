@@ -14,6 +14,7 @@ from telethon import errors
 from telethon.network.mtprotosender import MTProtoSender
 
 from tgdl.media_idle import current_media_idle
+from tgdl.media_routes import PackedRoute, SenderPoolPolicy, BLOCK_BYTES
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaTransferFailure
 
 REQUEST_BYTES = 128 * 1024
@@ -173,8 +174,15 @@ def install_native_sender(sender) -> asyncio.Event | None:
                             accepted.gate._sync_capacity()
                             plan = plans[accepted.gate] = _PackingPlan(accepted.gate)
                         if not plan.admit(accepted):
+                            first_defer = not accepted.capacity_deferred
                             accepted.defer_capacity()
                             blocked.append(state)
+                            if first_defer and plan.route(accepted) is not None:
+                                # A route-only obstruction can outlive the
+                                # account-level orphan timer. Recheck after
+                                # this synchronous packer selection, never
+                                # mutate its blocked list during iteration.
+                                asyncio.get_running_loop().call_soon(accepted.gate._fail_blocked_orphans)
                 if not queue:
                     return None, None
                 if not blocked:
@@ -480,6 +488,7 @@ class _Permit:
     packed: bool = False
     capacity_deferred: bool = False
     capacity_wait: object = None
+    route_evidence: PackedRoute | None = None
 
     def defer_capacity(self) -> None:
         self.capacity_deferred = True
@@ -494,6 +503,8 @@ class _Permit:
 
     def mark_packed(self) -> None:
         if self.packed:
+            if self.route_evidence is not None:
+                self.route_evidence.replayed = True
             return  # A native protocol replay is still the same raw permit.
         self.finish_capacity_wait()
         self.packed = True
@@ -502,6 +513,8 @@ class _Permit:
         self.window.packed += 1
         self.scope.packed += 1
         self.scope.peak_packed = max(self.scope.peak_packed, self.scope.packed)
+        if (pool := self.gate._route_policy) is not None:
+            self.route_evidence = pool.packed(self)
 
     def packer_wait(self) -> float:
         if self.wait_remaining is None:
@@ -553,6 +566,17 @@ class _PackingPlan:
         self.dc = {}
         self.files = {}
         self.file_limits = {}
+        self.routes = {}
+        self.route_plans = {}
+
+    def route(self, permit):
+        pool = self.gate._route_policy
+        if pool is None:
+            return None
+        key = permit.sender, permit.dc
+        if key not in self.routes:
+            self.routes[key] = pool.route_for(permit.sender, permit.dc)
+        return self.routes[key]
 
     def admit(self, permit: _Permit) -> bool:
         gate, scope, state = self.gate, permit.scope, permit.window
@@ -565,6 +589,14 @@ class _PackingPlan:
                 or state.packed + by_dc >= state.limit
                 or scope.packed + by_file >= self.file_limits[scope]):
             return False
+        route = self.route(permit)
+        if route is not None:
+            if route not in self.route_plans:
+                self.route_plans[route] = gate._route_policy.load(route.sender, packed_only=True)
+            count, size = self.route_plans[route]
+            if count >= route.limit or size + permit.amount > route.limit * BLOCK_BYTES:
+                return False
+            self.route_plans[route] = count + 1, size + permit.amount
         self.count += 1
         self.amount += permit.amount
         self.dc[permit.dc] = by_dc + 1
@@ -598,6 +630,19 @@ class MediaTransport:
         self._bytes = 0
         self._packed = 0
         self._packed_bytes = 0
+        self._route_policy: SenderPoolPolicy | None = None
+
+    def set_route_policy(self, policy: SenderPoolPolicy) -> None:
+        if policy.gate is not self or (self._route_policy is not None and self._route_policy is not policy):
+            raise ValueError("Native route policy owner mismatch")
+        self._route_policy = policy
+        self._wake_capacity_packers()
+
+    def clear_route_policy(self, policy: SenderPoolPolicy) -> None:
+        if self._route_policy is policy:
+            policy.closed = True
+            self._route_policy = None
+            self._wake_capacity_packers()
 
     def native_capacity(self) -> int:
         return PREMIUM_MAX_REQUESTS if self._membership is not None and self._membership.premium() else MAX_REQUESTS
@@ -739,7 +784,8 @@ class MediaTransport:
             same_dc = sum(old.dc == permit.dc for old in expired)
             same_file = sum(old.scope is permit.scope for old in expired)
             if (total >= self._hard or amount + permit.amount > self._hard * REQUEST_BYTES
-                    or same_dc >= permit.window.limit or same_file >= permit.scope.ceiling()):
+                    or same_dc >= permit.window.limit or same_file >= permit.scope.ceiling()
+                    or self._route_policy is not None and self._route_policy.blocked_by_orphans(permit, expired)):
                 if _remove_queued_request(permit.sender, permit.raw, only_unsent=True):
                     permit.raw.set_exception(MediaTransportBusy("此前媒体请求仍等待原连接结算，稍后重试"))
         for scope, queue in tuple(self._queue.items()):
@@ -923,7 +969,12 @@ class MediaTransport:
         now = self._clock()
         if permit.sent_at is None:
             return
+        route = permit.route_evidence
+        if route is not None and route.pool is not self._route_policy:
+            route = None  # Old/retired physical generation cannot certify its successor.
         if isinstance(error, MEDIA_WAIT_ERRORS):
+            if self._route_policy is not None:
+                self._route_policy.reset_health()
             if permit.loss_generation == state.loss_generation:
                 state.reduce(now)
             return
@@ -931,6 +982,9 @@ class MediaTransport:
             permit.idle.expired.done() and not permit.idle.expired.cancelled()
         )
         if timed_out or isinstance(error, (ConnectionError, TimeoutError, errors.TimedOutError, errors.TimeoutError)):
+            if (route is not None and not permit.server_deferred and permit.uninterrupted()
+                    and (timed_out or isinstance(error, (TimeoutError, errors.TimedOutError, errors.TimeoutError)))):
+                route.pool.timeout(route, now)
             if permit.capacity_deferred and not permit.packed:
                 return  # Local capacity wait, never a network timeout.
             if not permit.failure_observed and permit.loss_generation == state.loss_generation:
@@ -939,6 +993,15 @@ class MediaTransport:
             return
         if permit.epoch != state.epoch:
             return
+        if (route is not None and error is None and not cancelled and permit.interested()
+                and not permit.server_deferred and permit.uninterrupted() and permit.scope.ready()
+                and not permit.scope.rate() and isinstance(payload, bytes) and len(payload) == permit.amount
+                and not permit.scope.owner._tgdl_media_waits.has_active_wait()):
+            # Route evidence starts at the actual first pack, not at the
+            # accepted queue or intent. A prior local capacity deferral is
+            # excluded from this RTT; it is never itself a slow response.
+            demand = permit.scope.remaining() >= REQUEST_BYTES or self._slow_demand(permit)
+            route.pool.success(route, demand=demand, amount=len(payload), now=now)
         if error is not None or cancelled or not permit.healthy_consumer() or not permit.uninterrupted():
             state.reset_evidence()
             state.reset_slow()
@@ -1037,6 +1100,8 @@ class MediaTransport:
         permit.raw = future
         self._accepted[future] = permit
         _track_native_sender(permit.sender, future, permit)
+        if (pool := self._route_policy) is not None:
+            pool.accepted(permit.sender, permit.amount)
         # No cancellation propagation from this consumer-visible Future to
         # the raw Future owned by MTProtoSender. The latter alone authorizes
         # release and captures late real FLOOD even after the file retires.

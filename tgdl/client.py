@@ -117,6 +117,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_media_membership = MediaMembership(self)
         self._tgdl_transport = MediaTransport(membership=self._tgdl_media_membership)
         self._tgdl_media_assist = MediaAssist(self)
+        self._sender._tgdl_native_route_owner = ref(self)
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
 
@@ -496,7 +497,8 @@ class DiagnosticTelegramClient(TelegramClient):
                 selected = sender
                 if self is owner:
                     selected = self._tgdl_media_assist.select(sender,request,current_file_transport(owner))
-                with owner._tgdl_media_assist.selected_call(selected, sender, media=carries_media):
+                amount = request.limit if isinstance(request, GetFileRequest) else 0
+                with owner._tgdl_media_assist.selected_call(selected, sender, media=carries_media, amount=amount):
                     return await self._call_with_diagnostics(selected, request, ordered, flood_sleep_threshold)
         finally:
             _parallel_rpc_client.reset(token)
@@ -782,6 +784,7 @@ class DiagnosticTelegramClient(TelegramClient):
             proxy=self._proxy, local_addr=self._local_addr,
         )
         sender = MTProtoSender(None, loggers=self._log)
+        sender._tgdl_native_route_owner = ref(self)
         install_native_sender(sender)
         try:
             await sender.connect(wire)

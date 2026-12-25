@@ -7,6 +7,7 @@ import struct
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 from telethon import errors, functions, types
@@ -410,6 +411,21 @@ def test_auxiliary_slow_writer_retains_bounded_per_file_blocks(tmp_path,monkeypa
         async def connect(sender,connection):return await wire.aux_connect(sender,connection)
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
         await wire.config_reply()
+        # This test isolates bounded pending-write blocks after a legal
+        # two-route trial. A 40MiB cold transfer is not guaranteed to supply
+        # 16MiB of continuously saturated health before its remaining-data
+        # threshold. Natural cold activation is verified separately by the
+        # 130MiB / two 40MiB actual download-engine cases above.
+        warm(client)
+        manager=client._tgdl_media_assist
+        with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
+            assert (await client._call(client._sender,request(1))).bytes==payload[:B]
+            await eventually(lambda:manager.aux is not None and manager.setup is None)
+            assert (await client._call(client._sender,request(1))).bytes==payload[:B]
+            assert manager.aux.ready and manager.aux.routes is not None
+            auxiliary=manager.aux.sender
+            warm_aux_count=wire.counts[auxiliary]
+            assert warm_aux_count==1 and wire.first_done and wire.aux_connects==1
         hold=asyncio.Event();release=asyncio.Event()
         original=ChunkWriter.commit
         async def commit(writer,offset,block):
@@ -432,6 +448,7 @@ def test_auxiliary_slow_writer_retains_bounded_per_file_blocks(tmp_path,monkeypa
             release.set()
             result=await asyncio.wait_for(task,10)
             assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(payload).digest()
+            assert wire.counts[auxiliary]>warm_aux_count  # Actual file data, not just the first reply.
         finally:
             release.set()
             if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
@@ -1078,6 +1095,8 @@ def test_actual_old_exported_raw_authorization_is_dynamically_related_to_current
         wire=Manual(client,{1:b"x"*B},cfg)
         main=client._sender; manager=client._tgdl_media_assist
         exported=MTProtoSender(AuthKey(bytes([2])*256),loggers=client._log);exported.dc_id=2
+        # Synthetic provider supplies this existing authorized exported sender.
+        exported._tgdl_native_route_owner=ref(client)
         client._tgdl_observe_sender(exported)
         wire.attach(exported,client._connection("192.0.2.3",443,2,loggers=client._log),aux=False)
         source=exported
@@ -1085,6 +1104,7 @@ def test_actual_old_exported_raw_authorization_is_dynamically_related_to_current
             source=MTProtoSender(AuthKey(exported.auth_key),loggers=client._log);source.dc_id=3
             assert source is not exported and source.auth_key is not exported.auth_key
             assert source.auth_key.key_id==exported.auth_key.key_id
+            source._tgdl_native_route_owner=ref(client)
             client._tgdl_observe_sender(source)
             wire.attach(source,client._connection("192.0.2.5",443,3,loggers=client._log),aux=False)
         async def connect(sender,connection):
@@ -1373,6 +1393,32 @@ def test_verified_member_experimental_aux_still_shares_one_real_4mib_budget(tmp_
             assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(payload).digest()
             assert wire.aux_connects==1 and len(wire.counts)==2 and all(wire.counts.values())
             assert wire.peak==32 and wire.peak_bytes==32*B
+        finally:
+            await wire.close()
+    asyncio.run(run())
+
+
+def test_bare_observed_sender_cannot_trigger_official_media_provider(monkeypatch):
+    from telethon.network.mtprotosender import MTProtoSender
+    async def run():
+        client=offline(DiagnosticTelegramClient)
+        payload=b"x"*B
+        wire=PackedWire(client,{1:payload},config(endpoints()))
+        naked=MTProtoSender(AuthKey(bytes([7])*256),loggers=client._log);naked.dc_id=1
+        client._tgdl_observe_sender(naked)
+        wire.attach(naked,client._connection("192.0.2.1",443,1,loggers=client._log),aux=False)
+        async def forbidden(*args,**kwargs):
+            pytest.fail("observation alone must not authorize a new auxiliary sender")
+        monkeypatch.setattr(_AuthorizedMediaSender,"connect",forbidden)
+        await wire.config_reply()
+        state=warm(client);state.assist_sender=naked;state.assist_transport=naked._send_loop_handle
+        try:
+            with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
+                assert not hasattr(naked,"_tgdl_native_route_owner")
+                assert (await client._call(naked,request(1))).bytes==payload
+                assert not hasattr(naked,"_tgdl_native_route_owner")
+                assert client._tgdl_media_assist.setup is None and client._tgdl_media_assist.aux is None
+                assert wire.aux_connects==0
         finally:
             await wire.close()
     asyncio.run(run())
