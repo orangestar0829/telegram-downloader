@@ -28,6 +28,22 @@ RECOVERY_SECONDS = 8.0
 IDLE_WINDOW_SECONDS = 300.0
 ORPHAN_GRACE_SECONDS = 30.0
 SENDER_HANDOFF_SECONDS = 5.0
+ASSIST_HEALTHY_BYTES = 16 * 1024 * 1024
+ASSIST_REMAINING_BYTES = 8 * 1024 * 1024
+
+
+class MediaAuthorizationUnavailable(RuntimeError):
+    """A local admission stop after confirmed shared authorization loss."""
+
+    def __init__(self) -> None:
+        super().__init__("当前原生媒体授权已失效，请重新确认账号登录状态")
+
+
+class MediaAuthorizationCapacityUnavailable(MediaAuthorizationUnavailable):
+    """The bounded local protection record cannot safely admit new media."""
+
+    def __init__(self) -> None:
+        RuntimeError.__init__(self, "本实例媒体授权身份保护记录已满，已停止原生媒体请求；请正常重建已核实的客户端")
 
 
 class MediaTransportBusy(MediaTransferFailure):
@@ -117,6 +133,22 @@ def install_native_sender(sender) -> asyncio.Event | None:
                         # turn. Never repack a completed tracked request.
                         queue.remove(state)
                         continue
+                    rejection = accepted.authorization_rejection() if accepted.authorization_rejection is not None else None
+                    if rejection is not None:
+                        if _remove_queued_request(sender, state.future, only_unsent=True):
+                            # This exact state has never been packed. Local
+                            # rejection is not an RPC response or a raw wait.
+                            state.future.set_exception(rejection)
+                        else:
+                            # A previously submitted/requeued state may
+                            # still have an actual response. Block replay,
+                            # release only the consumer, retain raw future
+                            # and permit until response or proven terminal.
+                            accepted.authorization_deferred = True
+                            if not accepted.consumer.done():
+                                accepted.consumer.set_exception(rejection)
+                            blocked.append(state)
+                        continue
                     delay = accepted.packer_wait()
                     if delay > 0:
                         blocked.append(state)
@@ -146,7 +178,10 @@ def install_native_sender(sender) -> asyncio.Event | None:
                 packer._ready.clear()
                 waiting_for_media = True
                 try:
-                    await asyncio.wait_for(packer._ready.wait(), timeout=until)
+                    if math.isinf(until):
+                        await packer._ready.wait()
+                    else:
+                        await asyncio.wait_for(packer._ready.wait(), timeout=until)
                 except asyncio.TimeoutError:
                     pass
                 finally:
@@ -155,6 +190,7 @@ def install_native_sender(sender) -> asyncio.Event | None:
                     return None, None
 
         async def disconnect_and_retire(*args, **kwargs):
+            terminal_error = kwargs.get("error",args[0] if args else None)
             try:
                 return await disconnect(*args, **kwargs)
             finally:
@@ -169,7 +205,10 @@ def install_native_sender(sender) -> asyncio.Event | None:
                     for raw in tuple(tracked):
                         _remove_queued_request(sender, raw, only_unsent=False)
                         if not raw.done():
-                            raw.cancel()
+                            if terminal_error is not None:
+                                raw.set_exception(terminal_error)
+                            else:
+                                raw.cancel()
 
         packer.get = get_eligible
         sender._process_message = process_and_wake
@@ -217,6 +256,7 @@ class FileTransport:
     pause: object | None = None
     cap: Callable[[], int] = lambda: MAX_REQUESTS
     rate: Callable[[], float] = lambda: 0.0
+    remaining: Callable[[], int] = lambda: 0
     summary: bool = False
     diagnostic_label: str = ""
     active: bool = True
@@ -278,6 +318,18 @@ class _Window:
     slow_windows: int = 0
     slow_saturated: bool = False
     last_used: float = 0.0
+    assist_bytes: int = 0
+    assist_credit: int = 0
+    assist_sender: object = None
+    assist_transport: object = None
+    assist_full_at: float | None = None
+    assist_gap: float = 1.0
+
+    def reset_assist(self) -> None:
+        self.assist_bytes = 0
+        self.assist_credit = 0
+        self.assist_sender = self.assist_transport = None
+        self.assist_full_at = None
 
     def reset_evidence(self) -> None:
         self.healthy = self.healthy_bytes = 0
@@ -297,10 +349,12 @@ class _Window:
         self.failure_healthy_bytes = 0
         self.reset_evidence()
         self.reset_slow()
+        self.reset_assist()
 
     def failure(self, now: float) -> None:
         self.reset_evidence()
         self.reset_slow()
+        self.reset_assist()
         if self.last_failure is not None and now - self.last_failure <= 120:
             self.reduce(now)
         else:
@@ -389,6 +443,8 @@ class _Permit:
     failure_observed: bool = False
     wait_remaining: Callable[[], float] | None = None
     server_deferred: bool = False
+    authorization_rejection: Callable[[], MediaAuthorizationUnavailable | None] | None = None
+    authorization_deferred: bool = False
 
     def packer_wait(self) -> float:
         if self.wait_remaining is None:
@@ -402,7 +458,8 @@ class _Permit:
         return remaining
 
     def interested(self) -> bool:
-        return self.scope.active and (self.consumer is None or not self.consumer.cancelled())
+        return (self.scope.active and not self.authorization_deferred
+                and (self.consumer is None or not self.consumer.cancelled()))
 
     def healthy_consumer(self) -> bool:
         return self.interested() and not self.server_deferred
@@ -462,6 +519,24 @@ class MediaTransport:
         state.last_used = now
         self._windows.move_to_end(dc)
         return state
+
+    def authorization_invalidated(self, rejection=MediaAuthorizationUnavailable) -> None:
+        # No new grants need to wait for a blocked/retired raw to settle.
+        # Wake every already accepted native sender so its real packer
+        # cannot submit a queued or requeued media request after revocation.
+        for queue in self._queue.values():
+            for waiter in queue:
+                if not waiter.future.done():
+                    waiter.future.set_exception(rejection())
+        self._queue.clear()
+        self.authorization_identity_changed()
+
+    def authorization_identity_changed(self) -> None:
+        # Identity-specific revocation must wake exact real packer checks
+        # without failing unrelated account/DC admission waiters.
+        for permit in self._accepted.values():
+            if isinstance(permit.sender, MTProtoSender):
+                permit.sender._send_queue._ready.set()
 
     def _file_available(self, scope: FileTransport) -> bool:
         return scope.ready() and self._file_reserved.get(scope, 0) < scope.ceiling()
@@ -639,6 +714,62 @@ class MediaTransport:
                 return True
         return False
 
+    def _assist_unlimited(self, scope: FileTransport) -> bool:
+        return bool(scope.summary and scope.ready() and scope.rate() == 0 and scope.ceiling() == MAX_REQUESTS
+                    and not any(s.active and (s.rate() or s.ceiling() < MAX_REQUESTS)
+                                for s in self._file_reserved))
+
+    def _assist_demand(self, scope: FileTransport, dc: int) -> bool:
+        return bool(scope.remaining() >= ASSIST_REMAINING_BYTES or any(
+            other.summary and other.ready() and other.rate() == 0 and any(w.dc == dc and not w.future.done() for w in queue)
+            for other, queue in self._queue.items()))
+
+    def _assist_response(self, permit: _Permit, amount: int, now: float, rtt: float) -> None:
+        state = permit.window
+        if (state.limit != MAX_REQUESTS or not state.initial or state.last_failure is not None
+                or not self._assist_unlimited(permit.scope) or not self._assist_demand(permit.scope, permit.dc)):
+            state.reset_assist()
+            return
+        # New trial evidence belongs to one healthy primary transport
+        # generation. A prior connection or an already-trialled auxiliary
+        # line cannot certify a new one.
+        if getattr(permit.sender,"_tgdl_media_assist_owner",None) is not None:
+            return
+        if (state.assist_full_at is not None and (now-state.assist_full_at > state.assist_gap
+                or state.assist_sender is not permit.sender or state.assist_transport is not permit.transport)):
+            state.reset_assist()
+        if state.wire >= MAX_REQUESTS:
+            state.assist_full_at = now
+            state.assist_gap = 2*rtt+1
+            state.assist_sender = permit.sender
+            state.assist_transport = permit.transport
+            state.assist_credit = MAX_REQUESTS
+        # A single full burst certifies at most its own 16 replies. More
+        # credited healthy bytes require more actual full replenishments;
+        # a subsequent long disk gap cannot trigger an extra socket.
+        if state.assist_credit > 0:
+            state.assist_credit -= 1
+            state.assist_bytes = min(ASSIST_HEALTHY_BYTES, state.assist_bytes + amount)
+
+    def reset_assist_evidence(self, dc: int) -> None:
+        if state := self._windows.get(dc):
+            state.reset_assist()
+
+    def assist_safe(self, dc: int, scope: FileTransport) -> bool:
+        state = self._windows.get(dc)
+        return bool(state and state.limit == MAX_REQUESTS and state.initial and state.last_failure is None
+                    and self._assist_unlimited(scope))
+
+    def may_use_assist(self, dc: int, scope: FileTransport) -> bool:
+        return self.assist_safe(dc, scope) and self._assist_demand(scope, dc)
+
+    def wants_assist(self, dc: int, scope: FileTransport, primary) -> bool:
+        state = self._windows.get(dc)
+        return bool(self.may_use_assist(dc, scope) and state.assist_full_at is not None
+                    and state.assist_sender is primary and state.assist_transport is getattr(primary,"_send_loop_handle",None)
+                    and state.assist_bytes >= ASSIST_HEALTHY_BYTES
+                    and self._clock() - state.assist_full_at <= state.assist_gap)
+
     def _observe(self, permit: _Permit, error, payload=None, cancelled=False) -> None:
         state = permit.window
         now = self._clock()
@@ -661,6 +792,7 @@ class MediaTransport:
         if error is not None or cancelled or not permit.healthy_consumer() or not permit.uninterrupted():
             state.reset_evidence()
             state.reset_slow()
+            state.reset_assist()
             return
         if not isinstance(payload, bytes) or len(payload) != permit.amount:
             # An EOF probe, short tail, or redirection does not prove one
@@ -668,6 +800,7 @@ class MediaTransport:
             return
         rtt = max(0.0, now - permit.sent_at)
         if rtt >= RECOVERY_SECONDS:
+            state.reset_assist()
             if not permit.scope.rate():
                 state.slow(now, saturated=state.wire >= state.limit, demand=self._slow_demand(permit))
             else:
@@ -675,6 +808,8 @@ class MediaTransport:
                 state.reset_slow()
             return
         state.reset_slow()
+        if getattr(getattr(permit.scope.owner, "_tgdl_media_assist", None), "enabled", False):
+            self._assist_response(permit, len(payload), now, rtt)
         needed = self._needs_more(permit.dc, state, rtt)
         if state.wire >= state.limit and needed:
             state.saturated = True

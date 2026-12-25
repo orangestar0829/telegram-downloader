@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary, WeakSet
 
+from telethon import functions
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from telethon.tl.functions.upload import GetCdnFileRequest, GetFileRequest
 
@@ -24,7 +25,9 @@ MEDIA_REQUEST_TYPES = (GetFileRequest, GetCdnFileRequest)
 
 def media_requests(request):
     for item in request if isinstance(request, (tuple, list)) else (request,):
-        raw = getattr(item, "query", item)
+        raw = item
+        while isinstance(raw,(functions.InvokeWithLayerRequest,functions.InitConnectionRequest,functions.InvokeWithoutUpdatesRequest)):
+            raw = raw.query
         if isinstance(raw, MEDIA_REQUEST_TYPES):
             yield raw
 
@@ -209,12 +212,7 @@ class MediaWaitDeadlines:
             scope.observe_deadline(_WaitDeadline(error, deadline.until, deadline.wall_until))
         actual._mirror(method, deadline)
 
-    def blocked(self, request) -> MediaSendDeferred | None:
-        if self._authority is not self:
-            return self._authority.blocked(request)
-        requests = tuple(media_requests(request))
-        if not requests:
-            return None
+    def _refresh(self) -> None:
         # A raw response can be done while its callback and/or the awaiting
         # request task have yet to run. Settle it once before allowing any
         # more sends; later scheduled callbacks then become harmless no-ops.
@@ -225,6 +223,19 @@ class MediaWaitDeadlines:
         for method, deadline in tuple(self._latest.items()):
             if deadline.until <= now:
                 del self._latest[method]
+
+    def has_active_wait(self) -> bool:
+        authority = self._authority
+        authority._refresh()
+        return bool(authority._latest)
+
+    def blocked(self, request) -> MediaSendDeferred | None:
+        if self._authority is not self:
+            return self._authority.blocked(request)
+        requests = tuple(media_requests(request))
+        if not requests:
+            return None
+        self._refresh()
         blocked = [MediaSendDeferred(req, self._latest[req.CONSTRUCTOR_ID]) for req in requests
                    if req.CONSTRUCTOR_ID in self._latest]
         return max(blocked, key=lambda wait: wait.deadline.until, default=None)

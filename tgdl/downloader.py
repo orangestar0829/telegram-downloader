@@ -69,7 +69,9 @@ from tgdl.chunked import (
     document_suffix, download_chunked,
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.media_transport import MAX_LOGICAL_RANGES, MAX_REQUESTS, media_transport_scope
+from tgdl.media_transport import (
+    MAX_LOGICAL_RANGES, MAX_REQUESTS, MAX_REQUEST_BYTES, MediaAuthorizationUnavailable, media_transport_scope,
+)
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaTransferFailure, exhausted_request, media_file_diagnostics,
@@ -1573,6 +1575,10 @@ async def _download_one(
                     cap=lambda: (getattr(governor, "effective_chunks", MAX_REQUESTS) if governor is not None and governor.enabled
                                  else MAX_REQUESTS),
                     rate=lambda: monitor_flow.limiter.bytes_per_second if monitor_flow is not None else 0,
+                    # A full file may have up to one not-yet-committed
+                    # block per logical lane. Subtract the entire bounded
+                    # window as a conservative known-not-yet-requested size.
+                    remaining=lambda: max(0, transfer.total - transfer.done - MAX_REQUEST_BYTES),
                     summary=True,
                     diagnostic_label=(f"｜频道ID={peer_id} 消息ID={message.id}" if peer_id is not None else ""),
                 ) if native_engine else nullcontext()
@@ -2037,6 +2043,15 @@ async def _download_with_retry(
                     report("失败")
                     print(f"[跨盘保存未完成] 消息 {message.id}：{exc}")
                 return None
+            # Confirmed shared authorization loss is not a transient media
+            # failure. Keep its actual exception (or explicit local gate
+            # diagnostic) for the caller, without a 1s/2s file retry.
+            assist = getattr(client, "_tgdl_media_assist", None)
+            if (isinstance(exc, MediaAuthorizationUnavailable)
+                    or (getattr(assist, "authorization_invalid", False)
+                        and isinstance(exc, (UnauthorizedError, AuthKeyError, AuthKeyNotFound)))):
+                report("失败")
+                raise
             # Retrying more files with a denied session or unwritable destination
             # cannot repair this one-off job. Surface the cause to its caller.
             if manual_admission and isinstance(exc, TGDLInputError):

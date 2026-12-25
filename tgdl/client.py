@@ -24,8 +24,9 @@ from telethon.utils import parse_phone
 
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import current_media_idle, defer_server_wait
+from tgdl.media_assist import MediaAssist, MediaAssistUnavailable, unwrap_rpc
 from tgdl.media_transport import (
-    MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
+    MediaAuthorizationUnavailable, MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
     media_transport_scope, require_native_sender_ready, wait_native_sender_ready,
 )
 from tgdl.monitor_rpc import (
@@ -113,6 +114,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_monitor_connection_unverified = False
         self._tgdl_media_waits = MediaWaitDeadlines(self._tgdl_mirror_media_wait)
         self._tgdl_transport = MediaTransport()
+        self._tgdl_media_assist = MediaAssist(self)
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
 
@@ -155,11 +157,15 @@ class DiagnosticTelegramClient(TelegramClient):
     async def log_out(self):
         self.disable_monitor_recovery()
         await self._join_monitor_recovery()
+        await self._tgdl_media_assist.close()
         return await super().log_out()
 
     async def _disconnect_coro(self):
         await self._join_monitor_recovery()
-        await super()._disconnect_coro()
+        try:
+            await self._tgdl_media_assist.close()
+        finally:
+            await super()._disconnect_coro()
 
     def monitor_disconnect_signal(self):
         # Telethon already shields its shared sender Future from cancellation.
@@ -468,6 +474,9 @@ class DiagnosticTelegramClient(TelegramClient):
         # actual _call client, not the original sender wrapper's closure,
         # owns Telethon's method-specific flood cache.
         if carries_media:
+            assist = owner._tgdl_media_assist
+            assist.raise_pending_auth(assist.authorization_identity(sender, actual_media_dc(self, sender))
+                                      if assist.enabled else None)
             self._tgdl_observe_sender(sender)
         # Even an unrelated nested call must not inherit another account's
         # actual-client token (it has no matching parallel file scope).
@@ -478,7 +487,11 @@ class DiagnosticTelegramClient(TelegramClient):
             # it shares the account's budget without claiming a file slot.
             scope = media_transport_scope(owner) if carries_media and not isinstance(request, (list, tuple)) else nullcontext()
             with scope:
-                return await self._call_with_diagnostics(sender, request, ordered, flood_sleep_threshold)
+                selected = sender
+                if self is owner:
+                    selected = self._tgdl_media_assist.select(sender,request,current_file_transport(owner))
+                with owner._tgdl_media_assist.selected_call(selected, sender, media=carries_media):
+                    return await self._call_with_diagnostics(selected, request, ordered, flood_sleep_threshold)
         finally:
             _parallel_rpc_client.reset(token)
 
@@ -555,6 +568,12 @@ class DiagnosticTelegramClient(TelegramClient):
         await wait_native_sender_ready(sender, owner)
         try:
             return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except MediaAuthorizationUnavailable:
+            # A raw never-sent or retained old local queue state was
+            # rejected, not an invented RPC error. Give its consumer a
+            # still-unreported actual auth error once if one exists.
+            owner._tgdl_media_assist.raise_pending_auth()
+            raise
         except MediaSendDeferred as deferred:
             # The original retry loop has already checked its own mutable
             # cache. A fresh/longer deadline can arise since that check or
@@ -596,6 +615,12 @@ class DiagnosticTelegramClient(TelegramClient):
                     raise ConnectionError("Telegram 主连接尚未确认")
                 if permit is not None and scope.before_send is not None:
                     scope.before_send()
+                authorization = None
+                if next(media_requests(request), None) is not None:
+                    assist = owner._tgdl_media_assist
+                    if assist.enabled:
+                        authorization = assist.authorization_identity(sender, actual_media_dc(actual, sender))
+                    assist.raise_pending_auth(authorization)
                 blocked = actual._tgdl_media_waits.blocked(request)
                 if blocked is not None:
                     if scope is not None:
@@ -605,6 +630,8 @@ class DiagnosticTelegramClient(TelegramClient):
                 # deadline check and the true Telethon sender enqueue.
                 if permit is not None:
                     require_native_sender_ready(sender)
+                    if not owner._tgdl_media_assist.can_send(sender,scope):
+                        raise MediaAssistUnavailable("辅助媒体线已停止分派，按原调度重试")
                     # Telethon's actual MessagePacker may select this same
                     # state after another request has reported a longer wait,
                     # including a library-internal requeue on reconnect.
@@ -612,6 +639,8 @@ class DiagnosticTelegramClient(TelegramClient):
                         deferred = actual._tgdl_media_waits.blocked(request)
                         return actual._tgdl_media_waits.remaining(deferred) if deferred is not None else 0.0
                     permit.wait_remaining = wait_remaining
+                    if owner._tgdl_media_assist.enabled:
+                        permit.authorization_rejection = lambda: owner._tgdl_media_assist.authorization_rejection(authorization, sender)
                     permit.sending(sender)
                 result = send_original(request, ordered=ordered)
                 requests = list(request) if isinstance(request, (tuple, list)) else [request]
@@ -619,8 +648,13 @@ class DiagnosticTelegramClient(TelegramClient):
                 idle = current_media_idle(owner)
                 waits = current_parallel_waits(owner)
                 for req, future in zip(requests, futures):
-                    raw = getattr(req, "query", req)
+                    raw = unwrap_rpc(req)
+                    if (isinstance(raw, functions.help.GetConfigRequest) and actual is owner
+                            and sender is actual._sender and owner._tgdl_media_assist.enabled):
+                        owner._tgdl_media_assist.observe_config(sender, future)
                     if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                        if permit is not None and owner._tgdl_media_assist.enabled:
+                            owner._tgdl_media_assist.observe_native_authorization(sender, future, authorization)
                         actual._tgdl_media_waits.watch(raw, future, waits)
                     if idle is not None:
                         future.add_done_callback(partial(defer_server_wait, idle))
@@ -643,7 +677,7 @@ class DiagnosticTelegramClient(TelegramClient):
                                                             accept_success=permit.healthy_consumer if permit is not None else None))
                 return result
 
-            raw = getattr(request, "query", request)
+            raw = unwrap_rpc(request)
             if scope is not None and isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
                 return owner._tgdl_transport.send(scope, actual_media_dc(actual, sender), raw.limit, perform_send)
             # Low-level batch send/ordered dependencies and all non-media
