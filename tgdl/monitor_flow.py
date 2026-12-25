@@ -16,6 +16,7 @@ from pathlib import Path
 from collections.abc import Callable
 
 from tgdl.auto_throttle import MonitorAutoThrottle
+from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
@@ -111,6 +112,7 @@ class SharedSpeedLimiter:
         self._previous_limit = self.bytes_per_second
         self._lock = asyncio.Lock()
         self.auto_throttle: MonitorAutoThrottle | None = None
+        self.download_windows = DownloadWindows()
 
     def bind_auto_throttle(self, *, log: Callable[[str], None]) -> MonitorAutoThrottle:
         """One ephemeral policy per account dispatcher, shared across its file lanes."""
@@ -188,23 +190,47 @@ async def monitor_download_document(
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
+    changed = asyncio.Event()
+    dc = getattr(document, "dc_id", None)
+
+    def limits():
+        cap = flow.chunks()
+        policy = flow.limiter.auto_throttle
+        if policy is None or not policy.enabled or not isinstance(dc, int) or dc <= 0:
+            return cap, None
+        window = flow.limiter.download_windows.get(client, dc, policy.generation)
+        return (min(cap, window.limit), window) if window is not None else (cap, None)
+
+    def notify():
+        nonlocal changed
+        changed.set()
+        changed = asyncio.Event()
 
     async def worker(lane: int) -> None:
         nonlocal next_window, in_flight
         while True:
             if next_window >= size and not returned_ranges and not in_flight:
                 return
-            if (lane >= flow.chunks()
-                    or (next_window >= size and not returned_ranges)):
+            if next_window >= size and not returned_ranges:
+                # Only an owner can return a suffix or finish. No polling
+                # here: the final completed range should wake us immediately.
+                await changed.wait()
+                continue
+            if lane >= limits()[0]:
                 # A slower lane may still return an unfinished range when
                 # the limit drops. Do not let its replacement exit early.
-                await asyncio.sleep(0.1)
+                # Manual caps can also change from the GUI; no event belongs
+                # to that callback. Keep the pre-existing 100 ms upper bound.
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
                 continue
             owns_window = False
             flow.pause.register()
             try:
                 await flow.pause.checkpoint()
-                if lane >= flow.chunks():
+                if lane >= limits()[0]:
                     continue
                 if returned_ranges:
                     start, end = returned_ranges.popleft()
@@ -243,7 +269,7 @@ async def monitor_download_document(
                     try:
                         while position < end:
                             await flow.pause.checkpoint()
-                            if lane >= flow.chunks():
+                            if lane >= limits()[0]:
                                 returned_ranges.appendleft((position, end))
                                 handed_off = True
                                 break
@@ -251,7 +277,24 @@ async def monitor_download_document(
                                 # Only clock the next network block. Telethon can
                                 # receive a short server wait late in the block;
                                 # don't consume a chunk retry while honoring it.
-                                block = await MediaIdle(client, CHUNK_IDLE_TIMEOUT).run(next_block())
+                                idle = MediaIdle(client, CHUNK_IDLE_TIMEOUT)
+                                allowed, sample = limits()
+                                # Probe upward only with available work and when
+                                # existing lanes are busy. Tiny serial windows
+                                # cannot establish a higher useful lane budget.
+                                saturated = in_flight >= allowed and (
+                                    next_window < size or bool(returned_ranges)
+                                )
+                                epoch = sample.epoch if sample is not None else 0
+                                started = time.monotonic()
+                                try:
+                                    block = await idle.run(next_block())
+                                except (MediaIdleTimeout, ConnectionError, TimeoutError):
+                                    if (sample is not None and limits()[1] is sample
+                                            and not idle.server_wait_until
+                                            and sample.stall(epoch, time.monotonic())):
+                                        notify()
+                                    raise
                             except StopAsyncIteration as exc:
                                 raise ChunkDownloadStalled(
                                     f"Monitor window {start}:{end} ended at {position}"
@@ -259,6 +302,13 @@ async def monitor_download_document(
                             count = min(len(block), end - position)
                             if count <= 0:
                                 raise ChunkDownloadStalled("Telegram returned empty monitor block")
+                            # Ignore server-directed sleeps. Measure only the
+                            # network await, never the writer or local pacing.
+                            finished = time.monotonic()
+                            if (sample is not None and saturated and limits()[1] is sample
+                                    and not idle.server_wait_until and count == REQUEST_BYTES
+                                    and sample.success(epoch, flow.chunks(), finished - started, finished)):
+                                notify()
                             await writer.commit(position, memoryview(block)[:count])
                             position += count
                             await flow.limiter.consume(count, pause=flow.pause)
@@ -291,6 +341,7 @@ async def monitor_download_document(
             finally:
                 if owns_window:
                     in_flight -= 1
+                    notify()
                 flow.pause.unregister()
 
     tasks = [asyncio.create_task(worker(i)) for i in range(8)]
