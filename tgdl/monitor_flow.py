@@ -16,7 +16,7 @@ from collections.abc import Callable
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.media_transport import MAX_LOGICAL_RANGES, MAX_REQUESTS, current_file_transport
+from tgdl.media_transport import current_file_transport
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
@@ -222,9 +222,9 @@ async def monitor_download_document(
     output = Path(output)
     await run_staging_write(prepare_staging_file, output, size, path=output)
     writer = ChunkWriter(output, retries=CHUNK_RETRIES)
-    shared_window = (getattr(client, "_tgdl_transport", None) is not None
-                     and current_file_transport(client) is not None)
-    lanes = MAX_LOGICAL_RANGES if shared_window else 8
+    scope = current_file_transport(client)
+    shared_window = getattr(client, "_tgdl_transport", None) is not None and scope is not None
+    lanes = scope.logical_cap if shared_window else 8
     span = _window_span(size)
     region_blocks, extra_regions = _balanced_regions(size, lanes) if shared_window else (0, 0)
     region_index = 0
@@ -239,10 +239,12 @@ async def monitor_download_document(
         if shared_window:
             # The shared network arbiter is the only native feedback window.
             # A stricter existing monitor governor still bounds this file.
-            cap = getattr(policy, "effective_chunks", MAX_REQUESTS) if policy is not None and policy.enabled else MAX_REQUESTS
-            # Keep at most one logical lane per potential request slot,
-            # independently of a stricter per-DC live pressure window.
-            logical_cap = min(MAX_LOGICAL_RANGES, cap)
+            cap = scope.ceiling()
+            if policy is not None and policy.enabled:
+                cap = min(cap, policy.effective_chunks)
+            # Do not repartition a file on an upgrade. A downgrade returns
+            # unfinished suffixes under the new live account ceiling.
+            logical_cap = min(lanes, cap)
             return logical_cap, None, logical_cap
         cap = flow.chunks()
         if policy is None or not policy.enabled or not isinstance(dc, int) or dc <= 0:

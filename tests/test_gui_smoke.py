@@ -79,7 +79,7 @@ def test_batch_and_download_settings_are_separate_tabs():
         app.media_concurrency_var, app.media_retries_var,
         app.media_speed_kib_var, app.realtime_extra_slots_var,
     }
-    assert any("账号上限16" in w.get("text", "") for w in settings)
+    assert any("普通/未知16，已核实会员32" in w.get("text", "") for w in settings)
     assert not any("单文件分块并发" in w.get("text", "") for w in settings)
 
 

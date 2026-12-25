@@ -18,7 +18,7 @@ from telethon.client.downloads import _CdnRedirect, _DirectDownloadIter
 
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.media_transport import MAX_LOGICAL_RANGES
+from tgdl.media_transport import PREMIUM_MAX_REQUESTS, current_file_transport
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, parallel_media_waits
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
@@ -151,8 +151,8 @@ def byte_ranges(size: int, parts: int) -> list[tuple[int, int]]:
     """Return disjoint ranges, balancing whole request blocks over actual lanes."""
     if size <= 0:
         raise ValueError("size must be positive")
-    if not 1 <= parts <= MAX_LOGICAL_RANGES:
-        raise ValueError(f"chunk concurrency must be 1-{MAX_LOGICAL_RANGES}")
+    if not 1 <= parts <= PREMIUM_MAX_REQUESTS:
+        raise ValueError(f"chunk concurrency must be 1-{PREMIUM_MAX_REQUESTS}")
     blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
     lanes = min(parts, blocks)
     whole, extra = divmod(blocks, lanes)
@@ -204,6 +204,12 @@ async def download_chunked(
         raise ValueError("idle_timeout must be positive and retries nonnegative")
     if diagnostic_idle_seconds <= 0 or diagnostic_repeat_seconds <= 0:
         raise ValueError("diagnostic intervals must be positive")
+    if not 1 <= parts <= PREMIUM_MAX_REQUESTS:
+        raise ValueError(f"chunk concurrency must be 1-{PREMIUM_MAX_REQUESTS}")
+    transport = getattr(client, "_tgdl_transport", None)
+    if transport is not None:
+        scope = current_file_transport(client)
+        parts = min(parts, scope.logical_cap if scope is not None else transport.native_capacity())
     ranges = byte_ranges(size, parts)
     output = Path(output)
     prepare_started = time.perf_counter()

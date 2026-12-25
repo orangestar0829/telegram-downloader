@@ -70,7 +70,7 @@ from tgdl.chunked import (
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.media_transport import (
-    MAX_LOGICAL_RANGES, MAX_REQUESTS, MAX_REQUEST_BYTES, MediaAuthorizationUnavailable, media_transport_scope,
+    REQUEST_BYTES, MediaAuthorizationUnavailable, media_transport_scope,
 )
 from tgdl.monitor_flow import MonitorFlow, monitor_download_document
 from tgdl.monitor_rpc import (
@@ -1512,7 +1512,7 @@ async def _download_one(
     chunk_timings: dict[str, float] = {}
     native_engine = (isinstance(client, DiagnosticTelegramClient) and tdln is None
                      and not ({"iter_download", "download_media"} & vars(client).keys()))
-    ranges_cap = MAX_LOGICAL_RANGES if native_engine else chunk_concurrency
+    ranges_cap = client._tgdl_transport.native_capacity() if native_engine else chunk_concurrency
     document = chunkable_document(
         target, max(2, ranges_cap) if monitor_flow is not None else ranges_cap
     )
@@ -1568,17 +1568,22 @@ async def _download_one(
             # The native engine owns technical request permits only. Pass
             # the existing outer admission check as an opaque callback so
             # a queued request cannot outlive a user/lease invalidation.
+            # Snapshot logical ranges at actual transfer start, after all
+            # staging/admission awaits. The live raw gate can still shrink.
+            if native_engine:
+                ranges_cap = client._tgdl_transport.native_capacity()
             native_scope = (
                 media_transport_scope(
                     client, before_send=begin_manual_chunk if manual_link else begin_transport,
                     pause=monitor_flow.pause if monitor_flow is not None else None,
-                    cap=lambda: (getattr(governor, "effective_chunks", MAX_REQUESTS) if governor is not None and governor.enabled
-                                 else MAX_REQUESTS),
+                    logical_cap=ranges_cap,
+                    cap=lambda: min(client._tgdl_transport.native_capacity(),
+                                    governor.effective_chunks if governor is not None and governor.enabled else ranges_cap),
                     rate=lambda: monitor_flow.limiter.bytes_per_second if monitor_flow is not None else 0,
                     # A full file may have up to one not-yet-committed
                     # block per logical lane. Subtract the entire bounded
                     # window as a conservative known-not-yet-requested size.
-                    remaining=lambda: max(0, transfer.total - transfer.done - MAX_REQUEST_BYTES),
+                    remaining=lambda: max(0, transfer.total - transfer.done - ranges_cap * REQUEST_BYTES),
                     summary=True,
                     diagnostic_label=(f"｜频道ID={peer_id} 消息ID={message.id}" if peer_id is not None else ""),
                 ) if native_engine else nullcontext()

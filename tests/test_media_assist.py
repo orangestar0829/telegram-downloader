@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import inspect
 import math
+import struct
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -61,10 +62,12 @@ class PackedWire:
     """True Telethon MessagePacker plus RpcResult, synthetic socket/latency."""
     def __init__(self, client, payloads, cfg, *, rtt=.004, hold_initial=.0,
                  flood_auxiliary=False, auth_auxiliary=False, hol=False,
-                 primary_ip="192.0.2.1", expected_aux_ip="192.0.2.2", enable_assist=True):
+                 primary_ip="192.0.2.1", expected_aux_ip="192.0.2.2", enable_assist=True, premium=False):
         client._tgdl_media_assist.enabled=enable_assist
         self.client=client; self.payloads=payloads;self.cfg=cfg;self.rtt=rtt
         self.expected_aux_ip = expected_aux_ip
+        self.premium=premium
+        self.max_requests=32 if premium else 16
         self.hold_initial=hold_initial;self.flood_auxiliary=flood_auxiliary;self.auth_auxiliary=auth_auxiliary; self.hol=hol
         self.links=[];self.active={};self.counts={};self.peak=self.peak_bytes=0
         self.first_layers=[];self.first_waiting=False;self.first_done=False
@@ -115,6 +118,12 @@ class PackedWire:
             batch,_=await sender._send_queue.get()
             for state in batch or ():
                 raw=unwrap_rpc(state.request)
+                if isinstance(raw,functions.users.GetUsersRequest):
+                    assert not aux and len(raw.id)==1 and isinstance(raw.id[0],types.InputUserSelf)
+                    sender._pending_state[state.msg_id]=state
+                    body=struct.pack("<Ii",0x1cb5c415,1)+bytes(types.User(1,is_self=True,access_hash=3,premium=self.premium))
+                    await sender._handle_rpc_result(SimpleNamespace(obj=RpcResult(state.msg_id,body,None)))
+                    continue
                 if isinstance(raw,functions.help.GetConfigRequest):
                     assert not aux
                     self.cfg_requests+=1
@@ -138,7 +147,7 @@ class PackedWire:
                 self.active[key]=raw.limit
                 self.counts[sender]=self.counts.get(sender,0)+1
                 self.peak=max(self.peak,len(self.active));self.peak_bytes=max(self.peak_bytes,sum(self.active.values()))
-                assert self.peak<=MAX_REQUESTS and self.peak_bytes<=MAX_REQUEST_BYTES
+                assert self.peak<=self.max_requests and self.peak_bytes<=self.max_requests*B
                 now=loop.time(); due=now+self.rtt
                 if aux and not self.first_done:
                     due+=self.hold_initial
@@ -1345,3 +1354,25 @@ def test_real_authorization_identity_capacity_never_reopens_this_instance_after_
             if other is not None:await other.close()
             await wire.close()
     asyncio.run(asyncio.wait_for(run(),15))
+
+
+def test_verified_member_experimental_aux_still_shares_one_real_4mib_budget(tmp_path,monkeypatch):
+    async def run():
+        size=80*1024*1024
+        client=offline(DiagnosticTelegramClient)
+        payload=b"p"*size
+        wire=PackedWire(client,{1:payload},config(endpoints()),rtt=.08,premium=True)
+        async def connect(sender,connection):return await wire.aux_connect(sender,connection)
+        monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
+        try:
+            assert (await client.get_me()).premium
+            assert client._tgdl_transport.native_capacity()==32
+            await wire.config_reply()
+            result=await asyncio.wait_for(downloader._download_one(client,make_message(size,1),tmp_path,"paid",
+                         skip_existing=False,stats=downloader.DownloadStats(),chunk_concurrency=4),15)
+            assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(payload).digest()
+            assert wire.aux_connects==1 and len(wire.counts)==2 and all(wire.counts.values())
+            assert wire.peak==32 and wire.peak_bytes==32*B
+        finally:
+            await wire.close()
+    asyncio.run(run())

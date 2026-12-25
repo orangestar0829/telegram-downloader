@@ -69,7 +69,7 @@ class AccountWindow:
             entry.grid(row=row, column=column + 1, sticky="we", padx=5, pady=4)
             if key in ("media_speed_kib", "temp_download_dir"):
                 self._tdln_incompatible_entries.append(entry)
-        ttk.Label(settings_frame, text="原生请求窗口：自动（每DC 4起步，账号上限16）", style="Muted.TLabel").grid(
+        ttk.Label(settings_frame, text="原生请求窗口：自动（每DC 4起步）\n普通/未知16，已核实会员32", style="Muted.TLabel").grid(
             row=4, column=2, columnspan=2, sticky="w", padx=5, pady=4)
         self.save_settings_btn = ttk.Button(
             settings_frame, text="保存该账号设置", command=self._save_settings

@@ -25,6 +25,7 @@ from telethon.utils import parse_phone
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.media_assist import MediaAssist, MediaAssistUnavailable, unwrap_rpc
+from tgdl.media_membership import MediaMembership, self_request
 from tgdl.media_transport import (
     MediaAuthorizationUnavailable, MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
     media_transport_scope, require_native_sender_ready, wait_native_sender_ready,
@@ -113,7 +114,8 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_monitor_recovery_due = 0.0
         self._tgdl_monitor_connection_unverified = False
         self._tgdl_media_waits = MediaWaitDeadlines(self._tgdl_mirror_media_wait)
-        self._tgdl_transport = MediaTransport()
+        self._tgdl_media_membership = MediaMembership(self)
+        self._tgdl_transport = MediaTransport(membership=self._tgdl_media_membership)
         self._tgdl_media_assist = MediaAssist(self)
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
@@ -444,6 +446,10 @@ class DiagnosticTelegramClient(TelegramClient):
                 self._log[__name__].exception("Telegram reconnect observer failed")
         await super()._handle_auto_reconnect()
 
+    async def _preprocess_updates(self, updates, users, chats):
+        self._tgdl_media_membership.natural_self_update(updates, users)
+        return await super()._preprocess_updates(updates, users, chats)
+
     def flood_snapshot(self) -> dict[str, tuple[int, int]]:
         return {name: tuple(values) for name, values in self._tgdl_flood_counts.items()}
 
@@ -652,7 +658,11 @@ class DiagnosticTelegramClient(TelegramClient):
                     if (isinstance(raw, functions.help.GetConfigRequest) and actual is owner
                             and sender is actual._sender and owner._tgdl_media_assist.enabled):
                         owner._tgdl_media_assist.observe_config(sender, future)
+                    if actual is owner and sender is owner._sender and self_request(raw):
+                        owner._tgdl_media_membership.watch(sender, raw, future)
                     if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                        if actual is owner and sender is owner._sender:
+                            owner._tgdl_media_membership.watch_primary_media(sender, future)
                         if permit is not None and owner._tgdl_media_assist.enabled:
                             owner._tgdl_media_assist.observe_native_authorization(sender, future, authorization)
                         actual._tgdl_media_waits.watch(raw, future, waits)

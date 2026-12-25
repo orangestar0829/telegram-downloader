@@ -64,7 +64,6 @@ from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.manual_action import ManualAction
 from tgdl.manual_queue_ui import ManualQueueUI
-from tgdl.media_transport import MAX_REQUESTS
 from tgdl.log_format import LogChunk, LogLevel, TimestampedLines, render_runtime, runtime_description
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
@@ -2596,9 +2595,8 @@ class _App(LinkDownloadUI, ManualQueueUI):
                     getattr(self, "_monitor_live_speed_kib", 0),
                 ))
                 configured_workers = getattr(self, "_monitor_live_concurrency", None) or concurrency
-                governor.set_flow_ceiling(configured_workers,
-                    MAX_REQUESTS if getattr(self.client, "_tgdl_transport", None) is not None
-                    else getattr(self, "_monitor_live_chunks", None) or chunks)
+                governor.set_transport_ceiling(configured_workers,
+                    getattr(self, "_monitor_live_chunks", None) or chunks, self.client)
                 governor.configure(manual_kib=baseline, enabled=enabled)
                 now_lease = time.monotonic()
                 finished = [key for key, task in active.items() if task.done()]
@@ -3563,7 +3561,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
             if var is self.media_speed_kib_var:
                 self._tdln_incompatible_widgets.append(entry)
         ttk.Label(frame, text="原生请求窗口").grid(row=2, column=0, sticky="w", pady=p(4))
-        ttk.Label(frame, text="自动（每DC 4起步，账号上限16）", style="Muted.TLabel").grid(
+        ttk.Label(frame, text="自动（每DC 4起步）\n普通/未知16，已核实会员32", style="Muted.TLabel").grid(
             row=2, column=1, columnspan=2, sticky="w", padx=(p(10), p(6)), pady=p(4))
         throttle_row = ttk.Frame(frame)
         throttle_row.grid(row=4, column=0, columnspan=6, sticky="w", pady=(p(8), p(2)))
