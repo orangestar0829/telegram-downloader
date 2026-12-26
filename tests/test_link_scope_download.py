@@ -68,6 +68,11 @@ def test_thread_text_anchor_filters_held_completed_and_zero_replay(tmp_path,monk
         assert h.contains(333,31) and h.contains(333,29)
         assert not h.contains(222,31) and not h.contains(333,30)
         assert not h.pending_count() and not h.active_claims()
+        events = h._connection.execute("""SELECT source_kind,source_id,peer_id,message_id,saved_bytes
+            FROM download_completion_events ORDER BY message_id""").fetchall()
+        assert [(kind, source, physical, mid) for kind, source, physical, mid, _ in events] == [
+            ("link_comment", 222, 333, 29), ("link_comment", 222, 333, 31)]
+        assert [size for *_, size in events] == [4, 4]
     assert set(p.name for p in (args["settings"].download_dir/"source/评论/333/videos").iterdir()
                if p.suffix==".mp4") == {"20260102_29.mp4","20260102_31.mp4"}
     assert "保存 0 个，跳过 5 条" in asyncio.run(ld.save_link(c,POST,**args))

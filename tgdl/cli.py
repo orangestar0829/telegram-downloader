@@ -4,13 +4,49 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
-from tgdl.channels import format_dialog, list_media_dialogs
-from tgdl.client import build_client, ensure_login
-from tgdl.config import Settings, load_settings
-from tgdl.downloader import ALL_TYPES, PHOTO_TYPES, download_channel
 from tgdl.errors import TGDLInputError
-from tgdl.parser import parse_channel
+
+if TYPE_CHECKING:
+    from tgdl.config import Settings
+
+
+# config imports prepare_data_dir at module load. Keep the ordinary commands'
+# dependencies lazy so ledger-export never enters profile/session migration.
+def load_settings(*args, **kwargs):
+    from tgdl.config import load_settings as load
+    return load(*args, **kwargs)
+
+
+def build_client(*args, **kwargs):
+    from tgdl.client import build_client as build
+    return build(*args, **kwargs)
+
+
+async def ensure_login(*args, **kwargs):
+    from tgdl.client import ensure_login as login
+    return await login(*args, **kwargs)
+
+
+async def list_media_dialogs(*args, **kwargs):
+    from tgdl.channels import list_media_dialogs as list_dialogs
+    return await list_dialogs(*args, **kwargs)
+
+
+def format_dialog(*args, **kwargs):
+    from tgdl.channels import format_dialog as format_item
+    return format_item(*args, **kwargs)
+
+
+async def download_channel(*args, **kwargs):
+    from tgdl.downloader import download_channel as download
+    return await download(*args, **kwargs)
+
+
+async def parse_channel(*args, **kwargs):
+    from tgdl.parser import parse_channel as parse
+    return await parse(*args, **kwargs)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,6 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("login", help="Log in with phone + verification code")
     sub.add_parser("list", help="List channels and groups on this account")
     sub.add_parser("gui", help="Launch the graphical interface")
+
+    ledger = sub.add_parser("ledger-export", help="Export observed download completion receipts (read-only journals)")
+    ledger.add_argument("--start", required=True, help="Inclusive ISO-8601 timestamp, with timezone offset or Z")
+    ledger.add_argument("--end", required=True, help="Exclusive ISO-8601 timestamp, with timezone offset or Z")
+    ledger.add_argument("--run-id", default=None, help="Optional explicit producer run UUID from a previous report")
 
     download = sub.add_parser("download", help="Download media from one channel")
     download.add_argument(
@@ -86,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_types(raw: str) -> set[str]:
+    from tgdl.downloader import ALL_TYPES, PHOTO_TYPES
+
     mapping = {
         "photo": PHOTO_TYPES,
         "photos": PHOTO_TYPES,
@@ -251,7 +294,18 @@ def main() -> None:
 
 
 def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.command == "gui":
+    if args.command == "ledger-export":
+        from tgdl.ledger_export import export_report, parse_utc_ms
+        from tgdl.paths import data_dir
+
+        try:
+            target = export_report(data_dir(), parse_utc_ms(args.start), parse_utc_ms(args.end),
+                                   run_id=args.run_id)
+        except (ValueError, OSError) as exc:
+            raise TGDLInputError(str(exc) if isinstance(exc, ValueError) else
+                                 "Cannot access the download ledger report.") from None
+        print(f"logs/{target.name} (partial coverage; observed receipts only)")
+    elif args.command == "gui":
         from tgdl.gui import run_gui
 
         run_gui()

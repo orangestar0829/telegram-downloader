@@ -373,3 +373,20 @@ def test_same_client_identity_change_between_refetch_and_first_request_fails_clo
     assert not session.transfers and report.remaining == 1 and "身份已变化" in report.error
     assert store.remaining(batch) == (0,) and session.slots.base_in_use("a") == 0
     assert not list(session.settings.download_dir.rglob("*.mp4"))
+
+
+def test_completion_label_is_frozen_durable_batch_name(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    session = Session(tmp_path)
+    session.account = "a"
+    monkeypatch.setattr(bot_queue, "data_dir", lambda: tmp_path / "bot")
+    monkeypatch.setattr(bot_queue.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**40))
+    store = ManualQueue(tmp_path / "tasks.sqlite3")
+    batch = _accepted(store, session.ticket(_msg(81)))
+    assert asyncio.run(run_queued_batch(batch, store, session, session.settings,
+                                       slots=session.slots)).downloaded == 1
+    path, = (tmp_path / "bot/bots/history").glob("downloads-*.sqlite3")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT source_kind,source_id,source_label FROM download_completion_events").fetchall() == [
+            ("bot", session.bot.id, " ".join(batch.display.splitlines()).strip())]

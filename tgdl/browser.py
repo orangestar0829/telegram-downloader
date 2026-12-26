@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from tgdl.progress import ProgressCallback
 
+from tgdl.download_ledger import completion_source
 from tgdl.downloader import (
     DownloadStats,
     download_many,
@@ -148,6 +149,8 @@ async def save_items(
             on_saved=(lambda detail: on_saved(f"[{title}] {detail}")) if on_saved else None,
             gallery_history=history, peer_id=peer, gui_slots=gui_slots, stop_event=stop_event,
             account_id=account_id,
+            **({"completion_context": completion_source(account_id, "manual", peer, title)}
+               if gui_slots is not None and peer is not None and history is not None else {}),
         )
     result = SaveResult(
         saved=stats.saved, skipped=stats.skipped, failed=stats.failed,

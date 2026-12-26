@@ -15,6 +15,13 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tgdl.download_ledger import (
+    accounting_confirmed, accounting_process_available, accounting_schema_current, accounting_write,
+    abandon_publication_event, failed_publication_accounting, finish_publication_event,
+    forget_publication_veto, initialize_publication_events, invalidate_publication_event,
+    prepare_publication_event, publication_vetoed, record_gap, remember_publication_veto,
+    retire_publication_event,
+)
 from tgdl.paths import prepare_data_dir
 from tgdl.publication_marker import defer_marker_removal, marker_identity
 from tgdl.temp_cleanup import _lock as lock_file, _unlock as unlock_file
@@ -139,6 +146,9 @@ class DownloadHistory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._busy_timeout_ms = max(0, int(busy_timeout_ms))
+        self._completion_accounting = False
+        # Only unresolved local vetoes; bounded and retired after real business commit.
+        self._completion_veto: dict[str, tuple[int, int]] = {}
         self._connection = sqlite3.connect(
             self.path, timeout=self._busy_timeout_ms / 1_000, check_same_thread=False,
         )
@@ -170,6 +180,8 @@ class DownloadHistory:
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
+            self._completion_accounting = accounting_process_available() and accounting_write(
+                self._connection, lambda: initialize_publication_events(self._connection))
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS scan_state (
                     peer_id INTEGER PRIMARY KEY,
@@ -1606,9 +1618,107 @@ class DownloadHistory:
             return None
         return f"sha256:{read}:{digest.hexdigest()}"
 
+    def _completion_accounting_current_locked(self) -> bool:
+        if self._completion_accounting:
+            self._completion_accounting = (accounting_process_available()
+                                           and accounting_schema_current(self._connection))
+        return self._completion_accounting
+
+    def _track_completion_veto_locked(self, token, peer, mid):
+        # Keep only exact UUIDs this handle is actually working with. The
+        # per-process bounded set covers recovery in another History handle.
+        if accounting_process_available() and publication_vetoed(token):
+            self._completion_veto = {old: key for old, key in self._completion_veto.items()
+                                     if publication_vetoed(old)}
+            if token not in self._completion_veto and len(self._completion_veto) >= 64:
+                self._completion_accounting = False
+                self._completion_veto.clear()
+            else:
+                self._completion_veto[token] = (peer, mid)
+
+    def _veto_completion_locked(self, token, peer, mid):
+        # Register BEFORE the two independent SQLite writes. Another handle
+        # in this process must not resurrect a rejected token if both fail.
+        remember_publication_veto(token)
+        if not accounting_process_available():
+            self._completion_accounting = False
+            self._completion_veto.clear()
+        else:
+            self._track_completion_veto_locked(token, peer, mid)
+
+    @contextmanager
+    def _completion_veto_after_commit(self, peer, mid):
+        yield  # No cleanup if the actual SQLite transaction raises or rolls back.
+        if not self._completion_veto:
+            return
+        with self._lock:
+            tokens = [token for token, key in self._completion_veto.items() if key == (peer, mid)]
+            if tokens:
+                try:
+                    current = self._publication_intent_locked(peer, mid)
+                except sqlite3.Error:
+                    return  # Optional bookkeeping; retain the denial if uncertain.
+                for token in tokens:
+                    if current is None or current[0] != token:
+                        self._completion_veto.pop(token, None)
+                        forget_publication_veto(token)
+
+    def _retire_completion_metadata(self, peer, mid, intent, *, unconfirmed=False, resolved=False):
+        token, _, _, _, account = intent
+        db = self._connection
+        if unconfirmed:
+            resolved = accounting_confirmed(db, lambda: abandon_publication_event(db, peer, mid, token, account))
+            if not resolved:
+                resolved = failed_publication_accounting(db, "unconfirmed_prior_publication", peer, mid, token, account)
+        if resolved:
+            accounting_write(db, lambda: retire_publication_event(db, token))
+        # Otherwise retain side evidence (possibly an orphan after business
+        # commit). It is not a completion, and export can report the uncertainty.
+
+    def _prepare_completion_metadata(self, peer, mid, token, account, identity, completion):
+        db = self._connection
+        self._track_completion_veto_locked(token, peer, mid)
+        reason = "invalid_publication_metadata" if publication_vetoed(token) else None
+
+        def prepare():
+            nonlocal reason
+            reason = prepare_publication_event(db, peer, mid, token, account, identity, completion)
+
+        if reason is None:
+            try:
+                if not accounting_write(db, prepare):
+                    reason = "prepare_write_failed"
+            except sqlite3.Error:
+                # A real outer rollback remains a real publication error. Keep
+                # the local denial too if a prior preparation might survive it.
+                self._veto_completion_locked(token, peer, mid)
+                raise
+        if reason is not None:
+            self._veto_completion_locked(token, peer, mid)
+            # The separate savepoints ensure a gap failure cannot undo a
+            # durable invalidation of the original side metadata.
+            accounting_write(db, lambda: invalidate_publication_event(db, token))
+            failed_publication_accounting(db, reason, peer, mid, token, account,
+                                          preparing=True, completion=completion, identity=identity)
+
     def _replace_realtime_completion_locked(
-        self, peer: int, mid: int, kind: str, path: Path, account: str,
+        self, peer: int, mid: int, kind: str, path: Path, account: str, *, intent, recovered: bool,
     ) -> None:
+        db = self._connection
+        if intent is not None:
+            self._track_completion_veto_locked(intent[0], peer, mid)
+        if self._completion_accounting_current_locked():
+            if intent is None:
+                accounting_write(db, lambda: record_gap(
+                    db, "missing_publication_metadata", None, peer, mid, account))
+            else:
+                token, _, identity, _, _ = intent
+                resolved = accounting_confirmed(db, lambda: finish_publication_event(
+                    db, peer, mid, token, account, identity, recovered=recovered,
+                    vetoed=publication_vetoed(token)))
+                if not resolved:
+                    resolved = failed_publication_accounting(db, "completion_write_failed", peer, mid, token, account)
+                self._retire_completion_metadata(peer, mid, intent, resolved=resolved)
         self._connection.execute(
             "DELETE FROM downloaded_media WHERE peer_id=? AND message_id=?", (peer, mid),
         )
@@ -1651,7 +1761,7 @@ class DownloadHistory:
         # The token was locked before it could appear in SQLite and is never
         # reused. A publisher found inactive cannot become active again for
         # this token; a replacement always has to pass the exact-row check.
-        with self._realtime_transaction():
+        with self._completion_veto_after_commit(peer, mid), self._realtime_transaction():
             if self._publication_intent_locked(peer, mid) != intent:
                 return False
             now = time.time()
@@ -1660,7 +1770,8 @@ class DownloadHistory:
                     return False
             elif not self._owns_claim_locked(claim[0], peer, mid, claim[1], now):
                 return False
-            self._replace_realtime_completion_locked(peer, mid, intent[3], path, intent[4])
+            self._replace_realtime_completion_locked(peer, mid, intent[3], path, intent[4],
+                                                     intent=intent, recovered=True)
             return True
 
     def publication_intent(self, peer: int, mid: int):
@@ -1915,7 +2026,7 @@ class DownloadHistory:
         pending_path: Path | None, candidate: Path | None, recovered: Path | None,
         existing: Path | None, publish: Callable[[Path, Path], None],
         claim_token: str | None = None, defer_commit: bool = False, inactive_intent=None,
-        hold_revision: int | None = None,
+        hold_revision: int | None = None, completion=None,
     ) -> tuple[str, tuple[Path, bool] | None]:
         """Fence intent, publish without a SQLite lock, then commit that exact intent."""
         peer, mid = job.peer_id, job.message_id
@@ -1932,14 +2043,15 @@ class DownloadHistory:
         if (intent and intent[0] != token and intent != inactive_intent
                 and self.publication_active(intent)):
             return "busy", None
-        with self._lock, self._connection:
+        with self._lock, self._completion_veto_after_commit(peer, mid), self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             if not eligible():
                 return "finished", None
             if self.realtime_publication_state(peer, mid) != snapshot:
                 return "changed", None
             if recovered is not None:
-                self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4])
+                self._replace_realtime_completion_locked(peer, mid, intent[3], recovered, intent[4],
+                                                         intent=intent, recovered=True)
                 return "finished", (recovered, False)
             if existing is not None:
                 return "finished", (existing, False)
@@ -1951,6 +2063,12 @@ class DownloadHistory:
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (peer, mid, token, account, kind, str(candidate), identity),
                 )
+                if intent is not None and intent[0] != token:
+                    self._track_completion_veto_locked(intent[0], peer, mid)
+                if self._completion_accounting_current_locked():
+                    if intent is not None and intent[0] != token:
+                        self._retire_completion_metadata(peer, mid, intent, unconfirmed=True)
+                    self._prepare_completion_metadata(peer, mid, token, account, identity, completion)
                 return "prepared", None
             if intent is None or intent != (token, str(pending_path), identity, kind, account):
                 return "finished", None
@@ -1967,7 +2085,7 @@ class DownloadHistory:
     def commit_published(self, job, account, epoch, kind, snapshot, pending_path, claim_token, *,
                          hold_revision: int | None = None):
         peer, mid = job.peer_id, job.message_id
-        with self._lock, self._connection:
+        with self._lock, self._completion_veto_after_commit(peer, mid), self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             eligible = (self._owns_claim_locked(account, peer, mid, claim_token, time.time())
                         if claim_token is not None else
@@ -1976,13 +2094,15 @@ class DownloadHistory:
             if not eligible or self.realtime_publication_state(peer, mid) != snapshot:
                 # Do not consume a newer claim or replace a newer ledger entry.
                 return "finished", None
-            self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account)
+            intent = snapshot[0]
+            self._replace_realtime_completion_locked(peer, mid, kind, pending_path, account,
+                                                     intent=intent, recovered=False)
             return "finished", (pending_path, True)
 
     def publish_realtime_media(self, job: PendingMedia, account_id: str, epoch: str,
                                kind: str, size: int, source: Path,
                                select_path: Callable[[], Path],
-                               publish: Callable[[Path, Path], None],
+                               publish: Callable[[Path, Path], None], *, completion=None,
                                ) -> tuple[Path, bool] | None:
         """Synchronous publisher for callers not running the download loop."""
         with self._lock:
@@ -2004,7 +2124,7 @@ class DownloadHistory:
                 phase, result = self.finish_realtime_publication_step(
                     job, account_id, epoch, kind, token, source, identity, snapshot,
                     pending_path=pending, candidate=candidate, recovered=recovered,
-                    existing=existing, publish=publish, hold_revision=revision,
+                    existing=existing, publish=publish, hold_revision=revision, completion=completion,
                 )
                 if phase in ("finished", "busy"):
                     return result
@@ -2040,7 +2160,7 @@ class DownloadHistory:
         if (intent is not None and intent != inactive_intent
                 and self.publication_active(intent)):
             return True, None
-        with self._lock, self._connection:
+        with self._lock, self._completion_veto_after_commit(peer_id, message_id), self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             check_time = time.time() if now is None else now
             if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, check_time):
@@ -2050,19 +2170,30 @@ class DownloadHistory:
             if recovered is not None:
                 self._replace_realtime_completion_locked(
                     peer_id, message_id, intent[3], recovered, intent[4],
+                    intent=intent, recovered=True,
                 )
                 return True, (recovered, False)
         result = publish()
         if result is None:
             return True, None
-        with self._lock, self._connection:
+        with self._lock, self._completion_veto_after_commit(peer_id, message_id), self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             check_time = time.time() if now is None else now
             if not self._owns_claim_locked(account_id, peer_id, message_id, claim_token, check_time):
                 return True, None
             if self._publication_intent_locked(peer_id, message_id) != intent:
                 return True, None
-            path, _created = result
+            path, created = result
+            if intent is not None:
+                self._track_completion_veto_locked(intent[0], peer_id, message_id)
+            if (intent is not None or created) and self._completion_accounting_current_locked():
+                if intent is not None:
+                    self._retire_completion_metadata(peer_id, message_id, intent, unconfirmed=True)
+                if created:
+                    # This callback has no durable publication ID or verified bytes.
+                    db = self._connection
+                    accounting_write(db, lambda: record_gap(
+                        db, "uncovered_compat_publication", None, peer_id, message_id, account_id, current=True))
             self._record_saved_locked(peer_id, message_id, kind, path, account_id)
             self._connection.execute(
                 "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?",

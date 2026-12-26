@@ -82,6 +82,7 @@ from tgdl.monitor_rpc import (
 from tgdl.cache_budget import optional_staging_reservation
 from tgdl.errors import ChannelAccessError, TGDLInputError
 from tgdl.disk_probe import ensure_directory, finish_file_write, ledger_step, read_disk, read_ssd, setup_disk_folder
+from tgdl.download_ledger import CompletionReceipt, completion_source
 from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
@@ -1201,6 +1202,9 @@ async def download_channel(
                 stop_event=stop_event,
                 temp_download_dir=temp_download_dir,
                 on_progress=on_progress, gui_slots=gui_slots, account_id=account_id,
+                **({"completion_context": completion_source(
+                        account_id, "scheduled" if monitored else "manual", peer_id, title)}
+                   if gui_slots is not None and peer_id is not None and history is not None else {}),
             )
             if monitored and history is not None:
                 # A failed download is durably queued before committing cursor.
@@ -1421,6 +1425,7 @@ async def _download_one(
     claim_finalize: asyncio.Lock | None = None,
     manual_admission: Callable | None = None,
     on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
+    completion_context=None,
 ) -> Path | None:
     if preview_admission is not None:
         preview_admission.check(message)
@@ -1556,6 +1561,7 @@ async def _download_one(
     rpc_snapshot = getattr(client, "rpc_snapshot", None)
     rpc_before = rpc_snapshot() if callable(rpc_snapshot) else None
     mode = "普通下载"
+    engine = "native_direct"
     chunk_timings: dict[str, float] = {}
     native_engine = (isinstance(client, DiagnosticTelegramClient) and tdln is None
                      and not ({"iter_download", "download_media"} & vars(client).keys()))
@@ -1747,6 +1753,7 @@ async def _download_one(
 
                 if tdln is not None:
                     mode = "tdln（定时下载）"
+                    engine = "tdln"
                     transfer.emit(TDLN_DOWNLOADING, done=0, force=True)
                     def begin_tdln():
                         require_claim()
@@ -1782,6 +1789,7 @@ async def _download_one(
                             reference=reference,
                         )
                         mode = "监控动态分块"
+                        engine = "native_chunked"
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
                         # Preserve ordinary fallback for bounded stalls and
                         # leave CDN redirect handling to native Telethon.
@@ -1793,6 +1801,7 @@ async def _download_one(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
                         )
                         mode = "监控普通回退"
+                        engine = "native_fallback"
                 elif use_chunks:
                     chunk_output = Path(temporary) / ("data" + document_suffix(document))
                     try:
@@ -1822,7 +1831,9 @@ async def _download_one(
                         saved = await monitored_direct_download(
                             str(Path(temporary) / ("normal" + document_suffix(document)))
                         )
+                        engine = "native_fallback"
                     else:
+                        engine = "native_chunked"
                         mode = ("原生自动分块" if native_engine else
                                 f"分块{len(byte_ranges(document.size, ranges_cap))}路")
                 else:
@@ -1854,6 +1865,8 @@ async def _download_one(
                 raise IOError("Telegram download did not produce a non-empty regular file")
             if transfer_size is not None and size != transfer_size:
                 raise IOError(f"Telegram media size mismatch: {size} != {transfer_size}")
+            completion = (CompletionReceipt(completion_context, engine, size, tdln_resumed)
+                          if completion_context is not None else None)
             suffix = saved_path.suffix or ".bin"
             verified_size = (expected_size if skip_existing and expected_suffix
                              and suffix.lower() == expected_suffix.lower() else None)
@@ -1950,6 +1963,7 @@ async def _download_one(
                     current=lambda: history.owns_claim(account_id, peer_id, message.id, token=claim_token),
                     claim_token=claim_token, on_commit=on_claim_committed, on_outcome=finish,
                     ssd_source=ssd_parent is not None and source == saved_path,
+                    **({"completion": completion} if completion is not None else {}),
                     **({"manual_link": True, "claim_finalize": claim_finalize} if manual_link else {}),
                 )
                 return final_path if published else None
@@ -1958,7 +1972,10 @@ async def _download_one(
             transfer.emit("正在保存", force=True)
             # Publishing within a volume does not copy media bytes.
             if realtime_publish is not None:
-                final_path, published = await realtime_publish(saved_path, size, suffix, on_outcome=finish)
+                final_path, published = await realtime_publish(
+                    saved_path, size, suffix, on_outcome=finish,
+                    **({"completion": completion} if completion is not None else {}),
+                )
                 return final_path if published else None
             def handoff(release_publication_turn) -> bool:
                 return (on_ssd_handoff is not None and cache_lease is not None
@@ -2012,6 +2029,7 @@ async def _download_with_retry(
     claim_finalize: asyncio.Lock | None = None,
     manual_admission: Callable | None = None,
     on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
+    completion_context=None,
 ) -> Path | None:
     preview_admission = preview_policy.Admission() if monitor_flow is not None or manual_link else None
     finalized = False
@@ -2089,6 +2107,7 @@ async def _download_with_retry(
                 realtime_account=realtime_account, realtime_begin=realtime_begin,
                 **({"realtime_ticket": realtime_ticket} if realtime_ticket is not None else {}),
                 scheduled_tdln_settings=scheduled_tdln_settings, tdln_batches=tdln_batches,
+                **({"completion_context": completion_context} if completion_context is not None else {}),
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"manual_admission": manual_admission} if manual_admission else {}),
                 **({"on_ssd_handoff": handoff} if on_ssd_handoff is not None else {}),
@@ -2299,7 +2318,7 @@ async def download_many(
     on_progress: ProgressCallback | None = None,
     gui_slots: SlotCoordinator | None = None,
     gallery_history: DownloadHistory | None = None,
-    account_id: str = "default",
+    account_id: str = "default", completion_context=None,
 ) -> list[Path]:
     """Bounded multi-file concurrency (not parallel chunks of one video)."""
     if not 1 <= concurrency <= 8:
@@ -2366,6 +2385,8 @@ async def download_many(
                     skip_existing=skip_existing, retries=retries,
                     chunk_concurrency=chunk_concurrency, history=ledger, peer_id=peer_id,
                     on_saved=on_saved, temp_download_dir=temp_download_dir, on_progress=on_progress,
+                    **({"completion_context": completion_context}
+                       if completion_context is not None and claim_options.get("claim_token") is not None else {}),
                     **claim_options,
                 )
             if gui_slots is None:

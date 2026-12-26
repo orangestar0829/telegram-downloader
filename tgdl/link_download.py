@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 
 from tgdl import preview_policy
+from tgdl.download_ledger import completion_source
 from tgdl.disk_probe import finish_file_write
 from tgdl.downloader import (DownloadLeaseLost, DownloadStats, _download_with_retry,
                              classify_message, comment_download_folder, monitor_download_folder)
@@ -253,6 +254,7 @@ async def _save_item(client, request, item, kind, history, *, account, settings,
                 chunk_concurrency=settings.chunk_concurrency,
                 temp_download_dir=settings.temp_download_dir, history=history,
                 peer_id=item.peer, account_id=account, claim_token=claim, on_claim_committed=mark_committed,
+                completion_context=completion_source(account, "link_comment" if item.comment else "link", item.channel.id, title),
                 on_progress=on_progress, on_saved=lambda detail: on_saved(f"[链接下载] [{title}] {detail}"),
                 refresh_message=refresh if item.comment or scope != "single" else None, manual_link=permit_network,
                 claim_finalize=claim_finalize,
