@@ -28,8 +28,20 @@ def test_mixed_account_lowered_limit_parks_partial_without_a_base_slot(
 
     async def run():
         started, pausing, yielded = (asyncio.Event() for _ in range(3))
+        resumed, published = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
         limit = 2
         partial = None
+
+        commit = DownloadHistory.commit_published
+
+        def observe_commit(db, job, *args, **kwargs):
+            result = commit(db, job, *args, **kwargs)
+            if (job.peer_id, job.message_id) == (PEER, 2) and result[1] is not None:
+                loop.call_soon_threadsafe(published.set)
+            return result
+
+        monkeypatch.setattr(DownloadHistory, "commit_published", observe_commit)
 
         class Client(OfflineTelegram):
             async def get_entity(self, identity):
@@ -47,6 +59,7 @@ def test_mixed_account_lowered_limit_parks_partial_without_a_base_slot(
                     started.set()
                     await pausing.wait()
                     await progress_callback(4, len(data))  # real byte checkpoint
+                    resumed.set()
                     out.write(data[4:])
                     await progress_callback(len(data), len(data))
                 return str(file)
@@ -139,7 +152,16 @@ def test_mixed_account_lowered_limit_parks_partial_without_a_base_slot(
                     slots.release(live_slot)
                 if action in ("raise", "raise_after_earlier_edits"):
                     resize(2)
-                    await eventually(lambda: history.contains(PEER, 2))
+                    assert slots.ordinary_capacity(owner, 2) == 1
+                    if secondary:
+                        assert runtime._monitor_throttle.effective_workers == 2
+                    # Observe the original transfer returning from its paused
+                    # checkpoint, then verify the independent disk/DB commit.
+                    # Each keeps the four-second watchdog; neither trusts a
+                    # parked or merely linked temporary file as completion.
+                    await asyncio.wait_for(resumed.wait(), 4)
+                    await asyncio.wait_for(published.wait(), 4)
+                    assert history.contains(PEER, 2)
                 elif action == "cancel":
                     if secondary:
                         runtime.cancel_transfers()

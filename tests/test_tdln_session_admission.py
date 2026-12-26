@@ -110,7 +110,7 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
     tmp_path, monkeypatch, account, rival_priority, third,
 ):
     from telethon.tl.types import Channel, ChatPhotoEmpty
-    from tgdl import gui, multi_runtime
+    from tgdl import gui, multi_runtime, tdln_turns
     from tgdl.tdln_turns import TdlnChannelTurns
 
     app, owner, db, env, launch, _stop, module = setup_workers(account, tmp_path, monkeypatch)
@@ -132,6 +132,9 @@ def test_tdln_releases_turn_to_waiting_peer_without_pausing_the_batch(
         return Channel(peer, target, ChatPhotoEmpty(), None, megagroup=True)
 
     monkeypatch.setattr(gui if account == "default" else multi_runtime, "resolve_channel", resolve)
+    # This case controls when members leave a turn via gates below. Do not
+    # also let host scheduling jitter age the 180 ms initial-fill window.
+    monkeypatch.setattr(tdln_turns, "time", SimpleNamespace(monotonic=lambda: 1000))
     old = [replace(ORDINARY_JOB, message_id=n, base=str(n)) for n in (1, 2, 3, 4)]
     bj = replace(ORDINARY_JOB, peer_id=300, target="@bj", title="bj", message_id=10)
     with closing(DownloadHistory(db)) as ledger:

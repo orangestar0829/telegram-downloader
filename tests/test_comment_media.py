@@ -482,12 +482,12 @@ def test_comment_reference_refresh_only_retries_same_media(monkeypatch, tmp_path
 
 def test_comment_progress_source_uses_bound_source_not_shared_group_row():
     lane = cm.monitor_rows([source_row(name="旧频道名称")])[1]
-    assert cm.progress_source(NS(title="妙妙屋【严】选"), lane) == "妙妙屋【严】选（评论）"
+    assert cm.progress_source(NS(title="示例频道【严】选"), lane) == "示例频道【严】选（评论）"
     assert cm.progress_source(NS(title=" "), lane) == "旧频道名称（评论）"
     assert cm.progress_source(NS(), cm.monitor_rows([source_row()])[1]) is None
 
 
-@pytest.mark.parametrize("source", ["妙妙屋【严】选（评论）", None])
+@pytest.mark.parametrize("source", ["示例频道【严】选（评论）", None])
 @pytest.mark.parametrize("before_transfer", [True, False])
 def test_progress_preserves_keys_bytes_rates_and_failure_label(monkeypatch, tmp_path, source, before_transfer):
     from tgdl import downloader

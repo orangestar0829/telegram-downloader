@@ -3,7 +3,6 @@ name: Build Windows installer
 on:
   push:
     tags: ["v*"]
-    branches: [fix/windows-runtime-security]
   workflow_dispatch: {}
 
 permissions:
@@ -38,7 +37,7 @@ jobs:
         run: python -m pytest -q
 
       - name: Bake default API credentials (optional)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           TGDL_DEFAULT_API_ID: ${{ secrets.TGDL_DEFAULT_API_ID }}
@@ -56,7 +55,7 @@ jobs:
           if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $version = "security-$($env:GITHUB_SHA.Substring(0, 12))"
+            $version = "preview-$($env:GITHUB_SHA.Substring(0, 12))"
           }
           if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') { throw "Invalid package version" }
           $env:TGDL_PACKAGE_VERSION = $version
@@ -124,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/fix/windows-runtime-security')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -142,15 +141,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="$GITHUB_REF_NAME"
-            version="${tag#v}"
-            options=(--verify-tag --generate-notes)
-          else
-            tag="preview-security-$GITHUB_SHA"
-            version="security-${GITHUB_SHA:0:12}"
-            options=(--target "$GITHUB_SHA" --prerelease --latest=false --title "Windows runtime security preview ${GITHUB_SHA:0:12}" --notes "Unmerged Windows preview from $GITHUB_SHA. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
-          fi
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
           installer="TelegramDownloader-Setup-$version.exe"
           portable="TelegramDownloader-$version-portable-win64.zip"
           test -s "$installer"
@@ -168,4 +160,4 @@ jobs:
             fi
             [[ "$pointed" == "$GITHUB_SHA" ]] || { echo "Release tag points to another commit"; exit 1; }
           fi
-          gh release create "$tag" "$installer" "$portable" runtime-dependencies.json SHA256SUMS.txt "${options[@]}"
+          gh release create "$tag" "$installer" "$portable" runtime-dependencies.json SHA256SUMS.txt --verify-tag --generate-notes

@@ -1,10 +1,54 @@
 """Offline catch-up when the highest pushed message disappears from history."""
 import asyncio
+import sqlite3
 from contextlib import closing
 
 from tgdl import realtime
 from tgdl.history import DownloadHistory
 from tests.test_realtime_ingest import FakeTelegram, PEER, item, pending, photo, wait_for
+
+
+async def _emit_and_wait_for_repair(rt, window_ends, logs, monkeypatch):
+    loop = asyncio.get_running_loop()
+    commits = asyncio.Queue()
+    commit = rt._commit
+
+    async def track(sub, completed, items, *, observed=None):
+        ok = await commit(sub, completed, items, observed=observed)
+        if ok and sub.config.peer == PEER and (observed is None or observed == {52}):
+            commits.put_nowait((loop.time(), completed, observed, sub.cursor))
+        return ok
+
+    def cursor():
+        return rt.history.realtime_cursor("default", PEER, "subscription")
+
+    monkeypatch.setattr(rt, "_commit", track)
+    started = previous = loop.time()
+    try:
+        await rt.client.emit(photo(52), remember=False)
+        # The pushed ID is saved without crossing the hole. Only exhausted
+        # history windows can then advance this cursor. Bound each real
+        # transition, not the sum of several synchronous SQLite commits.
+        expected = [(52, {52}, 50)] + [(end, None, end) for end in window_ends]
+        for stage in expected:
+            at, end, observed, checkpoint = await asyncio.wait_for(commits.get(), timeout=2)
+            assert (end, observed, checkpoint) == stage
+            assert at - previous <= 2, (stage, at - previous)
+            previous = at
+        assert cursor() == window_ends[-1]
+    except (asyncio.TimeoutError, AssertionError):
+        sub = rt._peers.get(PEER)
+        print("repair targets:", window_ends, "elapsed:", loop.time() - started,
+              "windows:", [(q["min_id"], q["max_id"]) for q in rt.client.calls if q.get("reverse")],
+              "logs:", logs[-5:])
+        if sub is not None:
+            print("ready:", sub.ready, "cursor:", sub.cursor, "highest:", sub.highest_event,
+                  "buffered:", sorted(sub.pushes))
+        try:
+            print("durable cursor:", cursor(), "pending:", pending(rt.history))
+        except sqlite3.Error as exc:
+            print("ledger snapshot unavailable:", exc)
+        raise
 
 
 def test_deleted_highest_push_repairs_once_then_stops(tmp_path, monkeypatch):
@@ -34,7 +78,8 @@ def test_deleted_highest_push_repairs_once_then_stops(tmp_path, monkeypatch):
 def test_newer_push_in_flight_requires_its_own_covered_window(tmp_path, monkeypatch):
     async def run(history):
         client = FakeTelegram([photo(50)])
-        rt = realtime.RealtimeMonitor(client, history, "default", log=lambda _: None)
+        logs = []
+        rt = realtime.RealtimeMonitor(client, history, "default", log=logs.append)
         monkeypatch.setattr(realtime, "_GAP_SETTLE_SECONDS", 0.01)
         rt.update([item()])
         try:
@@ -46,8 +91,7 @@ def test_newer_push_in_flight_requires_its_own_covered_window(tmp_path, monkeypa
                     await client.emit(photo(54), remember=False)
 
             client.before_window = during_range
-            await client.emit(photo(52), remember=False)
-            await wait_for(lambda: history.realtime_cursor("default", PEER, "subscription") == 54)
+            await _emit_and_wait_for_repair(rt, (52, 54), logs, monkeypatch)
             assert pending(history) == [52, 53, 54]
             assert [(q["min_id"], q["max_id"]) for q in client.calls if q.get("reverse")] == [
                 (50, 53), (52, 55),
@@ -93,7 +137,8 @@ def test_failed_repair_leaves_unproven_tail_uncommitted(tmp_path, monkeypatch):
 def test_late_push_inside_repair_enqueued_even_if_missing_from_history(tmp_path, monkeypatch):
     async def run(history):
         client = FakeTelegram([photo(50)])
-        rt = realtime.RealtimeMonitor(client, history, "default", log=lambda _: None)
+        logs = []
+        rt = realtime.RealtimeMonitor(client, history, "default", log=logs.append)
         monkeypatch.setattr(realtime, "_GAP_SETTLE_SECONDS", 0.01)
         rt.update([item()])
         try:
@@ -103,9 +148,11 @@ def test_late_push_inside_repair_enqueued_even_if_missing_from_history(tmp_path,
                 await client.emit(photo(51), remember=False)
 
             client.before_window = during_range
-            await client.emit(photo(52), remember=False)
-            await wait_for(lambda: history.realtime_cursor("default", PEER, "subscription") == 52)
+            await _emit_and_wait_for_repair(rt, (52,), logs, monkeypatch)
             assert pending(history) == [51, 52]
+            assert [(q["min_id"], q["max_id"]) for q in client.calls if q.get("reverse")] == [
+                (50, 53),
+            ]
         finally:
             await rt.close()
 

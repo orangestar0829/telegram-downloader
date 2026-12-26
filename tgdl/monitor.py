@@ -102,6 +102,8 @@ class MonitorUnreadableSummary:
             for retry, count in sorted(window.counts.items(), key=lambda entry: entry[0].misses):
                 if retry.delay_seconds is None:
                     details.append(f"连续{retry.misses}次 {count}项，已移出本账号自动队列")
+                elif retry.misses == 0:
+                    details.append(f"实时推送 {count}项，最早{retry.delay_seconds}秒后复查一次，条件不符按1小时重试")
                 else:
                     details.append(f"第{retry.misses}次 {count}项，{retry.delay_seconds // 3600}小时后可重试")
             lines.append(f"[监控·消息不可读取] {window.title}：{'；'.join(details)}")
@@ -212,6 +214,43 @@ def choose_monitor_download(
 
     return min(candidates, key=key)
 
+
+
+@dataclass
+class _NextMonitorFolder:
+    item: dict
+    job: PendingMedia
+    root: Path
+    generation: object
+    verified: object | None = None
+
+
+@dataclass(frozen=True)
+class MonitorFolderPreparation:
+    previous: object | None
+    next: _NextMonitorFolder | None
+
+
+class MonitorFolderLookahead:
+    """One candidate from an already-read scheduled row, never a permit."""
+
+    def __init__(self):
+        self._next: _NextMonitorFolder | None = None
+
+    def prepare(self, item, job, root, generation, channel_jobs, active):
+        previous, self._next = self._next, None
+        root = Path(root)
+        verified = (previous.verified if previous and previous.root == root and previous.job == job
+                    and previous.item == item and previous.generation is generation else None)
+        jobs = next((jobs for row, jobs in channel_jobs if row is item), ())
+        following = next((candidate for candidate in jobs
+                          if candidate.peer_id == job.peer_id and candidate.message_id != job.message_id
+                          and (candidate.peer_id, candidate.message_id) not in active), None)
+        if following is not None:
+            self._next = _NextMonitorFolder(dict(item), following, root, generation)
+        if verified is not None or self._next is not None:
+            return MonitorFolderPreparation(verified, self._next)
+        return None
 
 
 def configure_monitor_mode(row: dict, old: dict | None, mode: str, dialogs) -> None:

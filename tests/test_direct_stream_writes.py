@@ -123,6 +123,9 @@ def test_blocked_ordinary_telethon_write_isolated_and_drained_on_cancel(
 
 @pytest.mark.parametrize("short_cdn", [False, True], ids=["complete", "old-prefix-would-mask-truncation"])
 def test_telethon_late_cdn_redirect_discards_original_prefix(tmp_path, monkeypatch, short_cdn):
+    # This regression targets the ordinary StreamWriter implementation, not
+    # the new size-based selection of the upstream range downloader.
+    monkeypatch.setattr(downloader, "chunkable_document", lambda *_: None)
     # Simulate a redirect after the first full GetFile reply. The CDN starts
     # at zero and sends an unrelated prefix in this test to make it visible.
     header = b"A" * (128 * 1024)
@@ -170,6 +173,50 @@ def test_telethon_late_cdn_redirect_discards_original_prefix(tmp_path, monkeypat
                 assert paced == [len(header), len(header), len(tail)]
 
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("monitored", [False, True], ids=["fixed", "monitor"])
+def test_eligible_small_document_handles_cdn_redirect_via_native_fallback(tmp_path, monkeypatch, monitored):
+    block = chunked.REQUEST_BYTES
+    data = b"A" * block + b"real tail"
+    calls = []
+    monkeypatch.setattr(telethon_downloads.AES, "decrypt_ige", lambda data, key, iv: data)
+
+    class Redirected(OfflineClient):
+        async def _get_cdn_client(self, redirect):
+            return self
+
+        async def _call(self, sender, request, *args, **kwargs):
+            assert request.limit == block
+            calls.append((type(request), request.offset))
+            if isinstance(request, functions.upload.GetCdnFileRequest):
+                return types.upload.CdnFile(data[request.offset:request.offset + request.limit])
+            assert isinstance(request, functions.upload.GetFileRequest)
+            if request.offset:
+                return types.upload.FileCdnRedirect(self.session.dc_id, b"cdn", b"k"*32, b"v"*32, [])
+            return types.upload.File(types.storage.FileUnknown(), 0, b"Z" * block)
+
+    async def run():
+        client = Redirected(data)
+        msg = tl_message(message(len(data)).media)
+        client.session.set_dc(msg.media.document.dc_id, "192.0.2.1", 443)
+        logs, events = [], []
+        with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
+            result = await download(
+                client, msg, tmp_path / "video", monitored=monitored, chunk_concurrency=2,
+                history=history, peer_id=PEER, on_saved=logs.append,
+                on_progress=lambda *event: events.append(event),
+            )
+            assert result.read_bytes() == data and history.contains(PEER, 12)
+            assert len(logs) == 1 and "下载完成" in logs[0]
+        assert [(kind, offset) for kind, offset in calls if kind is functions.upload.GetCdnFileRequest] == [
+            (functions.upload.GetCdnFileRequest, 0), (functions.upload.GetCdnFileRequest, block),
+        ]
+        assert sum(kind is functions.upload.GetFileRequest and offset == block for kind, offset in calls) == 2
+        assert any(event[4] == "普通下载回退" and event[2] == 0 for event in events)
+        assert not list((tmp_path / "video").rglob("data.mp4"))
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("variant", ["remote", "cached", "stripped"])
@@ -231,6 +278,7 @@ def test_ordinary_telethon_chunk_fallback_writes_offloop(tmp_path, monkeypatch, 
 
 
 def test_monitored_staging_wait_is_not_network_idle_or_paced_until_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(downloader, "chunkable_document", lambda *_: None)
     idle_seconds = 0.1
     monkeypatch.setattr(media_idle, "MEDIA_IDLE_SECONDS", idle_seconds)
     step = 128 * 1024

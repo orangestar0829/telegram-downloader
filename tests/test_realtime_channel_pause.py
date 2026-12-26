@@ -9,7 +9,7 @@ from telethon.tl.types import Message
 
 from tests.test_download_integrity import message
 from tests.test_realtime_lifecycle import (
-    ACCOUNT, PEER, TARGET, OfflineTelegram, eventually, make_app, payload, post, stop_monitor,
+    ACCOUNT, PEER, TARGET, OfflineTelegram, eventually, fresh_admission, make_app, payload, post, stop_monitor,
 )
 from tgdl import gui
 from tgdl.history import DownloadHistory
@@ -81,8 +81,9 @@ def test_channel_controls_during_realtime_video(tmp_path, monkeypatch, action):
             try:
                 await eventually(lambda: PEER in app._realtime_ready)
                 client.server[2] = video(2)
-                await client.push(2)
-                await asyncio.wait_for(half_written.wait(), 3)
+                with fresh_admission(monkeypatch, app._realtime_ready, 2, enabled=action != "pause_pending"):
+                    await client.push(2)
+                    await asyncio.wait_for(half_written.wait(), 3)
                 if action == "pause_pending":
                     assert await asyncio.to_thread(first_enqueue.wait, 3)
                     assert ledger.realtime_cursor(ACCOUNT, PEER, "pause-test") == 1

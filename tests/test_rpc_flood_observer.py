@@ -1,6 +1,7 @@
 """Record original RPC errors without changing the Telethon future result."""
 import asyncio
 
+from telethon.sessions import MemorySession
 from telethon.errors import FloodPremiumWaitError, FloodWaitError, RpcCallFailError, TimedOutError
 from telethon.tl.functions.upload import GetFileRequest
 from tgdl.client import DiagnosticTelegramClient
@@ -19,14 +20,13 @@ class FakeSender:
 def test_flood_types_are_counted_separately(capsys):
     async def run():
         # Skip live credentials/network; inspect the sender-future hook only.
-        client = object.__new__(DiagnosticTelegramClient)
-        client._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
-        client._tgdl_rpc_counts = {}
+        client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
         sender = FakeSender()
         client._tgdl_observe_sender(sender)
         req = object.__new__(GetFileRequest)
-        for kind, duration in ((FloodWaitError, 4), (FloodPremiumWaitError, 10)):
-            future = sender.send(req)
+        # Both requests are already in flight when the first wait arrives.
+        pending = [sender.send(req), sender.send(req)]
+        for future, (kind, duration) in zip(pending, ((FloodWaitError, 4), (FloodPremiumWaitError, 10))):
             future.set_exception(kind(request=req, capture=duration))
             await asyncio.sleep(0)
             assert isinstance(future.exception(), kind)
@@ -45,9 +45,7 @@ def test_flood_types_are_counted_separately(capsys):
 
 def test_ordinary_getfile_result_and_other_requests_not_counted():
     async def run():
-        client = object.__new__(DiagnosticTelegramClient)
-        client._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
-        client._tgdl_rpc_counts = {}
+        client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
         sender = FakeSender()
         client._tgdl_observe_sender(sender)
         future = sender.send(object())
@@ -64,9 +62,7 @@ def test_ordinary_getfile_result_and_other_requests_not_counted():
 
 def test_rpc_failures_identify_real_class_and_count_each_response(capsys):
     async def run():
-        client = object.__new__(DiagnosticTelegramClient)
-        client._tgdl_flood_counts = {"FLOOD_WAIT": [0, 0], "FLOOD_PREMIUM_WAIT": [0, 0]}
-        client._tgdl_rpc_counts = {}
+        client = DiagnosticTelegramClient(MemorySession(), 1, "offline")
         sender = FakeSender()
         client._tgdl_observe_sender(sender)
         request = object.__new__(GetFileRequest)

@@ -307,3 +307,46 @@ def test_continuous_overlapping_waits_are_one_incident_even_past_sixty_seconds()
     for _ in range(60):
         d.wait(after=12, seconds=14)
     assert d.policy._limits() == (2048, 3, 4)
+
+
+def test_member_capacity_downgrade_never_erases_existing_automatic_pressure():
+    d = Driver(2048)
+    cap = [32]
+    d.policy.set_flow_ceiling(3,32,native_capacity=lambda:cap[0])
+    d.pair()
+    assert d.policy.effective_chunks==31 and d.policy.effective_workers==2
+    assert d.effective==1536
+    cap[0]=16
+    d.policy.set_flow_ceiling(3,32,native_capacity=lambda:cap[0])
+    assert d.policy.effective_chunks==16
+    d.work(HEALTHY_SECONDS)
+    # Restoring a lower ordinary ceiling cannot erase a still-unproven
+    # higher member recovery step.
+    assert d.policy._auto_chunks==31
+    cap[0]=32
+    d.policy.set_flow_ceiling(3,32,native_capacity=lambda:cap[0])
+    assert d.policy.effective_chunks==31
+
+
+def test_subscription_change_does_not_restart_existing_governor_health_clock():
+    d = Driver(2048)
+    cap=[32]
+    d.policy.set_flow_ceiling(3,32,native_capacity=lambda:cap[0])
+    d.pair()
+    assert d.effective==1536 and d.policy.effective_workers==2
+    d.work(HEALTHY_SECONDS-60)
+    cap[0]=16
+    d.policy.set_flow_ceiling(3,32,native_capacity=lambda:cap[0])
+    d.work(59)
+    assert d.effective==1536 and d.policy.effective_workers==2
+    d.work(1)
+    assert d.effective==1920 and d.policy.effective_workers==3
+
+
+def test_ordinary_auto_governor_reaches_full_ceiling_after_original_health_interval():
+    d=Driver()
+    d.policy.set_flow_ceiling(2,32,native_capacity=lambda:16)
+    d.pair()
+    assert d.policy.effective_chunks==15 and d.policy._auto_chunks==15
+    d.work(HEALTHY_SECONDS)
+    assert d.policy.effective_chunks==16 and d.policy._auto_chunks is None

@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 
 from tgdl.disk_probe import read_ssd
+from tgdl.errors import TGDLInputError
 from tgdl.temp_cleanup import (
     UnsafeStagingRoot, check_private_cache, is_link_or_reparse_point, staging_orphan_bytes,
     staging_root_includes_legacy, temporary_root,
@@ -29,6 +30,14 @@ _VOLUME_RETRY_DELAYS = (0.05, 0.2)
 
 class CacheFileTooLarge(ValueError):
     """An individual file cannot ever fit within the staging allowance."""
+
+
+class CacheBusy(TGDLInputError):
+    """A best-effort caller cannot wait ahead of existing media transfers."""
+
+
+class CacheProbeBusy(CacheBusy):
+    """Capacity has not yet been measured; this is not an out-of-space result."""
 
 
 class CacheVolumeUnknown(OSError):
@@ -70,7 +79,7 @@ class _CacheBudget:
     def _measure(directory, roots, owned):
         return shutil.disk_usage(directory).free, _CacheBudget._orphan_bytes(roots, owned)
 
-    async def acquire(self, directory: Path, size: int) -> None:
+    async def acquire(self, directory: Path, size: int, *, wait: bool = True) -> None:
         """Reserve against the already canonical staging root, in FIFO order."""
         if size > self.capacity:
             raise CacheFileTooLarge(
@@ -82,6 +91,8 @@ class _CacheBudget:
         # must not exhaust the app quota for the private cache directory.
         scan_root = temporary_root(directory)
         async with self._condition:
+            if not wait and self._waiters:
+                raise CacheProbeBusy("SSD 缓存正在排队，请稍后重新确认下载。")
             if scan_root not in self._scan_roots:
                 self._scan_roots.add(scan_root)
                 self._revision += 1
@@ -103,6 +114,8 @@ class _CacheBudget:
                     # New staging roots or released leases can change the orphan
                     # total mid-scan; never grant capacity from a stale exclusion.
                     if revision != self._revision:
+                        if not wait:
+                            raise CacheProbeBusy("SSD 缓存占用发生变化，请稍后重新确认下载。")
                         continue
                     if (
                         self._waiters[0] is ticket
@@ -116,6 +129,8 @@ class _CacheBudget:
                         if announced:
                             print(f"[SSD缓存] 空间已释放，开始下载 {size / GIB:.2f} GiB 文件")
                         return
+                    if not wait:
+                        raise CacheBusy("SSD 缓存空间不足，已暂停，请稍后重新确认下载。")
                     if not announced:
                         print(
                             f"[SSD缓存] 等待缓存空间（最大{self.capacity // GIB} GiB，"
@@ -218,11 +233,11 @@ async def _read_staging_identity(directory: Path) -> tuple[Path, str]:
 
 
 @asynccontextmanager
-async def staging_reservation(directory: Path, size: int):
+async def staging_reservation(directory: Path, size: int, *, wait=True):
     directory = Path(os.path.abspath(directory))
     canonical, key = await _read_staging_identity(directory)
     budget = _budgets.setdefault(key, _CacheBudget())
-    await budget.acquire(canonical, size)
+    await budget.acquire(canonical, size, wait=wait)
     lease = _Reservation(budget, directory, canonical, key)
     try:
         yield lease
@@ -232,10 +247,10 @@ async def staging_reservation(directory: Path, size: int):
 
 
 @asynccontextmanager
-async def optional_staging_reservation(directory: Path | None, size: int):
+async def optional_staging_reservation(directory: Path | None, size: int, *, wait=True):
     """No-op for legacy downloads without SSD staging."""
     if directory is None:
         yield None
     else:
-        async with staging_reservation(directory, size) as budget:
+        async with staging_reservation(directory, size, wait=wait) as budget:
             yield budget

@@ -21,7 +21,6 @@ _ACCOUNT_FIELDS = (
     ("temp_download_dir", "临时缓存目录"),
     ("media_concurrency", "同时下载文件数（1～8）"),
     ("media_retries", "文件重试次数（0～5）"),
-    ("chunk_concurrency", "单文件分块数（1～8）"),
     ("media_speed_kib", "下载限速 KiB/s（0=不限）"),
 )
 
@@ -70,6 +69,8 @@ class AccountWindow:
             entry.grid(row=row, column=column + 1, sticky="we", padx=5, pady=4)
             if key in ("media_speed_kib", "temp_download_dir"):
                 self._tdln_incompatible_entries.append(entry)
+        ttk.Label(settings_frame, text="原生请求窗口：自动（每DC 4起步）\n普通/未知16，已核实会员32", style="Muted.TLabel").grid(
+            row=4, column=2, columnspan=2, sticky="w", padx=5, pady=4)
         self.save_settings_btn = ttk.Button(
             settings_frame, text="保存该账号设置", command=self._save_settings
         )
@@ -310,7 +311,7 @@ class AccountWindow:
                     raise ValueError("SOCKS5 端口超出范围")
             for name, low, high in (
                 ("media_concurrency", 1, 8), ("media_retries", 0, 5),
-                ("chunk_concurrency", 1, 8), ("media_speed_kib", 0, 1048576),
+                ("media_speed_kib", 0, 1048576),
             ):
                 value = int(values[name])
                 if not low <= value <= high:
@@ -321,6 +322,8 @@ class AccountWindow:
             )
             if edits:
                 update_env(edits, path, partial=True)
+                if invalidate := getattr(self.app, "_invalidate_monitor_transport", None):
+                    invalidate(account_id, edits)
         except (ValueError, OSError) as exc:
             self.app.messagebox.showwarning("账号设置无效", str(exc), parent=self.win)
             return False
