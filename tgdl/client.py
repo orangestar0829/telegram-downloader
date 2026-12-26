@@ -187,7 +187,8 @@ class DiagnosticTelegramClient(TelegramClient):
         task = asyncio.current_task()
         if task is self._tgdl_monitor_connect_task:
             raise _MonitorConnectionUnverified
-        self._tgdl_media_cdn.closed = False
+        # Before connecting: the official endpoints arrive within connect().
+        self._tgdl_media_cdn.closed = self._tgdl_media_assist.closed = False
         if task is self._tgdl_normal_connect_task:
             return await super().connect()
         async with self._tgdl_monitor_connect_lock:

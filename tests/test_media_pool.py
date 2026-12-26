@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon import errors, functions, types
+from telethon import TelegramClient, errors, functions, types
 
 from tests.test_media_assist import PackedWire, config, endpoints, make_message, opened, warm
 from tests.test_media_transport import eventually, request
@@ -447,6 +447,42 @@ def test_only_a_failed_extra_connection_delays_the_next_one(monkeypatch):
                 await env.client._call(primary, request(1))
                 routes = env.manager._pools[1].routes
                 assert routes.retirements == [0, 0, 1, 0, 0, 0, 0, 0] and routes.retry_after == 116
+        finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
+def test_extra_connections_return_once_the_same_client_connects_again(monkeypatch):
+    async def run():
+        env = Env(monkeypatch, rtt=.002)
+        primary = env.client._sender
+        await env.wire.config_reply()
+
+        async def connect(self):
+            # Like the pinned client, which asks for the config in connect().
+            env.wire.attach(primary, primary_wire, aux=False)
+            await env.wire.config_reply()
+        monkeypatch.setattr(TelegramClient, "connect", connect)
+        primary_wire = primary._connection
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                await pooled(env, 2)
+                extras = env.extras()
+                await env.client._tgdl_close_media()
+                assert not env.manager.members and not any(s.is_connected() for s in extras)
+                # A transfer still running after the close opens no other one,
+                # even if the official endpoints arrive once more meanwhile.
+                await env.client(functions.help.GetConfigRequest())
+                warm(env.client)
+                assert (await env.client._call(primary, request(1))).bytes == b"x" * B
+                assert env.wire.aux_connects == 2 and not env.manager.members
+                await env.client.disconnect()
+                assert not primary.is_connected()
+                await env.client.connect()
+                routes = await pooled(env, 2)
+                assert env.wire.aux_connects == 4 and len(routes.routes) == 3
+                assert not any(s in routes.routes for s in extras)
+                assert not any(routes.retirements) and env.settled()
         finally:
             await env.wire.close()
     asyncio.run(run())

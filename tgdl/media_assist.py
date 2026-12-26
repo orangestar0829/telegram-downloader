@@ -243,7 +243,7 @@ class MediaAssist:
         self._config_request: asyncio.Task | None = None
         self._config_due = -math.inf
         self._endpoints = {}
-        self.closed = False
+        self.closed = False  # Until the account connects again.
         self._pools: dict[int, _Pool] = {}
         self._former: dict[int, _Pool] = {}
         self.members: list[_Auxiliary] = []  # Every extra connection not yet closed.
