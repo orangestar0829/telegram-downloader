@@ -86,6 +86,7 @@ from tgdl.history import DownloadHistory, PendingMedia
 from tgdl.paths import data_dir
 from tgdl.slots import SlotCoordinator
 from tgdl.progress import (
+    NATIVE_TAIL_MIN_BYTES, NativeTailObservation,
     TDLN_DOWNLOADING, TDLN_WAITING, ProgressCallback, TransferProgress,
     format_transfer_rate, format_transfer_size,
 )
@@ -1626,6 +1627,8 @@ async def _download_one(
             # staging/admission awaits. The live raw gate can still shrink.
             if native_engine:
                 ranges_cap = client._tgdl_transport.native_capacity()
+            if native_engine and type(expected_size) is int and expected_size >= NATIVE_TAIL_MIN_BYTES:
+                transfer.native_tail = NativeTailObservation(expected_size)
             native_scope = (
                 media_transport_scope(
                     client, before_send=begin_manual_chunk if manual_link else begin_transport,
@@ -1640,6 +1643,7 @@ async def _download_one(
                     remaining=lambda: max(0, transfer.total - transfer.done
                                           - client._tgdl_transport.request_capacity() * REQUEST_BYTES),
                     summary=True,
+                    native_tail=transfer.native_tail,
                     diagnostic_label=(f"｜频道ID={peer_id} 消息ID={message.id}" if peer_id is not None else ""),
                 ) if native_engine else nullcontext()
             )
@@ -1679,6 +1683,7 @@ async def _download_one(
                 def reset_monitored_progress() -> None:
                     nonlocal last_monitored_bytes
                     last_monitored_bytes = None
+                    transfer.reset_native_tail("stream_restart")
 
                 def chunk_bytes(amount: int) -> None:
                     bar.update(amount)
@@ -1785,6 +1790,7 @@ async def _download_one(
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
                         # Preserve ordinary fallback for bounded stalls and
                         # leave CDN redirect handling to native Telethon.
+                        transfer.reset_native_tail("chunk_fallback")
                         transfer.emit("普通下载回退", done=0, force=True)
                         reason = "CDN 重定向" if isinstance(exc, ChunkDownloadRedirect) else "请求停顿"
                         print(f"[监控分块] {base} {reason}：{exc}；回退普通下载")
@@ -1808,6 +1814,7 @@ async def _download_one(
                         )
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
                         chunk_timings.clear()
+                        transfer.reset_native_tail("chunk_fallback")
                         transfer.emit("普通下载回退", done=0, force=True)
                         reason = "CDN 重定向" if isinstance(exc, ChunkDownloadRedirect) else "超时/失败"
                         print(f"[分块] {base} {reason}: {exc}; 自动退回普通下载")

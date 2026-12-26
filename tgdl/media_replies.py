@@ -21,6 +21,7 @@ from telethon.tl.core import RpcResult
 from telethon.tl.tlobject import TLRequest
 from telethon.tl.types import MsgsAck
 
+from tgdl.media_observability import lost_reply_suffix
 from tgdl.monitor_rpc import media_requests
 
 LOST_REPLY_SECONDS = 30.0
@@ -489,7 +490,11 @@ class ReplyWatch:
             return False
         for gate in {permit.gate for permit in lost}:
             gate.replies_lost([permit for permit in lost if permit.gate is gate])
-        print(f"[网络诊断] {len(lost)} 个媒体请求超过 {self.timeout:g} 秒没有收到响应，重建该连接并重发未完成的请求")
+        try:
+            print(f"[网络诊断] {len(lost)} 个媒体请求超过 {self.timeout:g} 秒没有收到响应，重建该连接并重发未完成的请求"
+                  + lost_reply_suffix(sender, lost, blocked_orphans=blocked_orphans))
+        except Exception:
+            pass  # A read-only diagnostic cannot veto an already-decided restart.
         self._restarted = lost[0].gate._clock()
         # Repeated losses restart less and less often, as every restart also
         # interrupts the healthy requests of the same connection.
