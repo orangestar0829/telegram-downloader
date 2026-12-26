@@ -103,27 +103,119 @@ def test_grows_to_eight_and_returns_to_the_original_connection_when_idle(tmp_pat
 
 def test_dropped_connection_loses_no_block_and_disturbs_nobody_else(tmp_path, monkeypatch):
     async def run():
-        env = Env(monkeypatch, 96 * 1024 * 1024 + 7, rtt=.01)
+        dial_times = []
+
+        async def observe_dial(sender, connection):
+            # The actual synthetic connection is about to be opened by Env.
+            routes = env.manager._pools[1].routes
+            dial_times.append((env.gate._clock(), routes.retry_after))
+
+        env = Env(monkeypatch, 96 * 1024 * 1024 + 7, rtt=.01, connect=observe_dial)
         await env.wire.config_reply()
+        lost = 0
+        lost_offsets = set()
+        primary_bytes_at_first_drop = None
+        primary_bytes_at_cooling = None
+        held = None
+        schedule = env.wire.schedule
+
+        def unanswered(sender):
+            # An accepted Future may not have reached the Packer yet.
+            # Require the exact GetFile state actually present on this wire.
+            result = []
+            for msg_id, state in sender._pending_state.items():
+                permit = sender._tgdl_native_media_futures.get(state.future)
+                request = media_assist.unwrap_rpc(state.request)
+                if (permit is not None and permit.gate is env.gate and permit.sender is sender
+                        and permit.packed and permit.raw is state.future
+                        and not state.future.done() and (sender, msg_id) in env.wire.active
+                        and isinstance(request, functions.upload.GetFileRequest)):
+                    result.append((request.offset, state.future))
+            return result
+
+        def hold_first_ready_reply(sender, state, raw, aux):
+            nonlocal held
+            if held is not None and sender is held[0] and state.future is held[1]:
+                return
+            # Let the actual trial succeed and the provider mark the link
+            # ready. Withhold just one subsequent real reply until this link
+            # is dropped, so its terminal outcome cannot be a late success.
+            if (held is None and aux and sender in env.extras()
+                    and (raw.offset, state.future) in unanswered(sender)):
+                held = (sender, state.future, raw.offset)
+                return
+            schedule(sender, state, raw, aux)
+
+        def retired_route_is_cooling():
+            pool = env.manager._pools.get(1)
+            return (lost >= 1 and not env.extras() and pool is not None
+                    and any(pool.routes.retirements[1:])
+                    and pool.routes.retry_after > env.gate._clock())
+
+        async def wait_and_drop():
+            while not task.done() and not retired_route_is_cooling():
+                for sender in env.extras():
+                    pending = unanswered(sender)
+                    if lost == 0 and (held is None or sender is not held[0]
+                                      or (held[2], held[1]) not in pending):
+                        continue
+                    if pending:
+                        assert all(offset not in env.wire.served for offset, _ in pending)
+                        primary_bytes = env.wire.verified_primary_bytes
+                        # No await between observing outstanding native
+                        # states and injecting the real receive-loop loss.
+                        env.wire.drop(sender)
+                        return sender, pending, primary_bytes
+                await asyncio.sleep(0)
+            return None
+
+        env.wire.schedule = hold_first_ready_reply
         task = env.download(tmp_path)
         try:
-            lost = 0
             for _ in range(3):
-                await eventually(lambda: any(s._tgdl_native_media_futures for s in env.extras()) or task.done())
-                if task.done():
+                fault = await asyncio.wait_for(wait_and_drop(), 3)
+                if fault is None:
+                    # An actual retirement deliberately delays adding new
+                    # routes, often for 16s. Continue the existing transfer
+                    # below, rather than demanding another dial within 3s.
+                    # If a full window of unsatisfied blocks remains with
+                    # no extra links, prove that the primary makes progress.
+                    missing = (len(env.data) + B - 1) // B - len(set(env.wire.served))
+                    if (not task.done() and retired_route_is_cooling()
+                            and not env.manager.members and missing >= MAX_REQUESTS):
+                        primary_bytes_at_cooling = env.wire.verified_primary_bytes
                     break
-                victim = next(s for s in env.extras() if s._tgdl_native_media_futures)
-                env.wire.drop(victim)
+                victim, pending, primary_bytes = fault
+                if lost == 0:
+                    primary_bytes_at_first_drop = primary_bytes
                 lost += 1
                 await eventually(lambda: all(a.sender is not victim for a in env.manager.members))
                 assert not victim.is_connected() and not victim._tgdl_native_media_futures
-            assert lost >= 1
+                assert not any(sender is victim for sender, _ in env.wire.active)
+                for offset, raw in pending:
+                    assert raw.done()
+                    if raw.cancelled() or raw.exception() is not None:
+                        lost_offsets.add(offset)
+                if lost == 1:
+                    assert held[2] in lost_offsets and held[1].done()
+                    assert held[1].cancelled() or held[1].exception() is not None
+                    env.wire.schedule = schedule  # Only the first verified loss needed a held reply.
+            assert lost >= 1 and lost_offsets
             assert env.same(await asyncio.wait_for(task, 30))
             assert sorted(env.wire.served) == list(range(0, len(env.data), B))
+            assert all(env.wire.served.count(offset) == 1 for offset in lost_offsets)
+            assert primary_bytes_at_first_drop is not None
+            assert env.wire.verified_primary_bytes > primary_bytes_at_first_drop
+            if primary_bytes_at_cooling is not None:
+                assert env.wire.verified_primary_bytes > primary_bytes_at_cooling
+            assert len(dial_times) == env.wire.aux_connects and dial_times
+            assert all(when >= retry_after for when, retry_after in dial_times)
+            assert env.client._sender.is_connected()
             assert env.client._sender not in env.wire.closed_links and env.settled()
             assert env.gate._windows[1].last_failure is None  # The original link did nothing wrong.
             assert env.manager._pools[1].routes.retirements[1] >= 1
         finally:
+            env.wire.schedule = schedule
             await env.wire.close()
     asyncio.run(run())
 
