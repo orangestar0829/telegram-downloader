@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, closing
 from types import SimpleNamespace
 
 import pytest
+from tests.stage_progress import Stage as _MediaStage
 from telethon import TelegramClient, errors, functions, types
 from telethon.crypto import AuthKey
 from telethon.network import MTProtoSender
@@ -280,48 +281,6 @@ async def worker(root, history, monkeypatch, client, owner, *, slots=None, rows=
             if receipt.done() and not receipt.cancelled():
                 receipt.exception()  # Even failed test setup must not leak fake wire errors.
         assert not client.list_event_handlers() and not client._tgdl_reconnect_callbacks
-
-
-class _MediaStage:
-    """Timestamp the actual first completion, including off-loop disk work."""
-
-    def __init__(self, label):
-        self.label = label
-        self.loop = asyncio.get_running_loop()
-        self.done = asyncio.Event()
-        self.when = None
-        self.lock = threading.Lock()
-
-    def reached(self):
-        now = time.monotonic()
-        with self.lock:
-            if self.when is not None:
-                return
-            self.when = now
-        self.loop.call_soon_threadsafe(self.done.set)
-
-    async def after(self, previous):
-        with self.lock:
-            observed = self.when
-        if observed is None:
-            # A late observer must not accidentally give a stage another
-            # four seconds. Preserve the deadline from its real predecessor.
-            remaining = max(0, 4 - (time.monotonic() - previous))
-            try:
-                await asyncio.wait_for(self.done.wait(), remaining)
-            except asyncio.TimeoutError:
-                # A worker may have completed before its loop callback ran.
-                # Use the physical timestamp, not the order of timer callbacks.
-                pass
-            with self.lock:
-                observed = self.when
-            if observed is None:
-                pytest.fail(f"No progress in media stage: {self.label}")
-        # An Event can become ready after synchronous work has blocked the
-        # loop longer than wait_for's deadline. Check physical completion too.
-        elapsed = observed - previous
-        assert 0 <= elapsed <= 4, f"Media stage {self.label} took {elapsed:.3f}s"
-        return observed
 
 
 class _RecoveryMediaProgress:
@@ -1007,6 +966,7 @@ def test_only_recovery_task_can_send_its_control_rpcs_before_identity_verificati
 def test_ordinary_secondary_scan_survives_failure_of_an_unsent_request(fake_wire, tmp_path, monkeypatch):
     async def run(history):
         client = OfflineAccount(SECONDARY)
+        progress = _RecoveryMediaProgress(monkeypatch, client, history)
         scheduled = dict(LIVE, mode="scheduled", peer_id=PEER + 76, target="@scheduled_offline",
                          minutes=5, batch_size=10, direction="newest")
         inside_scan = asyncio.Event()
@@ -1039,8 +999,8 @@ def test_ordinary_secondary_scan_survives_failure_of_an_unsent_request(fake_wire
             await eventually(lambda: PEER in control.ready)
             assert not control.task.done() and not control.runtime.stop_event.is_set()
             assert control.runtime.monitoring and control.runtime.client is client
-            await client.push(5)
-            await eventually(lambda: history.contains(PEER, 5))
+            await progress.push(5)
+            await progress.wait_saved(5)
             assert client.transport.downloads == [5] and len(client.connect_calls) == 1
 
     with closing(DownloadHistory(fake_wire)) as history:
