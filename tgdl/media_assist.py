@@ -23,7 +23,7 @@ from telethon.network.mtprotosender import MTProtoSender
 from telethon.tl.alltlobjects import LAYER
 
 from tgdl.async_cleanup import join_cleanup
-from tgdl.media_routes import SenderPoolPolicy, supplied_sender_gate
+from tgdl.media_routes import MAX_ROUTES, SenderPoolPolicy, supplied_sender_gate
 from tgdl.media_transport import (
     MediaAuthorizationCapacityUnavailable, MediaAuthorizationUnavailable, actual_media_dc, install_native_sender,
 )
@@ -592,6 +592,7 @@ class MediaAssist:
         self._former[pool.dc] = pool
         pool.primary_loop.remove_done_callback(pool.on_primary_end)
         self.owner._tgdl_transport.clear_route_policy(pool.routes)
+        self._notice_lost(pool)  # Before closing the healthy ones, which is not their failure.
         for a in self._of(pool):
             self._close(a, reason)
 
@@ -608,9 +609,7 @@ class MediaAssist:
         pool.last_used = now
         self._drop_unverified()
         members = self._of(pool)
-        for a in members:
-            if not a.retiring and a.setup is None and not a.sender.is_connected():
-                self._lost(a)
+        self._notice_lost(pool)
         if members and self._config_ending():
             self._renew_config()
         # A dial or trial can have started before the wait arrived. Keep
@@ -636,6 +635,8 @@ class MediaAssist:
     def _expand(self, pool: _Pool, scope, now: float) -> None:
         if any(not a.ready or a.retiring for a in self._of(pool)):
             return  # One change at a time, each judged by its own replies.
+        if sum(a.pool.dc == pool.dc for a in self.members) >= MAX_ROUTES - 1:
+            return  # Those of an earlier generation count until they are really closed.
         if (not pool.routes.can_expand(demand=True, blocked=self.owner._tgdl_media_waits.has_any_wait(), now=now)
                 or not self.owner._tgdl_transport.wants_route(pool.dc, scope)
                 or (pool.dc, pool.authorization.key_id) in self._refused):
@@ -867,6 +868,11 @@ class MediaAssist:
                 a.drain_timer.cancel()
             a.drain_timer = asyncio.get_running_loop().call_later(
                 TIMEOUT_DRAIN_SECONDS, self._close, a, "媒体连接因多次超时被移除")
+
+    def _notice_lost(self, pool: _Pool) -> None:
+        for a in self._of(pool):
+            if not a.retiring and a.setup is None and not a.sender.is_connected():
+                self._lost(a)
 
     def _lost(self, a: _Auxiliary) -> None:
         if not a.ready:

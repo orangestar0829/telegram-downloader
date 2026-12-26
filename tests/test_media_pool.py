@@ -488,6 +488,122 @@ def test_extra_connections_return_once_the_same_client_connects_again(monkeypatc
     asyncio.run(run())
 
 
+def test_extra_connection_lost_just_before_the_original_one_still_counts(monkeypatch):
+    async def run():
+        env = Env(monkeypatch, rtt=.002)
+        env.gate._clock = lambda: 100.0
+        primary = env.client._sender
+        await env.wire.config_reply()
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                routes = await pooled(env, 2)
+                dropped = env.extras()[-1]
+                env.wire.drop(dropped)
+                await eventually(lambda: not dropped.is_connected())
+                # No request came by to notice it before the original one ends.
+                assert not any(routes.retirements)
+                primary._send_loop_handle.cancel()
+                await eventually(lambda: not env.manager.members)
+                env.wire.attach(primary, primary._connection, aux=False)
+                await env.wire.config_reply()
+                for _ in range(3):
+                    warm(env.client)
+                    await env.client._call(primary, request(1))
+                routes = env.manager._pools[1].routes
+                assert routes.retirements == [0, 0, 1, 0, 0, 0, 0, 0] and routes.retry_after == 116
+                assert env.wire.aux_connects == 2
+        finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
+def closing_slowly(senders, release):
+    """Closing these sockets takes until `release`."""
+    for sender in senders:
+        def slow(close):
+            async def disconnect():
+                await release.wait()
+                await close()
+            return disconnect
+        sender._connection.disconnect = slow(sender._connection.disconnect)
+
+
+@pytest.mark.parametrize("extra", [6, 7])
+def test_connections_still_closing_count_towards_the_eight(monkeypatch, extra):
+    async def run():
+        env = Env(monkeypatch, rtt=.002)
+        primary = env.client._sender
+        await env.wire.config_reply()
+        release = asyncio.Event()
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                await pooled(env, extra)
+                closing_slowly(env.extras(), release)
+                primary._send_loop_handle.cancel()
+                await eventually(lambda: all(a.close_task for a in env.manager.members))
+                env.wire.attach(primary, primary._connection, aux=False)
+                await env.wire.config_reply()
+                for _ in range(6):
+                    # The original connection goes on alone meanwhile.
+                    warm(env.client)
+                    assert (await env.client._call(primary, request(1))).bytes == b"x" * B
+                assert len(env.manager.members) == 7 and len(env.extras()) == 7 - extra
+                release.set()
+                await eventually(lambda: len(env.manager.members) == 7 - extra)
+                warm(env.client)
+                await env.client._call(primary, request(1))
+                await eventually(lambda: env.wire.aux_connects == 8)
+        finally:
+            release.set()
+            await env.wire.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("moment", ["closing", "closing after a loss", "closed"])
+def test_connect_during_a_disconnect_opens_no_extra_connection(monkeypatch, moment):
+    async def run():
+        env = Env(monkeypatch, rtt=.002)
+        primary = env.client._sender
+        await env.wire.config_reply()
+        ignored = []
+
+        async def connect(self):
+            ignored.append(primary.is_connected())  # Then the pinned client returns at once.
+        monkeypatch.setattr(TelegramClient, "connect", connect)
+        release = asyncio.Event()
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                await pooled(env, 2)
+                closing_slowly(env.extras(), release)
+                if moment == "closing after a loss":
+                    await primary.disconnect()
+                if moment == "closed":
+                    # The extra ones are gone, the original one is about to go.
+                    release.set()
+                    await env.client._tgdl_close_media()
+                    stopping = None
+                else:
+                    stopping = asyncio.ensure_future(env.client.disconnect())
+                    await eventually(lambda: env.manager.closed and all(a.close_task for a in env.manager.members))
+                await env.client.connect()
+                assert ignored == [moment != "closing after a loss"]
+                assert env.manager.closed and env.client._tgdl_media_cdn.closed
+                if ignored[0]:
+                    await env.client(functions.help.GetConfigRequest())
+                    warm(env.client)
+                    assert (await env.client._call(primary, request(1))).bytes == b"x" * B
+                release.set()
+                await asyncio.wait_for(stopping or env.client.disconnect(), 5)
+                assert env.wire.aux_connects == 2 and not env.manager.members
+                assert not primary.is_connected()
+                await env.client.connect()  # A real new connection allows them again.
+                assert not env.manager.closed and not env.client._tgdl_media_cdn.closed
+        finally:
+            release.set()
+            await env.wire.close()
+    asyncio.run(run())
+
+
 def test_limit_follows_the_usable_connections(monkeypatch):
     async def run():
         env = Env(monkeypatch, rtt=.002)

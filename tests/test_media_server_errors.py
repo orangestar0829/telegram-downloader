@@ -6,8 +6,9 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
-from telethon import errors
+from telethon import errors, functions, types
 from telethon.client import users
+from telethon.network.mtprotosender import MTProtoSender
 
 from tests.test_media_flood_resume import Server, content, message
 from tests.test_parallel_native_cleanup import B, flow, offline
@@ -15,7 +16,7 @@ from tgdl import chunked, downloader, monitor_flow
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.media_cdn import CdnUnavailable
 from tgdl.media_idle import MediaIdleTimeout
-from tgdl.monitor_rpc import MediaFetchTimeout, MediaTransferFailure, exhausted_block
+from tgdl.monitor_rpc import MediaFetchTimeout, MediaTransferFailure, exhausted_block, mark_exhausted_block
 
 ROUND = 6  # Requests in one Telethon call: the first one and five retries.
 BLOCKS = 49
@@ -122,16 +123,94 @@ def test_lasting_server_errors_end_without_an_ordinary_fallback(tmp_path, monkey
     asyncio.run(run())
 
 
-def test_only_an_exhausted_server_request_is_repeated_in_place():
+@pytest.mark.parametrize("lasting", [False, True])
+@pytest.mark.parametrize("failed_before", [1, ROUND + 1])
+def test_lane_taking_over_after_a_downgrade_keeps_the_count(tmp_path, monkeypatch, failed_before, lasting):
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        quick_retries(monkeypatch, True)
+        paid = True
+        membership = client._tgdl_transport._membership
+        monkeypatch.setattr(membership, "premium", lambda: paid)
+        monkeypatch.setattr(membership, "capacity_snapshot", lambda: (paid, (1, 1), (1, int(not paid))))
+        data = content(320 * B)
+        block = 250  # The first one of lane 25, which a downgrade to 16 lanes stops.
+        asked = Counter()
+
+        def answer(_, raw):
+            nonlocal paid
+            number = raw.offset // B
+            asked[number] += 1
+            if number == block:
+                paid = paid and asked[number] < failed_before
+                if lasting or asked[number] <= 2 * ROUND:
+                    return errors.RpcCallFailError(raw)
+        Server(client, data, answer)
+        saving = downloader._download_one(
+            client, message(len(data)), tmp_path, "test", skip_existing=False,
+            stats=downloader.DownloadStats(), monitor_flow=flow(64), chunk_concurrency=8)
+        with contextlib.redirect_stdout(io.StringIO()):
+            if lasting:
+                with pytest.raises(MediaTransferFailure):
+                    await asyncio.wait_for(saving, 20)
+            else:
+                assert (await asyncio.wait_for(saving, 20)).read_bytes() == data
+        assert not paid
+        assert asked.pop(block) == ((chunked.CHUNK_RETRIES + 1) * ROUND if lasting else 2 * ROUND + 1)
+        assert set(asked.values()) == {1}
+    asyncio.run(run())
+
+
+@MODES
+@pytest.mark.parametrize("failing_request", [functions.help.GetConfigRequest, functions.auth.ExportAuthorizationRequest])
+def test_failed_preparation_of_another_dc_is_not_a_failed_block(tmp_path, monkeypatch, monitored, failing_request):
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        delays = quick_retries(monkeypatch, monitored)
+        monkeypatch.setattr(DiagnosticTelegramClient, "_config", None)
+        asked = Counter()
+
+        def send(request, ordered=False):
+            future = asyncio.get_running_loop().create_future()
+            asked[type(request)] += 1
+            if isinstance(request, failing_request):
+                future.set_exception(errors.RpcCallFailError(request))
+            else:
+                assert isinstance(request, functions.help.GetConfigRequest)
+                future.set_result(SimpleNamespace(dc_options=[types.DcOption(4, "192.0.2.4", 443)]))
+            return future
+
+        async def connect(sender, connection):
+            sender._user_connected = True
+        monkeypatch.setattr(MTProtoSender, "connect", connect)
+        client._sender.send = send
+        client._sender._tgdl_observed = False
+        client._tgdl_observe_sender(client._sender)
+        media = message(B)
+        media.media.document.dc_id = 4
+        part = tmp_path / "part"
+        with contextlib.redirect_stdout(io.StringIO()), pytest.raises(ValueError) as raised:
+            if monitored:
+                await monitor_flow.monitor_download_document(client, media.media.document, part, flow(1))
+            else:
+                await chunked.download_chunked(client, media.media.document, part, parts=1)
+        assert type(raised.value) is ValueError and not exhausted_block(raised.value)
+        assert asked[failing_request] == ROUND and not delays
+    asyncio.run(run())
+
+
+def test_only_an_exhausted_file_request_is_repeated_in_place():
     exhausted = ValueError("Request was unsuccessful 6 time(s)")
 
     def attributed(kind):
         error = kind("offline")
         error.__cause__ = exhausted
         return error
-    assert exhausted_block(exhausted)
+    assert not exhausted_block(exhausted)  # Any request ends like this, also one that carries no block.
     assert exhausted_block(attributed(MediaTransferFailure)) and exhausted_block(attributed(MediaFetchTimeout))
     # These have their own recovery, or are not about one request at all.
     for other in (attributed(CdnUnavailable), attributed(MediaIdleTimeout), MediaFetchTimeout("offline"),
                   MediaTransferFailure("offline"), ValueError("offline")):
         assert not exhausted_block(other)
+    mark_exhausted_block(exhausted)
+    assert exhausted_block(exhausted)

@@ -34,8 +34,6 @@ _CONTROL_TERMINAL = (errors.AuthKeyDuplicatedError, errors.AuthKeyInvalidError,
                      errors.AuthKeyUnregisteredError, errors.SessionRevokedError,
                      errors.SessionExpiredError, errors.UserDeactivatedError,
                      errors.UserDeactivatedBanError)
-_CONTROL_WAITS = (errors.FloodWaitError, errors.FloodPremiumWaitError,
-                  errors.FloodTestPhoneWaitError, errors.SlowModeWaitError)
 _MEDIA_IDS = (functions.upload.GetFileRequest.CONSTRUCTOR_ID,
               functions.upload.GetCdnFileRequest.CONSTRUCTOR_ID)
 
@@ -205,7 +203,7 @@ class ReplyWatch:
                 self._control_unavailable = True
             else:
                 self._control_terminal.add(credential)
-        elif isinstance(error, _CONTROL_WAITS):
+        elif isinstance(error, errors.FloodError) and isinstance(getattr(error, "seconds", None), int):
             now = time.monotonic()
             for old, due in tuple(self._control_waits.items()):
                 if due <= now:
@@ -216,9 +214,10 @@ class ReplyWatch:
                 self._control_waits[credential] = max(
                     self._control_waits.get(credential, -math.inf), now + max(1, error.seconds))
         elif (isinstance(error, (errors.UnauthorizedError, errors.AuthKeyNotFound))
-              or type(error) is errors.AuthKeyError):
-            # Nonterminal/unknown authorization is only uncertain. Known
-            # non-auth 406 subclasses keep their ordinary meanings.
+              or type(error) in (errors.AuthKeyError, errors.FloodError)):
+            # Nonterminal/unknown authorization is only uncertain, and so is
+            # a wait that does not say how long. Known non-auth 406 and other
+            # 420 subclasses keep their ordinary meanings.
             self._unknown_control(observed)
 
     def _observe_control_result(self, message) -> None:
