@@ -97,6 +97,8 @@ def success(path, *, mid, peer, state_dir, media_id=41):
 
 def test_one_child_handles_four_exact_messages_with_limit_two_and_partial_success(tmp_path, monkeypatch):
     client, items = jobs(tmp_path, 4)
+    items = [(media, msg, replace(flow, chunks=lambda: 16, tdln_chunks=lambda: 4))
+             for media, msg, flow in items]
     launched = []
 
     async def run(exe, args, env, **kw):
@@ -104,6 +106,7 @@ def test_one_child_handles_four_exact_messages_with_limit_two_and_partial_succes
             return True, [{"namespace": "default", "user_id": USER}]
         peer, paths = batch_paths(args)
         launched.append((paths.keys(), args[args.index("-l") + 1]))
+        assert args[args.index("-t")+1] == args[args.index("--pool")+1] == "4"
         assert peer == PEER and not "--group" in args and kw["allow_partial"]
         completed = [success(p, mid=i, peer=peer, state_dir=Path(env["TDLN_DATA_DIR"]))
                      for i, p in paths.items() if i != 2]

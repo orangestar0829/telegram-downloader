@@ -43,6 +43,46 @@ def test_theme_is_applied_once_and_scales_sizes(root):
     assert heights == {theme.control_height}
 
 
+def test_theme_first_call_from_child_uses_tk_root_without_display(monkeypatch):
+    tk = pytest.importorskip("tkinter")
+
+    class Widget:
+        _root = tk.Misc._root
+
+        def __init__(self, master=None):
+            self.master = master
+
+        def winfo_fpixels(self, _unit):
+            return 144
+
+    owner = Widget()
+    child = Widget(owner)
+    applied = []
+    monkeypatch.setattr(ui_theme, "_apply", lambda root, theme: applied.append((root, theme)))
+    theme = ui_theme.ensure_theme(child)
+    assert theme.root is owner
+    assert ui_theme.ensure_theme(owner) is theme
+    assert applied == [(owner, theme)]
+    assert not hasattr(child, "_tgdl_theme")
+
+
+def test_theme_cache_is_shared_by_child_frames_and_dialogs(root):
+    import tkinter as tk
+    from tkinter import ttk
+
+    theme = ui_theme.ensure_theme(root)
+    page = ttk.Frame(root)
+    dialog = tk.Toplevel(page)
+    content = ttk.Frame(dialog)
+    try:
+        for widget in (page, dialog, content):
+            assert ui_theme.ensure_theme(widget) is theme
+            assert ui_theme.theme_of(widget) is theme
+            assert theme.root is root
+    finally:
+        dialog.destroy()
+
+
 def test_scrolled_text_matches_the_stdlib_widget_api(root):
     ui_theme.ensure_theme(root)
     text = ui_theme.ScrolledText(root, height=3, wrap="word", state="disabled")

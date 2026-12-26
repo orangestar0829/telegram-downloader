@@ -44,13 +44,14 @@ class FakeClient:
         return stream
 
 def test_ranges():
-    for size in (1, REQUEST_BYTES - 1, REQUEST_BYTES + 1, 7 * REQUEST_BYTES + 11):
+    for size in (1, REQUEST_BYTES - 1, REQUEST_BYTES + 1, 7 * REQUEST_BYTES + 11, 9 * REQUEST_BYTES):
         for parts in (1, 2, 4, 8):
             chunks = byte_ranges(size, parts)
             assert chunks[0][0] == 0 and chunks[-1][1] == size
             assert all(a < b for a, b in chunks)
             assert all(end == nxt[0] for (_, end), nxt in zip(chunks, chunks[1:]))
             assert all(a % REQUEST_BYTES == 0 for a, _ in chunks)
+            assert len(chunks) == min(parts, (size + REQUEST_BYTES - 1) // REQUEST_BYTES)
 
 def test_exact_parallel_assembly(tmp_path):
     data = bytes(range(256)) * (REQUEST_BYTES // 256 * 5) + b"tail"
@@ -231,7 +232,129 @@ def test_worker_exception_propagates(tmp_path):
     assert all(stream.closed for stream in client.streams)
 
 def test_small_media_fallback():
-    assert chunkable_document(Document(1024), 4) is None
+    from types import SimpleNamespace
+    assert REQUEST_BYTES == 128*1024
+    for size in (None, 0, 1, 1024, REQUEST_BYTES - 1, REQUEST_BYTES):
+        assert chunkable_document(Document(size), 8) is None
+    for size in (REQUEST_BYTES + 1, 2*REQUEST_BYTES, 15*1024*1024):
+        doc = Document(size)
+        assert chunkable_document(doc, 8) is doc
+        assert chunkable_document(doc, 1) is None
+    photo = SimpleNamespace(file_reference=b"photo", sizes=[object()])
+    assert chunkable_document(photo, 8) is None
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+def test_native_small_file_uses_128_kib_chunks_and_correct_staging(tmp_path, monkeypatch, monitored):
+    from tgdl import cache_budget, downloader, monitor_flow
+    from types import SimpleNamespace
+    # Tiny final tail, formerly below the fixed 16 MiB threshold.
+    data = b"a" * REQUEST_BYTES + b"unaligned tail"
+    doc = Document(len(data))
+    client = FakeClient(data)
+    message = SimpleNamespace(id=11, media=SimpleNamespace(document=doc))
+    logs = []
+    stats = downloader.DownloadStats()
+    monkeypatch.setattr(downloader, "same_volume", AsyncMock(return_value=False))
+    monkeypatch.setattr(cache_budget.shutil, "disk_usage",
+                        lambda _: SimpleNamespace(free=40 * cache_budget.GIB))
+    flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(), lambda: 8) if monitored else None
+    target = asyncio.run(downloader._download_one(
+        client, message, tmp_path / "destination", "small", skip_existing=True,
+        stats=stats, chunk_concurrency=8, monitor_flow=flow,
+        temp_download_dir=tmp_path / "ssd", on_saved=logs.append,
+    ))
+    assert target.read_bytes() == data and stats.saved == 1
+    assert len(client.streams) == 2 and all(stream.closed for stream in client.streams)
+    assert ("监控动态分块" if monitored else "分块2路") in logs[0]
+    # Successful publication still uses the existing reuse path, not another transfer.
+    again = asyncio.run(downloader._download_one(
+        client, message, target.parent, "small", skip_existing=True,
+        stats=stats, chunk_concurrency=8, monitor_flow=flow,
+        temp_download_dir=tmp_path / "ssd", on_saved=logs.append,
+    ))
+    assert again is None and len(client.streams) == 2
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+@pytest.mark.parametrize("kind", ["non-tail-short", "non-tail-long", "eof-long"])
+def test_malformed_blocks_retry_same_aligned_offset(tmp_path, monkeypatch, monitored, kind):
+    from tgdl import monitor_flow
+    data = b"A" * REQUEST_BYTES + b"B" * REQUEST_BYTES + b"tail"
+    bad_offset = 2 * REQUEST_BYTES if kind == "eof-long" else 0
+    starts, requested, written = [], [], []
+    injected = False
+
+    class MalformedOnce(FakeClient):
+        def iter_download(self, document, *, offset, limit, chunk_size, request_size, file_size):
+            assert chunk_size == request_size == REQUEST_BYTES
+            starts.append(offset)
+            async def blocks():
+                nonlocal injected
+                for i in range(limit):
+                    position = offset + i * REQUEST_BYTES
+                    requested.append(position)
+                    block = data[position:position + REQUEST_BYTES]
+                    if position == bad_offset and not injected:
+                        injected = True
+                        yield block[:-1] if kind == "non-tail-short" else block + b"X"
+                    else:
+                        yield block
+            return blocks()
+
+    async def run():
+        client = MalformedOnce(data)
+        doc = Document(len(data))
+        output = tmp_path / "retry"
+        if monitored:
+            monkeypatch.setattr(monitor_flow, "CHUNK_RETRIES", 1)
+            flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(), lambda: 1)
+            await monitor_flow.monitor_download_document(client, doc, output, flow, on_bytes=written.append)
+        else:
+            await download_chunked(client, doc, output, parts=1, retries=1, on_bytes=written.append)
+        assert requested.count(bad_offset) == 2
+        assert bad_offset in starts[1:]
+        assert all(offset % REQUEST_BYTES == 0 for offset in starts)
+        assert written == [REQUEST_BYTES, REQUEST_BYTES, 4]
+        assert output.read_bytes() == data
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+def test_cdn_redirect_does_not_replace_concurrent_flood_wait(tmp_path, monitored):
+    from telethon.client.downloads import _CdnRedirect
+    from telethon.errors import FloodPremiumWaitError
+    from tgdl import monitor_flow
+
+    async def run():
+        ready = asyncio.Event()
+        offsets = set()
+        wait = FloodPremiumWaitError(request=None, capture=45)
+
+        class Client:
+            def iter_download(self, document, *, offset, **kwargs):
+                async def blocks():
+                    offsets.add(offset)
+                    if len(offsets) == 2:
+                        ready.set()
+                    await ready.wait()
+                    if offset == 0:
+                        raise _CdnRedirect()
+                    raise wait
+                    yield b""  # Make this an asynchronous iterator.
+                return blocks()
+
+        doc = Document(REQUEST_BYTES*2)
+        with pytest.raises(FloodPremiumWaitError) as raised:
+            if monitored:
+                flow = monitor_flow.MonitorFlow(monitor_flow.MonitorPause(), monitor_flow.SharedSpeedLimiter(), lambda: 2)
+                await monitor_flow.monitor_download_document(Client(), doc, tmp_path / "wait", flow)
+            else:
+                await download_chunked(Client(), doc, tmp_path / "wait", parts=2)
+        assert raised.value is wait
+
+    asyncio.run(run())
 
 
 def test_stalled_parallel_download_falls_back_to_regular(tmp_path, monkeypatch):

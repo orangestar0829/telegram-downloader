@@ -236,10 +236,12 @@ def test_long_media_flood_keeps_claim_in_account_cooldown(
     wait = 120
     monkeypatch.setattr(history_module, "time", SimpleNamespace(time=lambda: start))
     attempts = []
+    entered = asyncio.Event()
 
     async def fail(*_args, **kwargs):
         assert kwargs["monitor_flow"] is not None
         attempts.append(kwargs["account_id"])
+        entered.set()
         stop()  # only allow this transfer; its normal release path still runs
         raise error(request=None, capture=wait)
 
@@ -249,7 +251,16 @@ def test_long_media_flood_keeps_claim_in_account_cooldown(
         ledger.enqueue_media([ORDINARY_JOB])
 
         async def scenario():
-            await asyncio.wait_for(launch(), 2)
+            worker = launch()
+            try:
+                # The assertion is about the recorded 120-second deferral,
+                # not sharing two wall-clock seconds across startup and drain.
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(asyncio.shield(worker), 2)
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
 
         asyncio.run(scenario())
         assert attempts == [account_id], "a server wait must not become an ordinary short retry"

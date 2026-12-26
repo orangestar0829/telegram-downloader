@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from tgdl.log_format import LogLevel
 from tgdl.paths import data_dir
 
 DEFAULT_WIDTH = 1080
@@ -143,6 +144,27 @@ def load_window_geometry(screen_width: int, screen_height: int, scale: float = 1
         return f"{width}x{height}"
     x, y = area.left + (area.width - width) // 2, area.top + (area.height - height) // 2
     return f"{width}x{height}+{x}+{y}"
+
+
+def load_runtime_log_levels() -> tuple[LogLevel, LogLevel]:
+    """Global runtime preferences; a bad field must not discard the other one."""
+    levels = (_read_state() or {}).get("runtime_log_levels")
+    if not isinstance(levels, dict):
+        return LogLevel.INFO, LogLevel.DEBUG
+
+    def get(key: str, fallback: LogLevel) -> LogLevel:
+        name = levels.get(key)
+        return LogLevel.__members__.get(name, fallback) if isinstance(name, str) else fallback
+
+    return get("display", LogLevel.INFO), get("file", LogLevel.DEBUG)
+
+
+def save_runtime_log_levels(display: LogLevel, file: LogLevel) -> bool:
+    payload = _read_state()
+    if payload is None:
+        return False
+    payload["runtime_log_levels"] = {"display": display.name, "file": file.name}
+    return _write_state(payload, None)
 
 
 def load_sidebar_state() -> tuple[bool, int | None]:

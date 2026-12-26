@@ -52,6 +52,16 @@ for distribution in BUNDLED_WITH_METADATA:
 # Bundle the window icon so the GUI can load it at runtime.
 datas += [(os.path.join(_ROOT, "tgdl", "assets", "app.png"), os.path.join("tgdl", "assets"))]
 
+# Numeric package version for local Bot rule compatibility; no rule files
+# or account settings are collected. Untagged previews have no release version.
+label = os.environ.get("TGDL_PACKAGE_VERSION", "0.0.0-dev")
+numeric = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-.+)?", label)
+if numeric and label != "0.0.0-dev":
+    runtime_version = Path(_ROOT) / "build" / "tgdl-version.txt"
+    runtime_version.parent.mkdir(parents=True, exist_ok=True)
+    runtime_version.write_text(".".join(str(int(n)) for n in numeric.groups()[:3]), encoding="ascii")
+    datas += [(str(runtime_version), "tgdl")]
+
 block_cipher = None
 
 a = Analysis(
@@ -78,10 +88,8 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 # PyInstaller treats the Windows resource as code: never substitute a raw ref.
 exe_version = None
 if sys.platform == "win32":
-    label = os.environ.get("TGDL_PACKAGE_VERSION", "0.0.0-dev")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", label):
         raise ValueError("Invalid package version")
-    numeric = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-.+)?", label)
     parts = tuple(map(int, numeric.groups("0"))) if numeric else (0, 0, 0, 0)
     if max(parts) > 65535:
         raise ValueError("Numeric PE version component exceeds 65535")

@@ -150,7 +150,8 @@ def px(widget: tk.Misc | None, value: float) -> int:
 
 
 def ensure_theme(root: tk.Misc) -> Theme:
-    """Apply the theme to ``root`` once and return the cached :class:`Theme`."""
+    """Apply the theme once per Tk root, even when called with a child widget."""
+    root = root._root()  # ttk elements are shared by the Tk interpreter.
     theme = getattr(root, "_tgdl_theme", None)
     if theme is None:
         theme = Theme(root)

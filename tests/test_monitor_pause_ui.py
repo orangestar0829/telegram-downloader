@@ -67,3 +67,20 @@ def test_paused_job_does_not_count_against_active_concurrency(monkeypatch):
     assert "已暂停" not in app.progress_summary.value
 
 
+
+
+
+def test_cross_volume_saving_is_not_counted_as_network_download():
+    app = object.__new__(gui._App)
+    app.progress_queue = queue.Queue()
+    app._progress_entries = {}
+    app._monitor_progress_states = {}
+    app.progress_tree = Tree()
+    app.progress_summary = Variable()
+    app._update_download_progress("123:1:a", "A", 4096, 4096, "正在保存")
+    app._update_download_progress("123:2:b", "B", 512, 4096, "下载中")
+    app._drain_progress()
+    assert app.progress_tree.rows["123:1:a"][1].endswith("100%")
+    assert app.progress_tree.rows["123:1:a"][-1] == "正在保存"
+    assert app.progress_tree.rows["123:2:b"][-1] == "下载中"
+    assert "正在下载 1 个文件，正在保存 1 个" in app.progress_summary.value

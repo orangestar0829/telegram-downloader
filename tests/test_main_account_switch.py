@@ -330,9 +330,42 @@ def test_secondary_media_settings_change_only_b_env_and_not_a_live_workers(tmp_p
     b_file = app._account_registry.env_path(b.id)
     assert read_env_values(a_file)["media_concurrency"] == "2"
     assert read_env_values(b_file)["media_concurrency"] == "6"
-    assert read_env_values(b_file)["chunk_concurrency"] == "3"
+    assert read_env_values(b_file)["chunk_concurrency"] == "1"  # No native control can overwrite the legacy value.
     assert app._monitor_live_concurrency == 2
     assert app._applied_media_settings == (2, 2, 1, 0)
+
+
+def test_legacy_native_ranges_are_preserved_only_as_external_values(tmp_path):
+    from tgdl.config import load_settings, read_env_values, update_env
+    from tgdl.accounts_gui import _ACCOUNT_FIELDS
+
+    app, b = _make_app(tmp_path)
+    accounts = app._account_registry
+    specs = {"default": (2, 2, 1024, 1), b.id: (3, 4, 2048, 2)}
+    assert "chunk_concurrency" not in {key for key, _ in _ACCOUNT_FIELDS}
+    for account, (files, old_chunks, rate, extra) in specs.items():
+        path = accounts.env_path(account)
+        update_env({"media_concurrency": str(files), "chunk_concurrency": str(old_chunks),
+                    "media_speed_kib": str(rate), "realtime_extra_slots": str(extra),
+                    "tdln_enabled": "0", "tdln_namespace": "legacy-" + account}, path, partial=True)
+    app._applied_media_settings = (2, 2, 2, 1024)
+    app._monitor_live_concurrency = 2
+    app.realtime_extra_slots_var = Var()
+    app._switch_main_account(b.id)  # Ensure even the default view reloads.
+    for account, (files, old_chunks, rate, extra) in specs.items():
+        path = accounts.env_path(account)
+        before = read_env_values(path)
+        app._switch_main_account(account)
+        app.media_retries_var.set("1")
+        app._apply_media_settings()
+        after = read_env_values(path)
+        assert after["media_retries"] == "1"
+        for key in ("media_concurrency", "chunk_concurrency", "media_speed_kib",
+                    "realtime_extra_slots", "tdln_enabled", "tdln_namespace"):
+            assert after[key] == before[key]
+        configured = load_settings(env_path=path, session_path=tmp_path / account / "unused-session")
+        assert (configured.media_concurrency, configured.chunk_concurrency,
+                configured.media_speed_kib, configured.tdln_executable) == (files, old_chunks, rate, None)
 
 
 

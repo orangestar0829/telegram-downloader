@@ -217,3 +217,30 @@ def test_late_packet_and_eof_cannot_strand_receiver_on_full_queue(monkeypatch):
         await client.disconnect()
 
     asyncio.run(run())
+
+
+def test_sequential_media_transfers_reuse_idle_sender_until_expiry(monkeypatch):
+    """The next short file borrows from zero, not from an overlapping transfer."""
+    from telethon.client import telegrambaseclient as base
+    from unittest.mock import patch
+
+    async def run():
+        client, _, connections = _client(monkeypatch, "ok")
+        first = await client._borrow_exported_sender(4)
+        await client._return_exported_sender(first)
+        # Exercise the actual cleanup logic around the pinned idle threshold,
+        # without changing Telethon constants or opening a socket.
+        state, _ = client._borrowed_senders[4]
+        assert state._n == 0
+        with patch.object(base, "time", SimpleNamespace(time=lambda: state._zero_ts + 30)):
+            await client._clean_exported_senders()
+            assert first.is_connected()
+            assert await client._borrow_exported_sender(4) is first
+            await client._return_exported_sender(first)
+        assert len(connections) == 1
+        with patch.object(base, "time", SimpleNamespace(time=lambda: state._zero_ts + 61)):
+            await client._clean_exported_senders()
+            assert not first.is_connected()
+        await client.disconnect()
+
+    asyncio.run(run())

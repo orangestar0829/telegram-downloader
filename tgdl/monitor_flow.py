@@ -7,8 +7,6 @@ numeric settings; it never manipulates asyncio events from the Tk thread.
 from __future__ import annotations
 
 import asyncio
-import inspect
-import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -16,14 +14,42 @@ from pathlib import Path
 from collections.abc import Callable
 
 from tgdl.auto_throttle import MonitorAutoThrottle
+from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_reference import REFERENCE_ERRORS, DocumentReference
+from tgdl.media_transport import current_file_transport
+from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, exhausted_block, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
+    aligned_stream_limit, await_parallel_lanes, checked_block_size, close_chunk_stream,
 )
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 
-WINDOW_BYTES = 8 * REQUEST_BYTES
+# Keep the earlier 4 MiB maximum region (now 32 requests) so large files
+# do not create four times as many iterators or borrow/return cycles.
+WINDOW_BYTES = 4 * 1024 * 1024
+
+
+def _window_span(size: int, lanes: int = 8) -> int:
+    # Legacy/custom flow: distribute small files over the available lanes.
+    blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
+    return min(WINDOW_BYTES, max(1, blocks // lanes) * REQUEST_BYTES)
+
+
+def _balanced_regions(size: int, lanes: int) -> tuple[int, int]:
+    """Uniform whole blocks across enough complete waves of logical lanes.
+
+    A fixed 4MiB region can otherwise leave a final 2MiB range on just one
+    lane of a large file, serially fetching all sixteen 128KiB blocks at
+    high RTT. Plan lazily, within the same 4MiB bound; no huge region list.
+    """
+    blocks = (size + REQUEST_BYTES - 1) // REQUEST_BYTES
+    max_blocks = max(1, WINDOW_BYTES // REQUEST_BYTES)
+    needed = (blocks + max_blocks - 1) // max_blocks
+    waves = (needed + lanes - 1) // lanes
+    regions = min(blocks, max(1, waves) * lanes)
+    return divmod(blocks, regions)
 
 
 class MonitorPause:
@@ -36,6 +62,7 @@ class MonitorPause:
     def __init__(self) -> None:
         self._resume = asyncio.Event()
         self._resume.set()
+        self._requested = asyncio.Event()
         self._stopped = asyncio.Event()
         self._lanes = 0
         self._waiting = 0
@@ -74,11 +101,16 @@ class MonitorPause:
 
     def pause(self) -> None:
         self._resume.clear()
+        self._requested.set()
         self._sync()
 
     def resume(self) -> None:
         self._resume.set()
+        self._requested.clear()
         self._sync()
+
+    async def wait_requested(self) -> None:
+        await self._requested.wait()
 
     async def wait_suspended(self) -> None:
         await self._stopped.wait()
@@ -111,6 +143,7 @@ class SharedSpeedLimiter:
         self._previous_limit = self.bytes_per_second
         self._lock = asyncio.Lock()
         self.auto_throttle: MonitorAutoThrottle | None = None
+        self.download_windows = DownloadWindows()
 
     def bind_auto_throttle(self, *, log: Callable[[str], None]) -> MonitorAutoThrottle:
         """One ephemeral policy per account dispatcher, shared across its file lanes."""
@@ -158,6 +191,10 @@ class MonitorFlow:
     pause: MonitorPause
     limiter: SharedSpeedLimiter
     chunks: Callable[[], int]
+    tdln_chunks: Callable[[], int] | None = None
+
+    def external_chunks(self) -> int:
+        return self.tdln_chunks() if self.tdln_chunks is not None else self.chunks()
 
 
 async def monitor_download_document(
@@ -168,11 +205,13 @@ async def monitor_download_document(
     *,
     on_bytes: Callable[[int], None] | None = None,
     before_request: Callable[[], None] | None = None,
+    reference: DocumentReference | None = None,
 ) -> Path:
-    """Download a document with independently placed 4MiB windows.
+    """Download a document with independently placed windows of up to 4 MiB.
 
-    Eight lane tasks are available, but only the first configured number may
-    fetch. Each window is exclusively owned by one task; within the window
+    Native logical lanes allow bounded backpressure while the account's
+    actual request gate owns network admission. Custom flows keep their
+    configured lane cap. Each window is exclusively owned by one task; within
     we check pause/rate at each Telegram block. A reduced lane limit returns
     unfinished aligned ranges to a shared queue after the current block, so
     the remaining active lanes can finish them without discarding bytes.
@@ -185,26 +224,76 @@ async def monitor_download_document(
     output = Path(output)
     await run_staging_write(prepare_staging_file, output, size, path=output)
     writer = ChunkWriter(output, retries=CHUNK_RETRIES)
+    scope = current_file_transport(client)
+    shared_window = getattr(client, "_tgdl_transport", None) is not None and scope is not None
+    lanes = scope.lanes((size + REQUEST_BYTES - 1) // REQUEST_BYTES) if shared_window else 8
+    span = _window_span(size)
+    region_blocks, extra_regions = _balanced_regions(size, lanes) if shared_window else (0, 0)
+    region_index = 0
     next_window = 0
     returned_ranges: deque[tuple[int, int]] = deque()
     in_flight = 0
+    changed = asyncio.Event()
+    dc = getattr(document, "dc_id", None)
+
+    def limits():
+        policy = flow.limiter.auto_throttle
+        if shared_window:
+            # The shared network arbiter is the only native feedback window.
+            # A stricter existing monitor governor still bounds this file.
+            cap = scope.ceiling()
+            if policy is not None and policy.enabled:
+                cap = min(cap, policy.effective_chunks)
+            # Do not repartition a file on an upgrade. A downgrade returns
+            # unfinished suffixes under the new live account ceiling.
+            logical_cap = min(lanes, cap)
+            return logical_cap, None, logical_cap
+        cap = flow.chunks()
+        if policy is None or not policy.enabled or not isinstance(dc, int) or dc <= 0:
+            return cap, None, cap
+        window = flow.limiter.download_windows.get(client, dc, policy.generation)
+        return (window.effective(cap), window, cap) if window is not None else (cap, None, cap)
+
+    def notify():
+        nonlocal changed
+        changed.set()
+        changed = asyncio.Event()
 
     async def worker(lane: int) -> None:
-        nonlocal next_window, in_flight
+        nonlocal next_window, in_flight, region_index
+        resumed = False
         while True:
             if next_window >= size and not returned_ranges and not in_flight:
                 return
-            if (lane >= flow.chunks()
-                    or (next_window >= size and not returned_ranges)):
+            if next_window >= size and not returned_ranges:
+                # Only an owner can return a suffix or finish. No polling
+                # here: the final completed range should wake us immediately.
+                await changed.wait()
+                continue
+            if lane >= limits()[0]:
                 # A slower lane may still return an unfinished range when
                 # the limit drops. Do not let its replacement exit early.
-                await asyncio.sleep(0.1)
+                # Manual caps can also change from the GUI; no event belongs
+                # to that callback. Keep the pre-existing 100 ms upper bound
+                # for the next lane; starting, it wakes the ones after it.
+                if lane > limits()[0]:
+                    await changed.wait()
+                    resumed = True
+                    continue
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
+                resumed = True
                 continue
+            if resumed:
+                resumed = False
+                notify()
             owns_window = False
             flow.pause.register()
             try:
                 await flow.pause.checkpoint()
-                if lane >= flow.chunks():
+                if lane >= limits()[0]:
                     continue
                 if returned_ranges:
                     start, end = returned_ranges.popleft()
@@ -212,38 +301,50 @@ async def monitor_download_document(
                     start = next_window
                     if start >= size:
                         continue
-                    end = min(size, start + WINDOW_BYTES)
+                    if shared_window:
+                        count = region_blocks + int(region_index < extra_regions)
+                        end = min(size, start + count * REQUEST_BYTES)
+                        region_index += 1
+                    else:
+                        end = min(size, start + span)
                     next_window = end
                 in_flight += 1
                 owns_window = True
                 position = start
                 handed_off = False
-                for attempt in range(CHUNK_RETRIES + 1):
-                    if position >= end:
-                        break
+                attempt = 0
+                server_failures = 0  # In a row, at the current position.
+                while position < end:
                     stream = None
                     iterator = None
+                    used = None
+                    expired = None
 
                     async def next_block():
-                        nonlocal stream, iterator
+                        nonlocal stream, iterator, used
                         # wait_for may schedule a separate task. Check there,
                         # immediately before creating or advancing the stream.
                         if before_request is not None:
                             before_request()
                         if stream is None:
+                            used = getattr(document, "file_reference", None)
                             stream = client.iter_download(
                                 document, offset=position,
-                                limit=math.ceil((end - position) / REQUEST_BYTES),
+                                limit=aligned_stream_limit(position, end, REQUEST_BYTES),
                                 chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
                                 file_size=size,
                             )
                             iterator = aiter(stream)
-                        return await anext(iterator)
+                        try:
+                            return await anext(iterator)
+                        except MEDIA_WAIT_ERRORS as wait:
+                            observed_waits.observe_raised(wait)
+                            raise
 
                     try:
                         while position < end:
                             await flow.pause.checkpoint()
-                            if lane >= flow.chunks():
+                            if lane >= limits()[0]:
                                 returned_ranges.appendleft((position, end))
                                 handed_off = True
                                 break
@@ -251,56 +352,89 @@ async def monitor_download_document(
                                 # Only clock the next network block. Telethon can
                                 # receive a short server wait late in the block;
                                 # don't consume a chunk retry while honoring it.
-                                block = await MediaIdle(client, CHUNK_IDLE_TIMEOUT).run(next_block())
+                                idle = MediaIdle(client, CHUNK_IDLE_TIMEOUT)
+                                allowed, sample, ceiling = limits()
+                                # Probe upward only with available work and when
+                                # existing lanes are busy. Tiny serial windows
+                                # cannot establish a higher useful lane budget.
+                                saturated = in_flight >= allowed and (
+                                    next_window < size or bool(returned_ranges)
+                                )
+                                epoch = sample.epoch if sample is not None else 0
+                                started = time.monotonic()
+                                try:
+                                    block = await idle.run(next_block())
+                                except (MediaFetchTimeout, ConnectionError, TimeoutError):
+                                    active, current, _ = limits()
+                                    # DiagnosticTelegramClient wraps exhausted
+                                    # media RPC timeouts in MediaFetchTimeout.
+                                    # Observe it here; the same exception still
+                                    # reaches the retry policy below.
+                                    if (sample is not None and current is sample
+                                            and not idle.server_wait_until
+                                            and sample.stall(epoch, min(allowed, active), time.monotonic())):
+                                        notify()
+                                    raise
                             except StopAsyncIteration as exc:
                                 raise ChunkDownloadStalled(
                                     f"Monitor window {start}:{end} ended at {position}"
                                 ) from exc
-                            count = min(len(block), end - position)
-                            if count <= 0:
-                                raise ChunkDownloadStalled("Telegram returned empty monitor block")
+                            count = checked_block_size(block, end - position, REQUEST_BYTES)
+                            # Ignore server-directed sleeps. Measure only the
+                            # network await, never the writer or local pacing.
+                            finished = time.monotonic()
+                            _, current, current_ceiling = limits()
+                            if (sample is not None and saturated and current is sample
+                                    and not idle.server_wait_until and count == REQUEST_BYTES
+                                    and sample.success(epoch, min(ceiling, current_ceiling),
+                                                       finished - started, finished, count)):
+                                notify()
                             await writer.commit(position, memoryview(block)[:count])
                             position += count
+                            server_failures = 0
                             await flow.limiter.consume(count, pause=flow.pause)
                             if on_bytes:
                                 on_bytes(count)
                     except ChunkWriteError:
                         raise
+                    except REFERENCE_ERRORS as exc:
+                        if reference is None:
+                            raise
+                        expired = exc
                     except (TimeoutError, OSError, ChunkDownloadStalled, MediaIdleTimeout) as exc:
                         if attempt >= CHUNK_RETRIES:
                             raise ChunkDownloadStalled(
                                 f"Monitor window {start}:{end} stalled at {position}"
                             ) from exc
-                        await asyncio.sleep(min(2 ** attempt, 8))
+                        attempt += 1
+                        await asyncio.sleep(min(2 ** (attempt - 1), 8))
+                    except ValueError as exc:
+                        # Only this block failed: keep the file and repeat it.
+                        # A lasting failure reaches the file retry policy as
+                        # the same exception, not as an ordinary fallback.
+                        if not exhausted_block(exc) or server_failures >= CHUNK_RETRIES:
+                            raise
+                        server_failures += 1
+                        await asyncio.sleep(min(2 ** (server_failures - 1), 8))
                     finally:
-                        close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
-                        if close is not None:
-                            try:
-                                closing = close()
-                                if inspect.isawaitable(closing):
-                                    await closing
-                            except AttributeError as exc:
-                                # Telethon 1.46 may be canceled during initial
-                                # sender acquisition, before _sender exists.
-                                if exc.name != "_sender" or exc.obj is not stream:
-                                    raise
+                        await close_chunk_stream(stream)
                     if handed_off:
                         break
+                    if expired is not None:
+                        # Continue this window at the same position, without
+                        # spending a retry, once the reference is renewed.
+                        await reference.renew(used, expired)
                 if position != end and not handed_off:
                     raise ChunkDownloadStalled(f"Incomplete monitor window {position} != {end}")
             finally:
                 if owns_window:
                     in_flight -= 1
+                    notify()
                 flow.pause.unregister()
 
-    tasks = [asyncio.create_task(worker(i)) for i in range(8)]
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    with parallel_media_waits(client) as observed_waits:
+        tasks = [asyncio.create_task(worker(i)) for i in range(min(lanes, (size + REQUEST_BYTES - 1)//REQUEST_BYTES))]
+        await await_parallel_lanes(tasks, observed_waits)
     if (await run_staging_write(output.stat, path=output)).st_size != size:
         raise IOError("Monitor document file size mismatch")
     return output

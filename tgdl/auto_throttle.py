@@ -8,6 +8,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
+from tgdl.media_transport import MAX_DC_REQUESTS
+
 MIN_KIB = 300
 MAX_KIB = 1048576
 PAIR_SECONDS = 5 * 60
@@ -126,6 +128,7 @@ class MonitorAutoThrottle:
         self._enabled_since = -math.inf
         self._manual_kib = 0
         self._manual_workers = self._manual_chunks = 1
+        self._native_capacity: Callable[[], int] | None = None
         self._auto_workers: int | None = None
         self._auto_chunks: int | None = None
         self._auto_kib: int | None = None
@@ -158,7 +161,11 @@ class MonitorAutoThrottle:
 
     @property
     def effective_chunks(self) -> int:
-        return min(self._manual_chunks, self._auto_chunks or self._manual_chunks)
+        ceiling = self._chunk_ceiling()
+        return min(ceiling, self._auto_chunks or ceiling)
+
+    def _chunk_ceiling(self) -> int:
+        return min(self._manual_chunks, self._native_capacity()) if self._native_capacity is not None else self._manual_chunks
 
     def _limits(self) -> tuple[int, int, int]:
         return self.effective_kib, self.effective_workers, self.effective_chunks
@@ -168,12 +175,19 @@ class MonitorAutoThrottle:
         kib, workers, chunks = limits
         return f"{_rate_label(kib)} / {workers} 文件 / {chunks} 分块"
 
-    def set_flow_ceiling(self, workers: int, chunks: int) -> None:
+    def set_flow_ceiling(self, workers: int, chunks: int, *, native_capacity: Callable[[], int] | None = None) -> None:
         before = self._limits()
         self._manual_workers, self._manual_chunks = workers, chunks
+        self._native_capacity = native_capacity
         if self._enabled and before != self._limits():
             self._clear_health()
             self._transition("手动并发设置已调整", before)
+
+    def set_transport_ceiling(self, workers: int, legacy_chunks: int, client) -> None:
+        """Both monitor entry points use the same native/legacy policy."""
+        native = getattr(client, "_tgdl_transport", None)
+        self.set_flow_ceiling(workers, MAX_DC_REQUESTS if native is not None else legacy_chunks,
+                              native_capacity=native.request_capacity if native is not None else None)
 
     def _sync(self) -> None:
         self._limiter.bytes_per_second = self.effective_kib * 1024
@@ -297,8 +311,15 @@ class MonitorAutoThrottle:
             next_workers = self.effective_workers + 1
             self._auto_workers = next_workers if next_workers < self._manual_workers else None
         if self._auto_chunks is not None:
-            next_chunks = self.effective_chunks + 1
-            self._auto_chunks = next_chunks if next_chunks < self._manual_chunks else None
+            ceiling = self._chunk_ceiling()
+            if self._auto_chunks < ceiling:
+                next_chunks = self.effective_chunks + 1
+                # A genuine completed recovery interval may restore the
+                # current ceiling exactly as before. Merely dropping from
+                # 32 to 16 must not erase a previous cap above 16.
+                self._auto_chunks = next_chunks if next_chunks < ceiling else None
+            elif self._auto_chunks == ceiling or ceiling == self._manual_chunks:
+                self._auto_chunks = None
         if self._auto_kib is not None:
             candidate = self._auto_kib * 5 // 4
             if self._manual_kib:

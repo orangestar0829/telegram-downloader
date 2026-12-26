@@ -368,7 +368,7 @@ class TdlnBatches:
                 item.result.set_exception(exc)
             if not items:
                 return
-            workers = str(max(1, min(8, int(items[0].flow.chunks()))))
+            workers = str(max(1, min(8, int(getattr(items[0].flow, "external_chunks", items[0].flow.chunks)()))))
             args = ("--json", "-n", ns, "-t", workers, "--pool", workers,
                     "-l", str(min(len(items), _FILE_LIMIT)), "dl", "-f", str(manifest),
                     "-d", str(media.base_dir), "--template", "{{ .MessageID }}/" + media.payload.name,

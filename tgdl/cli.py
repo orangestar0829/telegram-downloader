@@ -40,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--limit", "-n", type=int, default=None, help="Max files to save")
     download.add_argument("--concurrency", type=int, default=None, help="Concurrent media files (1-8)")
     download.add_argument("--retries", type=int, default=None, help="Retries per media file (0-5)")
-    download.add_argument("--chunk-concurrency", type=int, default=None, help="Ranges per large file (1-8)")
+    download.add_argument("--chunk-concurrency", type=int, default=None, help="Deprecated native range count (1-8 accepted for compatibility; window is automatic)")
     download.add_argument("--since", help="Only media on/after this date, YYYY-MM-DD")
     download.add_argument("--until", help="Only media on/before this date, YYYY-MM-DD")
     download.add_argument(

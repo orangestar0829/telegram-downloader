@@ -217,7 +217,8 @@ class AccountRegistry:
         # tdln stores may be shared, and neither a download nor a backup is ours.
         _clear_account_files(session.parent, (
             session, *(session.with_name(session.name + suffix) for suffix in ("-wal", "-shm", "-journal")),
-            monitor, monitor.with_suffix(".tmp"), self.env_path(account_id),
+            monitor, monitor.with_suffix(".tmp"), self.env_path(account_id), session.parent / "miaomiao.json",
+            session.parent / "bot-state.json",
         ))
         if (_checked_directory(self.root) != root or _plain_entry(self.registry_file) != index
                 or self._secondary_accounts() != rows):

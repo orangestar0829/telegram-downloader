@@ -35,7 +35,7 @@ from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.account_context import current_account_id
 from tgdl.account_identity import account_identity
 from tgdl.account_view import monitor_enabled_label, progress_owner
-from tgdl.log_store import DailyLogStore
+from tgdl.log_store import DailyLogStore, redact
 
 from tgdl.browser import list_media, save_items
 from tgdl.channels import list_media_dialogs
@@ -63,18 +63,25 @@ from tgdl.history import DownloadHistory
 from tgdl.link_gui import LinkDownloadUI
 from tgdl.login_dialog import TelegramLoginDialog
 from tgdl.manual_action import ManualAction
-from tgdl.log_format import LogChunk, TimestampedLines
+from tgdl.manual_queue_ui import ManualQueueUI
+from tgdl.log_format import LogChunk, LogLevel, TimestampedLines, render_runtime, runtime_description
 from tgdl.monitor import (
     MONITOR_MODE_LABELS, REALTIME, SCHEDULED, MonitorDispatchSummary, MonitorUnreadableSummary,
-    MonitorEdit, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
+    MonitorEdit, MonitorFolderLookahead, ScheduledScanGate, choose_monitor_download, configure_monitor_mode,
     load_channels, normalize_channels,
 )
 
 from tgdl.paths import data_dir, monitor_migration_error
 from tgdl.progress import TDLN_DOWNLOADING, TDLN_WAITING, format_transfer_rate, format_transfer_size
-from tgdl.slots import SlotCoordinator, make_plan
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
-from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
+from tgdl.slots import SlotCoordinator, make_plan, ssd_publish_handoff_enabled
+from tgdl.realtime_runtime import (
+    ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
+    RACE_WAITING, claim_monitor_job, finish_monitor_miss, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
+)
+from tgdl.realtime_burst import (
+    RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
+)
 from tgdl.single_instance import AlreadyRunning, gui_instance_guard
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
@@ -83,8 +90,8 @@ from tgdl.temp_cleanup import inspect_cleanup
 from tgdl.telethon_diagnostics import install_telethon_diagnostics
 from tgdl import ui_theme
 from tgdl.window_state import (
-    load_sidebar_state, load_window_geometry, minimum_size, primary_client_area,
-    save_sidebar_state, save_window_geometry,
+    load_runtime_log_levels, load_sidebar_state, load_window_geometry, minimum_size, primary_client_area,
+    save_runtime_log_levels, save_sidebar_state, save_window_geometry,
 )
 
 from tgdl import downloader as _downloader
@@ -186,26 +193,74 @@ class AsyncLoop:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
+def _route_runtime(sink, formatter, owner, text, *, persist=None, minimum=LogLevel.DEBUG,
+                   fallback=LogLevel.INFO):
+    # Each logical line gets exactly one timestamp shared by UI and file. Never
+    # rewrite persisted text: existing parsers consume the original diagnostics.
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        level, display = runtime_description(line, fallback)
+        stamp = formatter.header(f"[账号:{account_identity.label(owner)}] ")
+        sink.put(LogChunk(owner, stamp + render_runtime(level, redact(display)) + "\n", level))
+        if persist is not None and level >= minimum:
+            persist(stamp + line + "\n")
+
+
 class _QueueWriter:
+    """Reassemble print() fragments independently for each stream, thread and account."""
     def __init__(self, sink: "queue.Queue[LogChunk]", formatter: TimestampedLines | None = None,
-                 persist: Callable[[str], None] | None = None) -> None:
+                 persist: Callable[[str], None] | None = None, *, minimum=lambda: LogLevel.DEBUG,
+                 fallback=LogLevel.INFO) -> None:
         self._sink = sink
         self._formatter = formatter or TimestampedLines()
         self._persist = persist
+        self._minimum = minimum
+        self._fallback = fallback
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._closed = False
+
+    def _emit(self, owner, line):
+        _route_runtime(self._sink, self._formatter, owner, line, persist=self._persist,
+                       minimum=self._minimum(), fallback=self._fallback)
 
     def write(self, text: str) -> int:
-        if text:
-            owner = current_account_id.get()
-            formatted = self._formatter.format(
-                text, prefix=f"[账号:{account_identity.label(owner)}] "
-            )
-            self._sink.put(LogChunk(owner, formatted))
-            if self._persist is not None:
-                self._persist(formatted)
+        if not text:
+            return 0
+        owner = current_account_id.get()
+        with self._lock:
+            if self._closed:
+                return len(text)
+            key = (threading.current_thread(), owner)
+            left = self._pending.pop(key, "")
+            for part in text.splitlines(keepends=True):
+                # Drop an overlong line as a whole instead of separating a secret
+                # from its key. A normal print() writes the newline separately.
+                if left is not None:
+                    left = left + part if len(left) + len(part) <= 64 * 1024 else None
+                if part.endswith(("\n", "\r")):
+                    self._emit(owner, self._finish(left))
+                    left = ""
+            if left != "":
+                self._pending[key] = left
         return len(text)
 
+    @staticmethod
+    def _finish(fragment):
+        return fragment if fragment is not None else "[日志] 单条诊断过长，已省略"
+
     def flush(self) -> None:
+        # Completed lines are already submitted. Arbitrary flushes do not end
+        # a record: exposing its tail separately can defeat secret redaction.
         pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for (_, owner), fragment in self._pending.items():
+                self._emit(owner, self._finish(fragment))
+            self._pending.clear()
 
 
 def run_gui() -> None:
@@ -230,7 +285,7 @@ def run_gui() -> None:
         messagebox.showinfo("已在运行", str(exc))
 
 
-class _App(LinkDownloadUI):
+class _App(LinkDownloadUI, ManualQueueUI):
     # Tk publishes path edits; the asyncio thread publishes authorized settings.
     # Only immutable snapshots are exchanged under this lock, never file/network I/O.
     _default_settings_lock = threading.Lock()
@@ -260,7 +315,7 @@ class _App(LinkDownloadUI):
         self._deleting_accounts: dict[str, _AccountDeletion] = {}
         self._account_cleanup_pending: set[str] = set()
         self._removed_account_ids: set[str] = set()
-        self._miaomiao_opening = self._miaomiao_dialog = self._miaomiao_dialog_account = None
+        self._bot_view = None
         self._login_dialog = None
         self._login_account_id = None
         self._default_login_future = None
@@ -271,6 +326,8 @@ class _App(LinkDownloadUI):
         self._default_status_text = "未登录"
         self._account_dialog_cache = {}
         self._account_dialog_fetches = set()
+        self._runtime_display_level, self._runtime_file_level = load_runtime_log_levels()
+        self._timestamp_formatter = TimestampedLines()
         self._log_store = DailyLogStore(data_dir() / "logs")
         self._run_log_records = deque(maxlen=5000)
         self._download_log_records = deque(maxlen=5000)
@@ -316,7 +373,6 @@ class _App(LinkDownloadUI):
         self.realtime_extra_slots_var = tk.StringVar(value=env["realtime_extra_slots"])
         self.media_concurrency_var = tk.StringVar(value=env["media_concurrency"])
         self.media_retries_var = tk.StringVar(value=env["media_retries"])
-        self.chunk_concurrency_var = tk.StringVar(value=env["chunk_concurrency"])
         self.media_speed_kib_var = tk.StringVar(value=env.get("media_speed_kib", "0"))
         self.monitor_auto_throttle_var = tk.BooleanVar(
             value=parse_monitor_auto_throttle(env.get("monitor_auto_throttle"))
@@ -403,12 +459,12 @@ class _App(LinkDownloadUI):
         # 3096) must never cause a live bandwidth change.
 
         self._stdout, self._stderr = sys.stdout, sys.stderr
-        self._timestamp_formatter = TimestampedLines()
         self._download_timestamp_formatter = TimestampedLines()
-        writer = _QueueWriter(self.log_queue, self._timestamp_formatter,
-                              persist=self._log_store.write)
-        sys.stdout = writer
-        sys.stderr = writer
+        def runtime_writer(fallback):
+            return _QueueWriter(self.log_queue, self._timestamp_formatter, self._log_store.write,
+                                minimum=lambda: self._runtime_file_level, fallback=fallback)
+        sys.stdout = runtime_writer(LogLevel.INFO)
+        sys.stderr = runtime_writer(LogLevel.ERROR)
         self._telethon_diag_uninstall = install_telethon_diagnostics(self._log)
         self._log("[网络诊断] 已启用 Telethon FloodWait、连接恢复和分块停顿诊断\n")
 
@@ -632,6 +688,7 @@ class _App(LinkDownloadUI):
                 ("高级解析", self._build_parse_tab),
             )
         ]
+        self._install_bot_page(nb)
         nb.select(pages[2][0])
 
         # Progress and both logs share one notebook; its tools sit on the tab row.
@@ -645,6 +702,7 @@ class _App(LinkDownloadUI):
         self._runtime_tab, self._downloads_tab = runtime_tab, downloads_tab
         self.log_tabs.add(runtime_tab, text="运行日志")
         self.log_tabs.add(downloads_tab, text="下载记录")
+        self._build_runtime_log_controls(runtime_tab)
         self.log = self.scrolledtext.ScrolledText(runtime_tab, height=10, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
         self.download_log = self.scrolledtext.ScrolledText(downloads_tab, height=10, wrap="word",
@@ -705,12 +763,23 @@ class _App(LinkDownloadUI):
             layout_pending = False
             if not self.main_split.winfo_exists():
                 return
+            expanded = False
             if automatic_split:
-                main_height = max(content.winfo_reqheight() for _page, content in pages)
-                main_height += max(0, nb.winfo_reqheight()
-                                   - max(page.winfo_reqheight() for page, _content in pages))
+                tabs = [nb.nametowidget(tab) for tab in nb.tabs()]
+                chrome = max(0, nb.winfo_reqheight() - max(tab.winfo_reqheight() for tab in tabs))
+                main_height = max(content.winfo_reqheight() for _page, content in pages) + chrome
+                bot = getattr(self, "_bot_page", None)
+                if bot is not None and nb.select() == str(bot):
+                    # While the Bot page shows its folder and file tables, it may
+                    # ask for more than the tabs' shared height, never less.
+                    wanted = bot.winfo_reqheight() + chrome
+                    expanded = wanted > main_height
+                    main_height = max(main_height, wanted)
                 self._fit_log_split(main_height, log_panel.winfo_reqheight())
-            self._reserve_log_space(progress_frame, toolbar)
+            if not expanded:
+                # An expanded Bot tab keeps only the ordinary log floor: its
+                # tables need the rows more than spare progress rows.
+                self._reserve_log_space(progress_frame, toolbar)
 
         def queue_split_layout(_event=None):
             nonlocal layout_pending
@@ -727,6 +796,8 @@ class _App(LinkDownloadUI):
         # explicitly dragged sash. A Configure event also handles first map.
         self.main_split.bind("<Configure>", queue_split_layout, add="+")
         self.main_split.bind("<ButtonPress-1>", preserve_user_split, add="+")
+        nb.bind("<<NotebookTabChanged>>", queue_split_layout, add="+")
+        self._queue_split_layout = queue_split_layout
         queue_split_layout()
 
         def fit_sidebar(_event=None):
@@ -922,6 +993,11 @@ class _App(LinkDownloadUI):
 
         def ensure_focused_control_visible(event):
             child = event.widget
+            # Tk also delivers FocusIn to ancestors along the focus path.
+            # Treating the whole content frame as the target scrolled it to
+            # the bottom even when the clicked control was already visible.
+            if child in (page, canvas, content) or str(self.root.tk.call("focus")) != str(child):
+                return
             y = 0
             while child is not content:
                 if child is page or not getattr(child, "master", None):
@@ -955,6 +1031,8 @@ class _App(LinkDownloadUI):
         controls = ttk.Frame(frame)
         controls.pack(side="bottom", fill="x", pady=(p(8), 0))
         self._build_progress_actions(controls)
+        ttk.Button(controls, text="下载待办…", command=self._open_manual_queue).pack(
+            side="left", padx=(p(6), 0))
         ttk.Label(controls, text="当前账号 · 选中监控文件后操作", style="Muted.TLabel").pack(
             side="left", padx=(p(12), 0))
         table = ttk.Frame(frame)
@@ -1464,6 +1542,7 @@ class _App(LinkDownloadUI):
             return
 
         win = self.tk.Toplevel(self.root)
+        win.withdraw()
         win.title("重试列表")
         win.transient(self.root)
         frame = self.ttk.Frame(win, padding=self._px(12))
@@ -1902,7 +1981,6 @@ class _App(LinkDownloadUI):
             raw = (
                 self.media_concurrency_var.get(),
                 self.media_retries_var.get(),
-                self.chunk_concurrency_var.get(),
                 self.media_speed_kib_var.get(),
             )
             settings = tuple(int(value.strip()) for value in raw)
@@ -1913,12 +1991,11 @@ class _App(LinkDownloadUI):
         except (ValueError, TypeError, AttributeError):
             self.messagebox.showwarning("下载设置", "请填写完整的整数参数，未应用任何更改")
             return
-        workers, retries, chunks, speed = settings
+        workers, retries, speed = settings
         auto_throttle = self.monitor_auto_throttle_var.get()
-        if not (1 <= workers <= 8 and 0 <= retries <= 5
-                and 1 <= chunks <= 8 and 0 <= speed <= 1048576):
+        if not (1 <= workers <= 8 and 0 <= retries <= 5 and 0 <= speed <= 1048576):
             self.messagebox.showwarning(
-                "下载设置", "并发/分块范围 1-8，失败重试范围 0-5，总限速范围 0-1048576 KiB/s"
+                "下载设置", "文件并发范围 1-8，失败重试范围 0-5，总限速范围 0-1048576 KiB/s"
             )
             return
         account_id = self._selected_view_account()
@@ -1934,8 +2011,11 @@ class _App(LinkDownloadUI):
             values = read_env_values(path) if path is not None else read_env_values()
             if tdln_controls_locked(values) and (speed != 0 or auto_throttle):
                 raise ValueError("当前账号已启用 tdln；修改总限速或自动降速前，请先关闭 tdln。")
-            proposed = dict(media_concurrency=workers, media_retries=retries,
-                            chunk_concurrency=chunks, media_speed_kib=speed)
+            # Existing external backend retains its old stored thread count.
+            # There is no longer a native user-editable range count.
+            chunks = int(values.get("chunk_concurrency", "1") or "1")
+            settings = (workers, retries, chunks, speed)
+            proposed = dict(media_concurrency=workers, media_retries=retries, media_speed_kib=speed)
             if extra_slots is not None:
                 proposed["realtime_extra_slots"] = extra_slots
             edits = {}
@@ -1963,7 +2043,7 @@ class _App(LinkDownloadUI):
         if account_id != DEFAULT_ACCOUNT:
             self._log_account(account_id, (
                 f"[下载设置] 已保存｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜限速{speed} KiB/s｜自动降速降流{auto_label}；监控运行中自动读取\n"
+                f"原生请求窗自动｜限速{speed} KiB/s｜自动降速降流{auto_label}；监控运行中自动读取\n"
             ))
             return
         self._applied_media_settings = settings
@@ -1973,7 +2053,7 @@ class _App(LinkDownloadUI):
         if previous != settings or previous_auto_throttle != auto_throttle:
             self._log(
                 f"[下载设置] 已应用｜文件并发{workers}｜重试{retries}｜"
-                f"分块并发{chunks}｜监控总限速{speed} KiB/s｜自动降速降流{auto_label}"
+                f"原生请求窗自动｜监控总限速{speed} KiB/s｜自动降速降流{auto_label}"
                 "（0=不限速；运行中的监控下载逐步生效）\n"
             )
 
@@ -2186,6 +2266,8 @@ class _App(LinkDownloadUI):
         active = {}
         active_jobs = {}
         active_slots = {}
+        saving_slots = {}
+        preview_ssd_handoff = ssd_publish_handoff_enabled()
         realtime_jobs: set[tuple[int, int]] = set()
         burst = RealtimeBurst()
         claims: dict[tuple[int, int], str | None] = {}
@@ -2213,6 +2295,7 @@ class _App(LinkDownloadUI):
         tdln_batches = TdlnBatches()
         tdln_turns = TdlnChannelTurns()
 
+        folder_lookahead = MonitorFolderLookahead()
         ready_dispatch = getattr(self, "_realtime_ready", None)
         self._monitor_worker_wake = (
             (asyncio.get_running_loop(), ready_dispatch.queued)
@@ -2229,9 +2312,8 @@ class _App(LinkDownloadUI):
                 await asyncio.sleep(delay)
 
         def release_slot(key):
-            slot = active_slots.pop(key, None)
-            if slot is not None:
-                slots.release(slot)
+            slots.release(active_slots.pop(key, None))
+            slots.release(saving_slots.pop(key, None))
 
         def resume_scheduled(key, slot, item):
             active_slots[key] = slot
@@ -2245,7 +2327,8 @@ class _App(LinkDownloadUI):
             self._monitor_progress_state(key[0], key[1], "恢复中")
             dispatch_log.add("resumed", item.get("name") or item["target"])
 
-        def launch(item, job, workers, *, realtime=False, borrow=False):
+        def launch(item, job, workers, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT,
+                   candidates=()):
             nonlocal last_realtime_peer
             key = (job.peer_id, job.message_id)
             if not realtime and comment_media.directly_reserved(item, job.peer_id, slots.reserved_peers()):
@@ -2255,12 +2338,15 @@ class _App(LinkDownloadUI):
                                  file_key=key, scheduled_monitor=not realtime, borrow=borrow,
                                  scheduled_comment="comment_parent" in item,
                                  realtime_item=item if realtime else None, tdln_session=tdln_session,
-                                 tdln_group=tdln_batches if tdln_session is not None else None)
+                                 tdln_group=tdln_batches if tdln_session is not None else None,
+                                 uncovered_only=realtime and turn is not RealtimeTurn.RACE)
             if slot is None:
                 return False
             token = None
             try:
-                token = history.try_claim("default", *key)
+                token = claim_monitor_job(
+                    history, ready_dispatch, "default", job, before_race=turn is RealtimeTurn.PROBE,
+                )
                 if token is None or self._monitor_download_stop.is_set():
                     return False
                 label = "评论下载" if "comment_parent" in item else ("实时下载" if realtime else "监控下载")
@@ -2269,10 +2355,31 @@ class _App(LinkDownloadUI):
                     pause=pause,
                     limiter=limiter,
                     chunks=lambda: governor.effective_chunks,
+                    tdln_chunks=lambda: getattr(self, "_monitor_live_chunks", None) or chunks,
                 )
                 settings = self.settings
+                prepared_folder = (folder_lookahead.prepare(
+                    item, job, settings.download_dir, self._monitor_download_stop, candidates, active,
+                ) if not realtime and tdln_session is None else None)
                 if settings.temp_download_dir is not None:
                     staged_jobs.add(key)
+
+                def handoff_publication(release_turn) -> bool:
+                    permit = active_slots.get(key)
+                    if (self._monitor_download_stop.is_set() or key in retiring or pause.requested
+                            or permit is None or not slots.handoff_scheduled_publication(
+                                permit, release_turn=release_turn,
+                            )):
+                        return False
+                    saving_slots[key] = active_slots.pop(key)
+                    target = active_target[key]
+                    occupied_seconds[target] = occupied_seconds.get(target, 0.0) + max(
+                        0.0, time.monotonic() - active_started[key]
+                    )
+                    suspended_accounted.add(key)
+                    if isinstance(ready_dispatch, RealtimeDispatch):
+                        ready_dispatch.queued.set()
+                    return True
 
                 async def transfer(job=job, flow=flow, target=item["target"],
                                    media_types=item.get("types", "photo,video"),
@@ -2280,6 +2387,7 @@ class _App(LinkDownloadUI):
                     cooldown = 0
                     server_wait = 0
                     unreadable_reply = False
+                    admission = None
                     retry_reason = None
                     pending_transfer = None
                     deferred = None
@@ -2309,7 +2417,15 @@ class _App(LinkDownloadUI):
                             )
                         if is_comment:
                             entity, message = await resolve_comment()
-                        elif realtime or alternate:
+                        elif realtime:
+                            admission = ClaimedPushAdmission.for_claim(
+                                ready_dispatch, history.path, "default", key, claim_token,
+                            )
+                            entity, message = await resolve_realtime_message(
+                                self.client, item, job, ready_dispatch, slots, "default",
+                                admission=admission,
+                            )
+                        elif alternate:
                             from tgdl.realtime import resolve_realtime_peer
                             entity = await resolve_realtime_peer(
                                 self.client, target, expected_peer_id=job.peer_id,
@@ -2325,16 +2441,17 @@ class _App(LinkDownloadUI):
                             ))
                             print("[监控] 监控目标与队列记录不符，跳过旧任务并重新识别频道")
                             return
-                        if not is_comment:
+                        if not is_comment and not realtime:
                             message = await self.client.get_messages(entity, ids=job.message_id)
                         if getattr(message, "date", None) is None:
                             unreadable_reply = True
                             return
                         if preview_policy.skips(message):
                             raise preview_policy.PreviewFiltered
-                        history.record_readable_message(
-                            "default", job.peer_id, job.message_id, token=claim_token,
-                        )
+                        if admission is None or not admission.used_retained:
+                            history.record_readable_message(
+                                "default", job.peer_id, job.message_id, token=claim_token,
+                            )
                         # A real message may have been edited since it was queued.
                         kind = (_downloader.classify_message(message)
                                 if isinstance(message, _downloader.Message)
@@ -2347,6 +2464,7 @@ class _App(LinkDownloadUI):
                         channel_folder = await monitor_download_folder(
                             transfer_settings.download_dir,
                             getattr(entity, "title", None) or job.title, entity,
+                            **({"preparation": prepared_folder} if prepared_folder is not None else {}),
                         )
                         leaf = "photos" if kind == "photo" else "videos"
                         folder = (await comment_download_folder(channel_folder, job.peer_id, leaf)
@@ -2364,10 +2482,13 @@ class _App(LinkDownloadUI):
                             peer_id=job.peer_id, account_id="default", claim_token=claim_token,
                             on_claim_committed=claim_committed,
                             **({"realtime_ticket": ticket} if ticket is not None else {}),
+                            **({"realtime_begin": admission} if admission and admission.push is not None else {}),
                             on_saved=lambda detail: self._log_download(f"[{label}] [{job.title}] {detail}"),
                             temp_download_dir=transfer_settings.temp_download_dir,
                             on_progress=self._update_download_progress,
                             monitor_flow=flow,
+                            **({"on_ssd_handoff": handoff_publication}
+                               if preview_ssd_handoff and not realtime and tdln_session is None else {}),
                             **({"refresh_message": refresh_comment,
                                 "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                             **({"scheduled_tdln_settings": transfer_settings, "tdln_batches": tdln_batches}
@@ -2388,6 +2509,8 @@ class _App(LinkDownloadUI):
                             cooldown = 300
                     except asyncio.CancelledError:
                         raise
+                    except RealtimeLookupInvalidated:
+                        return  # finally releases the claim without backoff.
                     except preview_policy.PreviewFiltered:
                         await finish_file_write(history.discard_filtered_claim, "default", job.peer_id, job.message_id, token=claim_token)
                     except DownloadLeaseLost:
@@ -2421,9 +2544,7 @@ class _App(LinkDownloadUI):
                             if result is not None and result.stopped:
                                 print(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「多频道监控」的「重试列表…」处理")
                         elif unreadable_reply:
-                            retry = history.finish_unreadable_claim(
-                                "default", job.peer_id, job.message_id, token=claim_token,
-                            )
+                            retry = finish_monitor_miss(history, "default", job, claim_token, admission)
                             if retry is not None:
                                 unreadable_log.add(job, retry)
                         else:
@@ -2432,6 +2553,8 @@ class _App(LinkDownloadUI):
                                 token=claim_token, cooldown=cooldown,
                             )
                 active[key] = asyncio.create_task(transfer())
+                if isinstance(ready_dispatch, RealtimeDispatch):
+                    active[key].add_done_callback(ready_dispatch.task_done)
                 slots.file_tasks.track(key, "default", active[key])
                 active_jobs[key] = job
                 active_slots[key] = slot
@@ -2472,7 +2595,8 @@ class _App(LinkDownloadUI):
                     getattr(self, "_monitor_live_speed_kib", 0),
                 ))
                 configured_workers = getattr(self, "_monitor_live_concurrency", None) or concurrency
-                governor.set_flow_ceiling(configured_workers, getattr(self, "_monitor_live_chunks", None) or chunks)
+                governor.set_transport_ceiling(configured_workers,
+                    getattr(self, "_monitor_live_chunks", None) or chunks, self.client)
                 governor.configure(manual_kib=baseline, enabled=enabled)
                 now_lease = time.monotonic()
                 finished = [key for key, task in active.items() if task.done()]
@@ -2646,18 +2770,36 @@ class _App(LinkDownloadUI):
                 recovering = capacity_pauses - retiring
                 if scan_gate is not None:
                     scan_gate.publish(not ordinary_capacity or bool(recovering))
-                live = getattr(self, "_realtime_ready", None)
-                fresh = start_fresh(live, slots, "default", file_cap, active) if not stopping else None
+                live = getattr(self, "_realtime_ready", ())
+                after_peer = last_realtime_peer if file_cap < configured_workers else None
+
+                def fill_live(*, before_race=False):
+                    return launch_realtime(
+                        self._monitored, live, slots, history, "default", file_cap, active, burst,
+                        lambda item, job, borrow, turn: launch(item, job, file_cap, realtime=True,
+                                                              borrow=borrow, turn=turn),
+                        after_peer=after_peer, before_race=before_race,
+                    )
+
+                fresh = start_fresh(live, slots, "default", file_cap, active, burst, True)
+                if fresh is RACE_WAITING:
+                    if fill_live(before_race=True) or self._monitor_download_stop.is_set():
+                        self._monitor_active_transfers = len(active_slots)
+                        continue
+                    fresh = start_fresh(live, slots, "default", file_cap, active, burst)
                 if fresh is not None:
                     key, permit, push = fresh
                     pause = MonitorPause()
-                    flow = MonitorFlow(pause=pause, limiter=limiter, chunks=lambda: governor.effective_chunks)
+                    flow = MonitorFlow(pause=pause, limiter=limiter, chunks=lambda: governor.effective_chunks,
+                                       tdln_chunks=lambda: getattr(self, "_monitor_live_chunks", None) or chunks)
                     active[key] = asyncio.create_task(transfer_push(
                         push, ready=live, slots=slots, client=self.client, account="default", path=history.path,
                         root=self.settings.download_dir, flow=flow, log=print,
                         on_saved=self._log_download, on_progress=self._update_download_progress,
                     ))
                     slots.file_tasks.track(key, "default", active[key], unqueued_job=push.job)
+                    if isinstance(live, RealtimeDispatch):
+                        active[key].add_done_callback(live.task_done)
                     active_jobs[key] = push.job
                     active_slots[key] = permit
                     claims[key] = None
@@ -2671,17 +2813,11 @@ class _App(LinkDownloadUI):
                 if file_cap < configured_workers and slots.base_in_use("default") >= file_cap:
                     await wait_for_work(0.25)
                     continue
-                ready = getattr(self, "_realtime_ready", ())
-                after_peer = last_realtime_peer if file_cap < configured_workers else None
-                if any(launch(item, job, file_cap, realtime=True)
-                       for item, job in realtime_candidates(
-                           self._monitored, ready, slots, history, "default",
-                           file_cap, active, after_peer=after_peer,
-                       )):
+                if fill_live():
                     self._monitor_active_transfers = len(active_slots)
                     continue
                 overflow = list(realtime_candidates(
-                    self._monitored, ready, slots, history, "default",
+                    self._monitored, live, slots, history, "default",
                     file_cap, active, borrow=True, after_peer=after_peer,
                 )) if ordinary_capacity else []
                 if not overflow or burst.ordinary_turn:
@@ -2901,7 +3037,7 @@ class _App(LinkDownloadUI):
                                 continue
                             resume_scheduled(key, slot, item)
                             continue
-                        if not launch(item, job, file_cap):
+                        if not launch(item, job, file_cap, candidates=channel_jobs):
                             await wait_for_work(0.03)
                             continue
                         self._monitor_active_transfers = len(running_keys) + 1
@@ -3073,8 +3209,8 @@ class _App(LinkDownloadUI):
                 or account in getattr(self, "_account_cleanup_pending", ())
                 or account in getattr(self, "_removed_account_ids", ()))
 
-    def _pin_manual_action(self):
-        account = self._selected_view_account()
+    def _pin_manual_action(self, account=None, *, quiet=False):
+        account = account if account is not None else self._selected_view_account()
         if self._manual_account_blocked(account):
             return None
         if account == DEFAULT_ACCOUNT:
@@ -3082,13 +3218,15 @@ class _App(LinkDownloadUI):
         runtime = self._extra_runtimes.get(account)
         if (runtime is None or runtime.client is None or not runtime.status.startswith("已连接")
                 or runtime.stop_event.is_set()):
-            self.messagebox.showinfo("当前账号未连接", "请先恢复当前账号的 Telegram 登录。")
+            if not quiet:
+                self.messagebox.showinfo("当前账号未连接", "请先恢复当前账号的 Telegram 登录。")
             return None
         try:
             settings = load_settings(env_path=self._account_registry.env_path(account),
                                      session_path=self._account_registry.session_path(account))
         except (ValueError, OSError) as exc:
-            self.messagebox.showwarning("当前账号设置", str(exc))
+            if not quiet:
+                self.messagebox.showwarning("当前账号设置", str(exc))
             return None
         return ManualAction(account, runtime.client, runtime, settings)
 
@@ -3101,14 +3239,15 @@ class _App(LinkDownloadUI):
         jobs = getattr(self, "_manual_jobs", None)
         if jobs is None:
             jobs = self._manual_jobs = {}
-        if return_result and button in jobs:
+        job_key = button if button is not None else object()
+        if return_result and job_key in jobs:
             # A completed Bot future can still have a Tk retirement pending.
             return
         if transfer:
             self._stop_download = job.stop
             self._download_owner = job.account
         job.transfer = transfer
-        jobs[button] = job
+        jobs[job_key] = job
 
         async def run():
             task = job.task = asyncio.current_task()
@@ -3142,113 +3281,65 @@ class _App(LinkDownloadUI):
         try:
             future = self._run_task(run(), button, error_owner=job.account if return_result else None)
         except BaseException:
-            jobs.pop(button, None)
+            jobs.pop(job_key, None)
             raise
         if future is None:
-            jobs.pop(button, None)
+            jobs.pop(job_key, None)
             return
         if transfer:
             self._download_future = future
 
         def finished(_future):
             def retire():
-                if jobs.get(button) is job:
-                    jobs.pop(button)
+                if jobs.get(job_key) is job:
+                    jobs.pop(job_key)
                 if getattr(self, "_closing", False):
                     self._finish_close()
             self.root.after(0, retire)
         future.add_done_callback(finished)
         return future
 
-    def _open_miaomiao_trial(self):
-        from tgdl.miaomiao_ui import MiaomiaoDialog
-        from tgdl.miaomiao_bridge import submit_batch
+    def _install_bot_page(self, notebook):
+        # Static composition: no network operation, discovery or third-party code.
+        from tgdl.bot_session import run_queued_batch
+        from tgdl.bot_queue import SOURCE_KEYS
 
-        account = self._selected_view_account()
-        if (getattr(self, "_closing", False) or self._manual_account_blocked(account)
-                or getattr(self, "_miaomiao_opening", None) is not None):
+        for key in SOURCE_KEYS:  # Batches queued before the rename keep their old key.
+            self._register_download_source(key, run_queued_batch)
+        self._bot_page = self.ttk.Frame(notebook)
+        notebook.insert(3, self._bot_page, text="Bot")
+        # A private task owner for Bot jobs; it is never shown.
+        self._bot_job_button = self.ttk.Button(self._bot_page)
+        notebook.bind("<<NotebookTabChanged>>", self._show_bot_page, add="+")
+
+    def _show_bot_page(self, _event=None):
+        """Build the Bot page on first visit; later visits only follow the viewed account."""
+        from tgdl.bot_page import BotPage
+
+        page = getattr(self, "_bot_page", None)
+        if (page is None or self.feature_tabs.select() != str(page)
+                or getattr(self, "_closing", False)):
             return
-        # Centering or destroying a Toplevel can run nested Tk events. Protect
-        # the opening account before there is a catalog or even a window.
-        self._miaomiao_opening = account
-        try:
-            current = getattr(self, "_miaomiao_dialog", None)
-            if current is not None and current.window.winfo_exists():
-                if self._miaomiao_dialog_account == account or current.busy or current._confirming:
-                    current.window.lift()
-                    return
-                # Its callbacks are permanently bound to the previous account.
-                current.close()
-            if self._selected_view_account() != account or self._closing:
-                return
-            self._miaomiao_dialog = MiaomiaoDialog(
-                self.root, account_identity.label(account),
-                lambda action, **options: self._submit_miaomiao_trial(account, action, **options),
-                interrupt=self._interrupt_miaomiao_trial,
-                batch_submit=lambda action, **options: submit_batch(self, account, action, **options),
-            )
-            self._miaomiao_dialog_account = account
-        finally:
-            self._miaomiao_opening = None
+        account = self._selected_view_account()
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists():
+            view.set_account(account)
+            if view._refresh_marks():
+                view.render()
+            return
+        self._bot_view = BotPage(page, self, account)
+        self._bot_view.pack(fill="both", expand=True)
+        relayout = getattr(self, "_queue_split_layout", None)
+        if relayout is not None:
+            page.update_idletasks()  # Let the new page report its size first.
+            relayout()
 
-    def _interrupt_miaomiao_trial(self, cancel):
+    def _interrupt_bot_job(self, cancel):
         # Only interrupt this request. Cancelling the Future directly would
         # retire the job before its coroutine finishes cleaning up.
-        job = getattr(self, "_manual_jobs", {}).get(self._miaomiao_button)
+        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_bot_job_button", None))
         if job is not None and job.stop is cancel:
             job.cancel()
-
-    def _submit_miaomiao_trial(self, account, action, *, bot, folders, keywords,
-                               expected_bot_id, status, cancel, generation=0, scope=None):
-        from tgdl.miaomiao_bridge import CatalogScope, LoginPin, telegram_id
-        from tgdl.miaomiao_bot import list_folders, scan_folders
-
-        def rejected(message):
-            result = concurrent.futures.Future()
-            result.set_exception(TGDLInputError(message))
-            return result
-
-        if self._selected_view_account() != account or self._manual_account_blocked(account):
-            return rejected("当前账号已切换，请关闭此窗口后重新打开")
-        if ((action == "folders" and (folders or expected_bot_id is not None))
-                or (action == "preview" and (len(folders) != 1 or not expected_bot_id))
-                or action not in ("folders", "preview")):
-            return rejected("试跑只支持读取 Bot 目录和检查一个已选文件夹")
-        job = self._pin_manual_action()
-        if job is None or job.client is None:
-            return rejected("请先登录当前 Telegram 账号")
-        if job.account != account or self._selected_view_account() != account:
-            return rejected("当前账号已切换，请关闭此窗口后重新打开")
-        job.stop = cancel
-
-        async def run(client, _settings):
-            if cancel.is_set():
-                raise asyncio.CancelledError
-            if action == "folders":
-                user = await telegram_id(client)
-                if cancel.is_set() or not job.current(self):
-                    raise asyncio.CancelledError
-                login = LoginPin.capture(self, job, user)
-                catalog = await list_folders(
-                    client, bot, progress=status, cancelled=lambda: cancel.is_set() or not login.current())
-                result = CatalogScope(catalog, account, user, bot, generation, Path(_settings.download_dir),
-                                      login, account_identity.label(account))
-                result.require_current()
-                return result
-            if scope is not None:
-                scope.require_current()
-            if scope is not None and (
-                    scope.account_id != account or scope.bot_username != bot
-                    or scope.catalog.bot_id != expected_bot_id or folders[0] not in scope.catalog.folders
-                    or scope.telegram_id != await telegram_id(client) or not job.current(self)):
-                raise TGDLInputError("账号或目录已改变，请重新读取文件夹。")
-            return await scan_folders(
-                client, bot, folders, keywords, expected_bot_id=expected_bot_id,
-                progress=status, cancelled=cancel.is_set,
-            )
-
-        return (self._submit_manual(job, self._miaomiao_button, run, return_result=True)
-                or rejected("已有妙妙屋 Bot 操作，或 TGD 正在关闭"))
 
     def _manual_busy_notice(self):
         owner = getattr(self, "_download_owner", DEFAULT_ACCOUNT)
@@ -3459,7 +3550,6 @@ class _App(LinkDownloadUI):
         for row, col, title, hint, var in (
             (1, 0, "文件并发数", "1–8", self.media_concurrency_var),
             (1, 3, "失败重试", "0–5", self.media_retries_var),
-            (2, 0, "单文件分块并发", "1–8", self.chunk_concurrency_var),
             (2, 3, "监控总限速 (KiB/s)", "0 = 不限", self.media_speed_kib_var),
             (3, 0, "实时额外名额", "0–8", self.realtime_extra_slots_var),
         ):
@@ -3470,6 +3560,9 @@ class _App(LinkDownloadUI):
                 row=row, column=col + 2, sticky="w", padx=(0, p(28)))
             if var is self.media_speed_kib_var:
                 self._tdln_incompatible_widgets.append(entry)
+        ttk.Label(frame, text="原生请求窗口").grid(row=2, column=0, sticky="w", pady=p(4))
+        ttk.Label(frame, text="自动（每DC 4起步）\n普通/未知16，已核实会员32", style="Muted.TLabel").grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=(p(10), p(6)), pady=p(4))
         throttle_row = ttk.Frame(frame)
         throttle_row.grid(row=4, column=0, columnspan=6, sticky="w", pady=(p(8), p(2)))
         auto = ttk.Checkbutton(
@@ -3525,16 +3618,14 @@ class _App(LinkDownloadUI):
 
     # ---------- helpers ----------
     def _log_startup(self, text: str) -> None:
-        owner = "default"
-        self.log_queue.put(LogChunk(owner, f"[账号:{account_identity.label(owner)}] {text}"))
+        self._log(text, owner_id="default")
 
     def _log(self, text: str, *, owner_id: str | None = None) -> None:
         owner = current_account_id.get() if owner_id is None else owner_id
-        line = self._timestamp_formatter.format(text, prefix=f"[账号:{account_identity.label(owner)}] ")
-        self.log_queue.put(LogChunk(owner, line))
         store = getattr(self, "_log_store", None)
-        if store is not None:
-            store.write(line)
+        _route_runtime(self.log_queue, self._timestamp_formatter, owner, text,
+                       persist=store.write if store is not None else None,
+                       minimum=getattr(self, "_runtime_file_level", LogLevel.DEBUG))
 
     def _log_download(self, text: str, *, owner_id: str | None = None) -> None:
         owner = current_account_id.get() if owner_id is None else owner_id
@@ -3606,11 +3697,9 @@ class _App(LinkDownloadUI):
         setup = getattr(self, "_tdln_setup_dialog", None)
         if setup is not None and getattr(setup, "account", account_id) == account_id:
             return "请先关闭 tdln 内核设置窗口。"
-        dialog = getattr(self, "_miaomiao_dialog", None)
-        if (getattr(self, "_miaomiao_opening", None) == account_id
-                or (dialog is not None and getattr(self, "_miaomiao_dialog_account", None) == account_id
-                    and dialog.window.winfo_exists())):
-            return "请先关闭这个账号的妙妙屋 Bot 窗口，等任务结束后再删除。"
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists() and view.account == account_id and view.busy:
+            return "请先结束这个账号的 Bot 操作，再删除账号。"
         if account_id in getattr(self, "_account_dialog_fetches", ()):
             return "这个账号正在加载频道列表，请稍后再试。"
         runtime = self._extra_runtimes.get(account_id)
@@ -3623,6 +3712,13 @@ class _App(LinkDownloadUI):
                 or (getattr(self, "_download_owner", None) == account_id
                     and (self._manual_transfer_busy() or getattr(self, "_download_task", None) is not None))):
             return "这个账号还有手动下载、浏览媒体或解析任务。请等它完成或先取消。"
+        queue = getattr(self, "_manual_queue", None)
+        if queue is not None:
+            try:
+                if queue.pending(account_id):
+                    return "这个账号还有下载待办，请在「下载待办」继续下载或取消剩余，再删除账号。"
+            except TGDLInputError:
+                return "无法核实这个账号的下载待办，请先检查本地数据目录。"
         client = getattr(runtime, "client", None)
         if ((runtime is None) != (future is None)
                 or getattr(getattr(runtime, "account", None), "id", account_id) != account_id
@@ -3862,12 +3958,12 @@ class _App(LinkDownloadUI):
         self._view_account_id = account_id
         # A quick switch away and back must still fence a running Bot scan.
         # Already approved file transfers keep their original manual owner.
-        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_miaomiao_button", None))
+        job = getattr(self, "_manual_jobs", {}).get(getattr(self, "_bot_job_button", None))
         if job and getattr(job, "bot_label", None) and not job.transfer and job.account != account_id:
             job.cancel()
-        dialog = getattr(self, "_miaomiao_dialog", None)
-        if dialog is not None and dialog.window.winfo_exists():
-            dialog._check_login()
+        view = getattr(self, "_bot_view", None)
+        if view is not None and view.winfo_exists():
+            view.set_account(account_id)
         self._refresh_main_account_choices()
         setup = getattr(self, "_setup_frame", None)
         if setup is not None:
@@ -3885,7 +3981,6 @@ class _App(LinkDownloadUI):
             ("proxy_password", self.proxy_password_var),
             ("media_concurrency", self.media_concurrency_var),
             ("media_retries", self.media_retries_var),
-            ("chunk_concurrency", self.chunk_concurrency_var),
             ("media_speed_kib", self.media_speed_kib_var),
         ):
             var.set(env.get(name, ""))
@@ -4073,26 +4168,78 @@ class _App(LinkDownloadUI):
         if var is not None and var.get() not in choices:
             var.set("全部账号")
 
-    def _log_visible(self, chunk: LogChunk) -> bool:
+    def _build_runtime_log_controls(self, parent) -> None:
+        """Runtime-only controls stay out of the shared account/popup toolbar."""
+        row = self.ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, self._px(4)))
+        labels = ("调试", "信息", "警告", "错误")
+        levels = (LogLevel.DEBUG, LogLevel.INFO, LogLevel.WARNING, LogLevel.ERROR)
+
+        def selector(caption, current):
+            self.ttk.Label(row, text=caption).pack(side="left")
+            box = self.ttk.Combobox(row, values=labels, width=5, state="readonly")
+            box.current(levels.index(current))
+            box.pack(side="left", padx=(self._px(4), self._px(10)))
+            return box
+
+        display = selector("界面最低级别", getattr(self, "_runtime_display_level", LogLevel.INFO))
+        file = selector("文件最低级别", getattr(self, "_runtime_file_level", LogLevel.DEBUG))
+
+        def apply(_event):
+            display_idx, file_idx = display.current(), file.current()
+            if min(display_idx, file_idx) < 0:
+                return
+            new_display, new_file = levels[display_idx], levels[file_idx]
+            if not self._set_runtime_log_levels(new_display, new_file):
+                display.current(levels.index(getattr(self, "_runtime_display_level", LogLevel.INFO)))
+                file.current(levels.index(getattr(self, "_runtime_file_level", LogLevel.DEBUG)))
+                self.messagebox.showwarning(
+                    "日志级别未更改", "未能保存设置，请检查数据目录能否写入。", parent=self.root,
+                )
+
+        display.bind("<<ComboboxSelected>>", apply)
+        file.bind("<<ComboboxSelected>>", apply)
+
+    def _set_runtime_log_levels(self, display: LogLevel, file: LogLevel) -> bool:
+        old_display = getattr(self, "_runtime_display_level", LogLevel.INFO)
+        old_file = getattr(self, "_runtime_file_level", LogLevel.DEBUG)
+        if (display, file) == (old_display, old_file):
+            return True
+        if not save_runtime_log_levels(display, file):
+            return False
+        # Worker threads consult plain immutable values, never Tk controls.
+        self._runtime_display_level, self._runtime_file_level = display, file
+        if old_display != display:
+            self._refresh_log_views(runtime_only=True)
+        return True
+
+    def _log_visible(self, chunk: LogChunk, *, runtime: bool = False) -> bool:
+        if runtime and chunk.level < getattr(self, "_runtime_display_level", LogLevel.INFO):
+            return False
         var = getattr(self, "log_account_filter", None)
         selected = self._log_filter_options.get(var.get()) if var is not None else None
         return selected is None or selected == chunk.owner_id
 
-    def _refresh_log_views(self) -> None:
-        for widget, records, popup in (
-            (self.log, getattr(self, "_run_log_records", ()), self._log_popup_text),
-            (self.download_log, getattr(self, "_download_log_records", ()), self._download_popup_text),
+    def _refresh_log_views(self, *, runtime_only: bool = False) -> None:
+        for widget, records, popup, runtime in (
+            (self.log, getattr(self, "_run_log_records", ()), self._log_popup_text, True),
+            (self.download_log, getattr(self, "_download_log_records", ()), self._download_popup_text, False),
         ):
-            visible = "".join(chunk.text for chunk in records if self._log_visible(chunk))
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("end", visible)
-            widget.configure(state="disabled")
-            if popup is not None:
-                popup.configure(state="normal")
-                popup.delete("1.0", "end")
-                popup.insert("end", visible)
-                popup.configure(state="disabled")
+            if runtime_only and not runtime:
+                continue
+            visible = "".join(chunk.text for chunk in records if self._log_visible(chunk, runtime=runtime))
+            for view in (widget, popup):
+                if view is None:
+                    continue
+                top, bottom = view.yview()
+                view.configure(state="normal")
+                view.delete("1.0", "end")
+                view.insert("end", visible)
+                view.configure(state="disabled")
+                if bottom >= 0.999:
+                    view.see("end")
+                else:
+                    view.yview_moveto(top)
 
     def _update_download_progress(self, key: str, label: str, done: int, total: int,
                                   status: str, *rate: float) -> None:
@@ -4157,7 +4304,7 @@ class _App(LinkDownloadUI):
                 old["expires"] = now + 5
             else:
                 old.pop("expires", None)
-        running, paused = [], []
+        running, paused, saving = [], [], []
         total_speed = 0.0
         for key, entry in list(self._progress_entries.items()):
             file_key = self._monitor_file_key(key)[1]
@@ -4214,6 +4361,8 @@ class _App(LinkDownloadUI):
                 self.progress_tree.insert("", "end", iid=key, **row)
             if display_status == "已暂停":
                 paused.append(entry)
+            elif display_status == "正在保存":
+                saving.append(entry)
             elif display_status not in _TERMINAL_PROGRESS:
                 running.append(entry)
                 if fresh_speed:
@@ -4221,9 +4370,10 @@ class _App(LinkDownloadUI):
         self._refresh_progress_actions()
         self.progress_summary.set(
             f"正在下载 {len(running)} 个文件"
+            + (f"，正在保存 {len(saving)} 个" if saving else "")
             + (f"，已暂停 {len(paused)} 个" if paused else "")
             + f"，合计速度 {format_transfer_rate(total_speed)}"
-            if running or paused else "当前没有正在下载的文件"
+            if running or paused or saving else "当前没有正在下载的文件"
         )
 
     def _drain_log(self) -> None:
@@ -4239,7 +4389,7 @@ class _App(LinkDownloadUI):
                 records = getattr(self, "_run_log_records", None)
                 if records is not None:
                     records.append(chunk)
-                if self._log_visible(chunk):
+                if self._log_visible(chunk, runtime=True):
                     self._append_to_log(self.log, chunk.text)
                     if self._log_popup_text is not None:
                         self._append_to_log(self._log_popup_text, chunk.text)
@@ -4409,6 +4559,7 @@ class _App(LinkDownloadUI):
         # Do not use simpledialog.askstring: its nested Tk event loop is
         # difficult to dismiss safely when another account or shutdown cancels.
         win = self.tk.Toplevel(self.root)
+        win.withdraw()
         win.title("Telegram")
         win.transient(self.root)
         win.resizable(False, False)
@@ -4441,6 +4592,7 @@ class _App(LinkDownloadUI):
                 win.grab_set()
                 entry.focus_set()
 
+        self._show_centered_settings(win)
         win.after_idle(activate)
         return win
 
@@ -4583,6 +4735,7 @@ class _App(LinkDownloadUI):
                 # this settings read or the subsequent login/restore.
                 with self._default_settings_lock:
                     self._pending_default_paths = None
+                    network_revision = getattr(self, "_default_network_revision", None)
                 if authenticate is None:
                     try:
                         saved = self._saved_session_file(DEFAULT_ACCOUNT).stat()
@@ -4625,7 +4778,10 @@ class _App(LinkDownloadUI):
                         settings = replace(settings, download_dir=directory, temp_download_dir=staging)
                     self.settings = settings
                     self._pending_default_paths = None
-                self.client = client
+                    self.client = client
+                    settings_changed = network_revision is not getattr(self, "_default_network_revision", None)
+                if settings_changed and callable(disable := getattr(client, "disable_monitor_recovery", None)):
+                    disable()
             finally:
                 self._client_starting_task = None
                 self._client_starting_cleanup = False
@@ -4639,7 +4795,7 @@ class _App(LinkDownloadUI):
 
     async def client_start(self, client, settings):
         async def ask_phone() -> str:
-            return validate_login_phone(await self._ask("手机号(带国际区号,如 +8613800138000):"))
+            return validate_login_phone(await self._ask("请输入带国际区号的手机号："))
 
         await client.start(
             phone=validate_login_phone(settings.phone) if settings.phone else ask_phone,
@@ -4658,12 +4814,30 @@ class _App(LinkDownloadUI):
             self.messagebox.showwarning("缺少信息", "请先填写 api_id 和 api_hash。")
             return
         path = self._account_registry.env_path("default")
-        update_env({"api_id": api_id, "api_hash": api_hash}, path, partial=True)
+        edits = {"api_id": api_id, "api_hash": api_hash}
+        current = read_env_values(path)
+        update_env(edits, path, partial=True)
+        self._invalidate_monitor_transport(DEFAULT_ACCOUNT, {key for key in edits if edits[key] != current[key]})
         self.creds_available = True
         if getattr(self, "_setup_frame", None) is not None:
             self._setup_frame.destroy()
             self._setup_frame = None
         self._log("已保存凭据。现在点「Telegram 登录」。\n")
+
+    def _invalidate_monitor_transport(self, account_id: str, edits) -> None:
+        if not {"api_id", "api_hash", "phone", "proxy_host", "proxy_port",
+                "proxy_username", "proxy_password"}.intersection(edits):
+            return
+        if account_id == DEFAULT_ACCOUNT:
+            with self._default_settings_lock:
+                self._default_network_revision = object()
+                client = self.client
+            if disable := getattr(client, "disable_monitor_recovery", None):
+                disable()
+        else:
+            runtime = self._extra_runtimes.get(account_id)
+            if invalidate := getattr(runtime, "invalidate_monitor_transport", None):
+                invalidate()
 
     def _saved_session_file(self, account_id: str) -> Path:
         # AccountRegistry provides a stem; Telethon's SQLite backend appends .session.
@@ -5185,6 +5359,7 @@ class _App(LinkDownloadUI):
                     if host and not 1 <= int(port or "1080") <= 65535:
                         raise ValueError("SOCKS5 端口必须在 1-65535 之间。")
                     update_env(edits, path, partial=True)
+                    self._invalidate_monitor_transport(settings_account_id, edits)
                 if new_remark != account.name:
                     self._save_account_remark(settings_account_id, new_remark)
             except (ValueError, OSError) as exc:
@@ -5324,9 +5499,9 @@ class _App(LinkDownloadUI):
         if account_id in getattr(self, "_link_jobs", {}):
             affected.append("链接下载")
         jobs = getattr(self, "_manual_jobs", {})
-        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        trial = jobs.get(getattr(self, "_bot_job_button", None))
         if trial is not None and trial.account == account_id:
-            affected.append(getattr(trial, "bot_label", "妙妙屋 Bot 试跑"))
+            affected.append(getattr(trial, "bot_label", "Bot 操作"))
         if (any(job is not trial and job.account == account_id for job in jobs.values())
                 or (getattr(self, "_download_owner", DEFAULT_ACCOUNT) == account_id
                     and self._manual_transfer_busy() and not (trial and trial.transfer))):
@@ -5448,6 +5623,9 @@ class _App(LinkDownloadUI):
 
     def _destroy_after_disconnect(self) -> None:
         self._telethon_diag_uninstall()
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _QueueWriter):
+                stream.close()
         sys.stdout, sys.stderr = self._stdout, self._stderr
         store = getattr(self, "_log_store", None)
         if store is not None:
@@ -5493,9 +5671,9 @@ class _App(LinkDownloadUI):
         link_jobs = getattr(self, "_link_jobs", {})
         jobs = getattr(self, "_manual_jobs", {})
         manual_jobs = tuple(jobs.values())
-        trial = jobs.get(getattr(self, "_miaomiao_button", None))
+        trial = jobs.get(getattr(self, "_bot_job_button", None))
         trial_active = trial is not None and not trial.transfer
-        trial_label = getattr(trial, "bot_label", "妙妙屋 Bot 试跑")
+        trial_label = getattr(trial, "bot_label", "Bot 操作")
         downloading = manual_busy or monitor_busy or extra_busy or bool(link_jobs) or any(
             job.transfer for job in manual_jobs
         )

@@ -114,6 +114,7 @@ def run_download(history, client, msg, target, settings, flow, account="default"
 
 def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
     settings, flow, msg, job = fixture(tmp_path)
+    flow = replace(flow, chunks=lambda: 16, tdln_chunks=lambda: 2)
     calls, parents = bind_child(monkeypatch, tmp_path)
     with closing(DownloadHistory(tmp_path / "history.sqlite3")) as history:
         path, stats = run_download(history, Client(), msg, job.dest, settings, flow)
@@ -122,6 +123,8 @@ def test_scheduled_tdln_publishes_once_into_app_history(monkeypatch, tmp_path):
         assert history.try_claim("secondary", PEER, MID) is None
     assert parents == [job.directory] and not job.directory.exists()
     assert len(calls) == 2
+    args, _ = calls[-1]
+    assert args[args.index("-t")+1] == args[args.index("--pool")+1] == "2"
 
 
 @pytest.mark.parametrize("reused", [0, 3, len(DATA)])
@@ -644,10 +647,28 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
         client.get_me = get_me
         client.get_messages = get_messages
         calls = []
+        account_done, child_done, published = (asyncio.Event() for _ in range(3))
+        pending = set(ids)
+        loop = asyncio.get_running_loop()
+        commit = DownloadHistory.commit_published
+
+        def observe_published(mid):
+            pending.discard(mid)
+            if not pending:
+                published.set()
+
+        def observe_commit(db, job, *args, **kwargs):
+            result = commit(db, job, *args, **kwargs)
+            if job.peer_id == CHANNEL and job.message_id in ids and result[1] is not None:
+                loop.call_soon_threadsafe(observe_published, job.message_id)
+            return result
+
+        monkeypatch.setattr(DownloadHistory, "commit_published", observe_commit)
 
         async def child(exe, args, env, **kwargs):
             calls.append(args)
             if "account" in args:
+                account_done.set()
                 return True, [{"namespace": "default", "user_id": USER}]
             peer, paths = batch_paths(args)
             assert peer == CHANNEL and set(paths) == set(ids)
@@ -659,6 +680,7 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
                 task_row(Path(env["TDLN_DATA_DIR"]), path, peer=peer, mid=mid,
                          identity=client.server[mid].media.photo.id, size=len(data), thumb="x")
                 completed.append({"destination": str(path), "total_bytes": len(data), "resumed_bytes": 0})
+            child_done.set()
             return True, {"completed": completed}
 
         monkeypatch.setattr(tdln, "_run", child)
@@ -695,10 +717,12 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
                 app._monitor_scan_stop.set()
                 app._monitor_download_stop.set()
         try:
-            async def saved():
-                while not all(ledger.contains(CHANNEL, mid) for mid in ids):
-                    await asyncio.sleep(.01)
-            await asyncio.wait_for(saved(), 5)
+            # Bound each intended phase independently instead of charging
+            # startup, fake subprocess I/O and the real ledger one budget.
+            await asyncio.wait_for(account_done.wait(), 5)
+            await asyncio.wait_for(child_done.wait(), 5)
+            await asyncio.wait_for(published.wait(), 5)
+            assert all(ledger.contains(CHANNEL, mid) for mid in ids)
             assert len(calls) == 2 and not client.downloads
             for mid in ids:
                 assert next(settings.download_dir.rglob(f"post{mid}.jpg")).read_bytes() == f"test-media-{mid}".encode()

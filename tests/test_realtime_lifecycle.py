@@ -2,11 +2,13 @@
 import asyncio
 import sqlite3
 import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from tests.stage_progress import Stage
 from telethon import events
 from telethon.tl.types import (
     Channel, ChatPhotoEmpty, Message, MessageMediaPhoto, PeerChannel, Photo, PhotoSize,
@@ -113,6 +115,88 @@ class OfflineTelegram:
         for handler in tuple(self.handlers):
             await handler(SimpleNamespace(message=self.server[mid]))
 
+
+
+class OfflineMediaProgress:
+    """Observe real path writes and committed push receipts without changing admission."""
+
+    def __init__(self, monkeypatch, client, history, epoch):
+        self.history = history
+        self.pushes = {}
+        download_media = OfflineTelegram.download_media
+        commit_realtime = DownloadHistory.commit_realtime
+        commit_published = DownloadHistory.commit_published
+
+        async def download(actual, message, *, file, progress_callback):
+            tracked = self.pushes.get(message.id) if actual is client else None
+            if tracked is not None:
+                assert isinstance(file, (str, Path))
+                tracked.started.reached()
+            result = await download_media(actual, message, file=file, progress_callback=progress_callback)
+            if tracked is not None:
+                tracked.written.reached()
+            return result
+
+        def ingested(ledger, account, peer, actual_epoch, completed, items, **kwargs):
+            result = commit_realtime(ledger, account, peer, actual_epoch, completed, items, **kwargs)
+            if (ledger.path == history.path and account == ACCOUNT and peer == PEER
+                    and actual_epoch == epoch and result[1] is not None):
+                observed = kwargs.get("observed")
+                for item in items:
+                    mid = item.message_id
+                    tracked = self.pushes.get(mid)
+                    if (tracked is not None and item.peer_id == peer and observed is not None
+                            and mid in observed and 0 < mid <= completed):
+                        # The actual committed transaction includes this exact
+                        # observed push even if a gap holds its cursor behind.
+                        tracked.ingested.reached()
+            return result
+
+        def committed(ledger, job, account, *args, **kwargs):
+            result = commit_published(ledger, job, account, *args, **kwargs)
+            if (ledger.path == history.path and account == ACCOUNT and job.peer_id == PEER
+                    and result[0] == "finished" and result[1] is not None and result[1][1]):
+                tracked = self.pushes.get(job.message_id)
+                if tracked is not None:
+                    tracked.published.reached()
+            return result
+
+        monkeypatch.setattr(OfflineTelegram, "download_media", download)
+        monkeypatch.setattr(DownloadHistory, "commit_realtime", ingested)
+        monkeypatch.setattr(DownloadHistory, "commit_published", committed)
+
+    def track(self, mid):
+        if mid not in self.pushes:
+            self.pushes[mid] = SimpleNamespace(
+                pushed=time.monotonic(),
+                ingested=Stage(f"{mid}: durable ingestion"),
+                started=Stage(f"{mid}: path transfer start"),
+                written=Stage(f"{mid}: path write and progress"),
+                published=Stage(f"{mid}: durable publication"),
+            )
+
+    async def wait_saved(self, mid, *, ready_at=None):
+        tracked = self.pushes[mid]
+
+        async def transfer():
+            started = await tracked.started.after(tracked.pushed if ready_at is None else ready_at)
+            return await tracked.written.after(started)
+
+        # These two real branches may overlap. A gap-held push can commit
+        # durably before the authoritative cursor, and a held transfer may
+        # have been ingested long before its deliberately released slot.
+        tasks = (asyncio.create_task(tracked.ingested.after(tracked.pushed)),
+                 asyncio.create_task(transfer()))
+        try:
+            ingested, written = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        published = await tracked.published.after(max(ingested, written))
+        assert self.history.contains(PEER, mid)
+        return published
 
 def make_app(tmp_path, client, rows):
     app = object.__new__(gui._App)
@@ -313,11 +397,19 @@ def test_gui_realtime_cutover_and_restart_use_existing_cursor_and_ledger(tmp_pat
             # resolving its disconnected future. Exercise that hook too.
             assert len(second.reconnect_handlers) == 1
             server[57], server[58] = post(57), post(58)
+            second.release_catchup.clear()
             for reconnect in tuple(second.reconnect_handlers):
                 reconnect()
+            progress = OfflineMediaProgress(monkeypatch, second, history, epoch)
+            progress.track(58)
             await second.push(58)
-            await eventually(lambda: history.contains(PEER, 58))
-            assert second.downloads == [54, 55, 56, 57, 58]
+            # Revalidated push 58 must not wait for the history window.
+            await progress.wait_saved(58)
+            assert not history.contains(PEER, 57)
+            second.release_catchup.set()
+            await eventually(lambda: history.contains(PEER, 57))
+            assert second.downloads == [54, 55, 56, 58, 57]
+            assert second.lookups == [54, 55, 57]
             assert second.history_windows == [(checkpoint, 56), (56, 59)]
         finally:
             await stop_monitor(restarted, worker)

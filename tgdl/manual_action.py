@@ -22,13 +22,17 @@ class ManualAction:
     task: asyncio.Task | None = None
     transfer: bool = False
 
-    def current(self, app):
+    def current(self, app, *, draining=False):
         if self.account == DEFAULT_ACCOUNT:
             return app.client is self.client
         runtime = self.runtime
-        return (runtime is not None and app._extra_runtimes.get(self.account) is runtime
-                and self.client is not None and runtime.client is self.client
-                and runtime.status.startswith("已连接") and not runtime.stop_event.is_set())
+        if (runtime is None or app._extra_runtimes.get(self.account) is not runtime
+                or self.client is None or runtime.client is not self.client):
+            return False
+        if runtime.stop_event.is_set():
+            return (draining and getattr(runtime, "_manual_drain_requested", False)
+                    and (runtime.status.startswith("已连接") or runtime.status == "正在停止"))
+        return runtime.status.startswith("已连接")
 
     async def bind(self, app):
         if self.interrupted.is_set() or getattr(app, "_closing", False):

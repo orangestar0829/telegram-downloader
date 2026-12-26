@@ -77,8 +77,10 @@ def test_batch_and_download_settings_are_separate_tabs():
                and "自动降速" in w.get("text", "") for w in settings)
     assert {w.get("textvariable") for w in settings} - {None} == {
         app.media_concurrency_var, app.media_retries_var,
-        app.chunk_concurrency_var, app.media_speed_kib_var, app.realtime_extra_slots_var,
+        app.media_speed_kib_var, app.realtime_extra_slots_var,
     }
+    assert any("普通/未知16，已核实会员32" in w.get("text", "") for w in settings)
+    assert not any("单文件分块并发" in w.get("text", "") for w in settings)
 
 
 def test_split_prefers_full_log_height_when_space_is_available():
@@ -90,7 +92,7 @@ def test_split_prefers_full_log_height_when_space_is_available():
     assert split(540, main_height=405, log_height=365) == 320
 
 
-def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
+def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch, *, prepare_app=None):
     monkeypatch.setattr(gui, "load_sidebar_state", lambda: (True, None))
     app = object.__new__(gui._App)
     app.root, app.tk, app.ttk, app.scrolledtext = root, tk, ttk, scrolledtext
@@ -106,6 +108,8 @@ def _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch):
     for name in ("type_photo", "type_video", "type_anim", "skip_link_previews_var", "p_no_previews",
                  "p_no_bt", "p_dry", "p_catalog_only", "monitor_auto_throttle_var"):
         setattr(app, name, tk.BooleanVar(root))
+    if prepare_app is not None:
+        prepare_app(app)
     app._build_ui()
     root.update()
     for i in range(30):
@@ -125,11 +129,17 @@ def _tk_root():
 @pytest.fixture
 def tk_window():
     tk, root = _tk_root()
+    original_scaling = root.tk.call("tk", "scaling")
     try:
         yield tk, root
     finally:
         try:
-            root.destroy()
+            # Windows Tk can retain display scaling between interpreters.
+            # Do not let a synthetic DPI affect another test's own window.
+            try:
+                root.tk.call("tk", "scaling", original_scaling)
+            finally:
+                root.destroy()
         finally:
             # Callback cycles can hold Tk variables after destroy. Collect on
             # the Tcl owner thread, not in some later download worker.
@@ -142,6 +152,244 @@ def _settle(root, seconds=0.8):
     while time.monotonic() < deadline:
         root.update()
         time.sleep(0.05)
+
+
+def test_main_window_bot_tab_imports_rules_and_follows_the_account(monkeypatch, tmp_path, tk_window):
+    from tkinter import scrolledtext, ttk
+
+    from tests.bot_fixtures import DEMO
+    from tgdl import bot_page, bot_session, manual_queue_ui, ui_theme
+    from tgdl.bot_state import BotState
+    from tgdl.bot_scan import Catalog, Folder
+
+    tk, root = tk_window
+    root.geometry("1180x860")
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+    for module in (gui, manual_queue_ui, bot_page, bot_session):
+        monkeypatch.setattr(module, "data_dir", lambda: tmp_path)
+    account = ["default"]
+
+    def prepare_app(app):
+        app._closing = False
+        app._selected_view_account = lambda: account[0]
+        app._manual_account_blocked = lambda _account: False
+
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch, prepare_app=prepare_app)
+    theme = app._ui
+    previous_tab = app.feature_tabs.select()
+    assert previous_tab != str(app._bot_page) and getattr(app, "_bot_view", None) is None  # Built on first visit.
+
+    def enter_bot():
+        app.feature_tabs.select(previous_tab)
+        root.update()
+        app.feature_tabs.select(app._bot_page)
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        return app._bot_view
+
+    view = enter_bot()
+    assert view.winfo_viewable() and ui_theme.theme_of(view) is theme
+    assert view.empty_title.cget("text") == "先导入 Bot 规则文件" and view.empty_primary.winfo_viewable()
+    source = tmp_path / "picked.json"
+    source.write_bytes(DEMO.raw)
+    monkeypatch.setattr(bot_page.filedialog, "askopenfilename", lambda **_: str(source))
+    monkeypatch.setattr(bot_page.messagebox, "askyesno", lambda *_, **__: True)
+    view.empty_primary.invoke()
+    root.update()
+    assert not callback_errors, [str(error) for error in callback_errors]
+    assert view.title.cget("text") == "示例" and view.empty_primary.cget("text") == "读取目录"
+    assert (tmp_path / "bots/777.json").read_bytes() == DEMO.raw
+
+    # A saved folder list shows at once, without contacting the Bot.
+    BotState(tmp_path, "default", 777).save_catalog(
+        321, Catalog(777, (Folder(1, "城市夜景", 2, 1), Folder(2, "海边旅行", 3, 1))), "2026-12-17 14:02")
+    app.feature_tabs.select(previous_tab)
+    _settle(root, 0.3)
+    shared = app.main_split.sashpos(0)
+    app.feature_tabs.select(app._bot_page)
+    view.reload()
+    _settle(root, 0.3)
+    assert view.main.winfo_viewable() and view.folders.get_children() == ("1:1", "1:2")
+    assert app.main_split.sashpos(0) >= shared  # Tables may ask for more room, never less.
+    assert view.folders.item("1:1", "values")[1] == "未扫描"
+    view._tick_folders(True)
+    root.update()
+    assert view.secondary.cget("text") == "扫描 2 个" and str(view.primary.cget("state")) == "disabled"
+    assert "Bot\\示例\\<文件夹名>\\" in view.path_hint.cget("text")
+
+    view.settings_button.invoke()
+    root.update()
+    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "Bot 设置")
+    assert dialog.winfo_viewable() and ui_theme.theme_of(dialog) is theme
+    dialog.destroy()
+    root.update()
+
+    assert enter_bot() is view  # The same page; only the account it follows can change.
+    account[0] = "aabbccddeeff0011"
+    assert enter_bot() is view and view.account == "aabbccddeeff0011"
+    assert view.empty_title.cget("text") == "读取 Bot 目录" and not view.checked
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5], ids=["100-percent", "150-percent"])
+def test_download_pending_entry_centers_dialog_on_moved_main_window(
+        monkeypatch, tmp_path, tk_window, scale):
+    import asyncio
+    from concurrent.futures import Future
+    from tkinter import scrolledtext, ttk
+
+    from tgdl import manual_queue_ui
+
+    tk, root = tk_window
+    root.tk.call("tk", "scaling", scale * 96 / 72)
+    root.geometry("920x700+150+95")
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+    monkeypatch.setattr(manual_queue_ui, "data_dir", lambda: tmp_path)
+
+    def run_queue_read(coro, _button, *, error_owner):
+        assert error_owner == "default"
+        future = Future()
+        future.set_result(asyncio.run(coro))
+        return future
+
+    def prepare_app(app):
+        app._closing = False
+        app._selected_view_account = lambda: "default"
+        app._run_task = run_queue_read
+        app._schedule_queued_downloads = lambda *_: pytest.fail("opening should only read the queue")
+
+    app = _build_gui_with_channels(root, tk, ttk, scrolledtext, monkeypatch,
+                                   prepare_app=prepare_app)
+    assert app._ui.scale == pytest.approx(scale, abs=0.03)
+    # Give the real progress toolbar room at both DPIs; this case is about
+    # the popup location, not the controller toolbar's narrow overflow.
+    app._set_sidebar_visible(False)
+    app.log_tabs.select(app._progress_tab)
+    root.update()
+    descendants = list(app._progress_tab.winfo_children())
+    for child in descendants:
+        descendants.extend(child.winfo_children())
+    launch = next(w for w in descendants
+                  if isinstance(w, ttk.Button) and w.cget("text") == "下载待办…")
+    assert launch.winfo_viewable()
+
+    placements = []
+    real_toplevel = tk.Toplevel
+
+    class ObservedToplevel(real_toplevel):
+        def geometry(self, coordinates=None):
+            if coordinates is not None:
+                placements.append((self, coordinates, bool(self.winfo_ismapped())))
+            return super().geometry(coordinates)
+
+    monkeypatch.setattr(tk, "Toplevel", ObservedToplevel)
+
+    def open_at_parent_center():
+        assert root.winfo_rootx() > 0 and root.winfo_rooty() > 0
+        launch.invoke()
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        win = app._queue_window
+        assert win.title() == "下载待办" and win.winfo_viewable()
+        left = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
+        top = root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 2
+        assert placements == [(win, f"+{left}+{top}", False)]
+        # Decorations offset the client rectangle after mapping.
+        assert abs(win.winfo_rootx() - left) <= 14 * scale
+        assert abs(win.winfo_rooty() - top) <= 34 * scale
+        return win, left, top
+
+    first, x, y = open_at_parent_center()
+    launch.invoke()
+    root.update()
+    assert app._queue_window is first
+    assert len(placements) == 1   # Don't snap an already open dialog back.
+    first.destroy()
+    placements.clear()
+    root.geometry("920x700+234+140")
+    root.update()
+    second, other_x, other_y = open_at_parent_center()
+    assert second is not first and other_x > x and other_y > y
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5], ids=["100-percent", "150-percent"])
+@pytest.mark.parametrize("popup", ["bot-settings", "retry-list", "login-prompt"])
+def test_popups_center_before_mapping_on_moved_main_window(
+        monkeypatch, tmp_path, tk_window, scale, popup):
+    from tkinter import ttk
+
+    from tgdl import ui_theme
+
+    tk, root = tk_window
+    root.tk.call("tk", "scaling", scale * 96 / 72)
+    root.geometry("920x700+150+95")
+    app = object.__new__(gui._App)
+    app.root, app.tk, app.ttk = root, tk, ttk
+    app._ui = ui_theme.ensure_theme(root)
+    assert app._ui.scale == pytest.approx(scale, abs=0.03)
+    callback_errors = []
+    root.report_callback_exception = lambda _type, error, _trace: callback_errors.append(error)
+
+    if popup == "bot-settings":
+        from tests.bot_fixtures import DEMO
+        from tgdl import bot_page
+        from tgdl.bot_store import BotStore
+
+        monkeypatch.setattr(bot_page, "data_dir", lambda: tmp_path)
+        BotStore(tmp_path).install(DEMO)
+        view = bot_page.BotPage(root, app, "default")
+        view.pack(fill="both", expand=True)
+        launch, title = view.open_settings, "Bot 设置"
+    elif popup == "retry-list":
+        item = SimpleNamespace(peer_id=123, message_id=456, title="示例频道", base="sample.jpg")
+        fake_history = SimpleNamespace(
+            stopped_media_downloads=lambda: [item],
+            monitor_file_holds=lambda _keys: {},
+            server_deferral_stops=lambda _keys: {},
+            close=lambda: None,
+        )
+        monkeypatch.setattr(gui, "DownloadHistory", lambda **_options: fake_history)
+        launch, title = app._open_stopped_downloads, "重试列表"
+    else:
+        def launch():
+            app._show_login_prompt("Telegram 两步验证密码", True, lambda _value: None)
+
+        title = "Telegram"
+
+    root.update()
+    placements = []
+    real_toplevel = tk.Toplevel
+
+    class ObservedToplevel(real_toplevel):
+        def geometry(self, coordinates=None):
+            if coordinates is not None:
+                placements.append((self, coordinates, self.state(), bool(self.winfo_ismapped())))
+            return super().geometry(coordinates)
+
+    monkeypatch.setattr(tk, "Toplevel", ObservedToplevel)
+
+    def open_and_close_at_parent_center():
+        launch()
+        root.update()
+        assert not callback_errors, [str(error) for error in callback_errors]
+        win = next(w for w in root.winfo_children()
+                   if isinstance(w, ObservedToplevel) and w.title() == title)
+        assert win.winfo_viewable()
+        left = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
+        top = root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 2
+        assert placements == [(win, f"+{left}+{top}", "withdrawn", False)]
+        assert abs(win.winfo_rootx() - left) <= 14 * scale
+        assert abs(win.winfo_rooty() - top) <= 34 * scale
+        win.destroy()
+        placements.clear()
+        return left, top
+
+    left, top = open_and_close_at_parent_center()
+    root.geometry("920x700+234+140")
+    root.update()
+    other_left, other_top = open_and_close_at_parent_center()
+    assert other_left > left and other_top > top
 
 
 def test_channel_sidebar_uses_full_height_and_layout_is_stable_across_tabs(tk_window, monkeypatch):
@@ -190,10 +438,24 @@ def test_compact_window_scrolls_tab_contents_and_reveals_focused_controls(tk_win
     assert app.monitor_tree.xview()[1] < 1
     app.monitor_tree.xview_moveto(1)
     assert app.monitor_tree.xview()[1] == 1
+    button = app.monitor_button
+    # A focused button's ancestors also receive FocusIn; do not try to
+    # scroll the entire page into view when only the button received focus.
+    app._main_account_selector.focus_force()
+    root.update()
+    canvas.yview_moveto(0)
+    root.update()
+    origin = canvas.canvasy(0)
+    button.focus_force()
+    root.update()
+    assert root.focus_get() is button
+    assert canvas.canvasy(0) == origin
+
+    app._main_account_selector.focus_force()
+    root.update()
     canvas.yview_moveto(1)
     root.update()
-    button = app.monitor_button
-    button.event_generate("<FocusIn>")
+    button.focus_force()
     root.update()
     button_top = button.winfo_rooty() - canvas.winfo_rooty()
     assert 0 <= button_top
