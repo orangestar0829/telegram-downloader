@@ -231,7 +231,9 @@ async def monitor_download_document(
     region_blocks, extra_regions = _balanced_regions(size, lanes) if shared_window else (0, 0)
     region_index = 0
     next_window = 0
-    returned_ranges: deque[tuple[int, int]] = deque()
+    # Start, end, and how often the server already failed the block at start:
+    # a lane that takes over does not begin to count again.
+    returned_ranges: deque[tuple[int, int, int]] = deque()
     in_flight = 0
     changed = asyncio.Event()
     dc = getattr(document, "dc_id", None)
@@ -295,8 +297,9 @@ async def monitor_download_document(
                 await flow.pause.checkpoint()
                 if lane >= limits()[0]:
                     continue
+                server_failures = 0  # In a row, at the current position.
                 if returned_ranges:
-                    start, end = returned_ranges.popleft()
+                    start, end, server_failures = returned_ranges.popleft()
                 else:
                     start = next_window
                     if start >= size:
@@ -313,7 +316,6 @@ async def monitor_download_document(
                 position = start
                 handed_off = False
                 attempt = 0
-                server_failures = 0  # In a row, at the current position.
                 while position < end:
                     stream = None
                     iterator = None
@@ -345,7 +347,7 @@ async def monitor_download_document(
                         while position < end:
                             await flow.pause.checkpoint()
                             if lane >= limits()[0]:
-                                returned_ranges.appendleft((position, end))
+                                returned_ranges.appendleft((position, end, server_failures))
                                 handed_off = True
                                 break
                             try:

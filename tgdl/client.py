@@ -34,7 +34,7 @@ from tgdl.media_transport import (
 )
 from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines, OwnWait,
-    capture_request, exhausted_request, current_file_key, current_parallel_waits,
+    capture_request, exhausted_request, current_file_key, current_parallel_waits, mark_control_failure,
     in_monitor_media_transfer, media_requests,
 )
 from tgdl.config import SESSION_PATH, Settings
@@ -168,6 +168,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_monitor_connect_current = None
         self._tgdl_monitor_identity_request = None
         self._tgdl_normal_connect_task = None
+        self._tgdl_closing_media = 0
         self._tgdl_monitor_recovery = None
         self._tgdl_monitor_recovery_disabled = False
         self._tgdl_monitor_recovery_due = 0.0
@@ -187,16 +188,23 @@ class DiagnosticTelegramClient(TelegramClient):
         task = asyncio.current_task()
         if task is self._tgdl_monitor_connect_task:
             raise _MonitorConnectionUnverified
-        # Before connecting: the official endpoints arrive within connect().
-        self._tgdl_media_cdn.closed = self._tgdl_media_assist.closed = False
         if task is self._tgdl_normal_connect_task:
+            self._tgdl_reopen_media()
             return await super().connect()
         async with self._tgdl_monitor_connect_lock:
             self._tgdl_normal_connect_task = task
             try:
+                self._tgdl_reopen_media()
                 return await super().connect()
             finally:
                 self._tgdl_normal_connect_task = None
+
+    def _tgdl_reopen_media(self) -> None:
+        # Before connecting: the official endpoints arrive within connect().
+        # Telethon ignores connect() while still connected, and a disconnect
+        # may just be closing the extra connections: those stay closed.
+        if not self._tgdl_closing_media and not self.is_connected():
+            self._tgdl_media_cdn.closed = self._tgdl_media_assist.closed = False
 
     def disable_monitor_recovery(self) -> None:
         # The Tk settings/save thread may invalidate this existing owner.
@@ -226,10 +234,14 @@ class DiagnosticTelegramClient(TelegramClient):
         return await super().log_out()
 
     async def _tgdl_close_media(self):
+        self._tgdl_closing_media += 1
         try:
             await self._tgdl_media_cdn.close()
         finally:
-            await self._tgdl_media_assist.close()
+            try:
+                await self._tgdl_media_assist.close()
+            finally:
+                self._tgdl_closing_media -= 1
 
     async def _disconnect_coro(self):
         await self._join_monitor_recovery()
@@ -606,8 +618,14 @@ class DiagnosticTelegramClient(TelegramClient):
                 due = waited.get(getattr(req, "CONSTRUCTOR_ID", None), 0)
                 idle.server_wait(max(0, round(due - time.time())))
             self._tgdl_observe_sender(sender)
-        if (not isinstance(request, (GetFileRequest, GetCdnFileRequest))
-                or not in_monitor_media_transfer(owner)):
+        if not isinstance(request, (GetFileRequest, GetCdnFileRequest)):
+            try:
+                return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
+            except ValueError as exc:
+                if exhausted_request(exc):
+                    mark_control_failure(exc)
+                raise
+        if not in_monitor_media_transfer(owner):
             return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
         self._tgdl_observe_sender(sender)
         call = _MediaCall(sender, request, self)

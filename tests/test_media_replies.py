@@ -603,6 +603,9 @@ CONTROL_ANSWERS={
     "internal":(None,types.RpcError(500,"RPC_CALL_FAIL")),
     "timeout":(None,types.RpcError(-503,"Timeout")),
     "wait":(None,types.RpcError(420,"FLOOD_WAIT_45")),
+    "other wait":(None,types.RpcError(420,"TAKEOUT_INIT_DELAY_45")),
+    "wait without a time":(None,types.RpcError(420,"FLOOD_WAIT")),
+    "frozen":(None,types.RpcError(420,"FROZEN_METHOD_INVALID")),
     "revoked":(None,types.RpcError(401,"SESSION_REVOKED")),
 }
 
@@ -626,10 +629,11 @@ def test_answer_to_resent_cancelled_control_also_settles_its_earlier_copies(quic
                 assert watch._control_facts_blocking()  # Sent again is not answered.
             link.inbox.put_nowait(TLMessage(17,1,RpcResult(msg,*CONTROL_ANSWERS[kind])))
             await eventually(lambda:msg not in sender._pending_state)
-            settled=kind in ("success","rejected")
+            settled=kind in ("success","rejected","frozen")
             assert watch._control_facts_blocking() is not settled
             # A real wait or lost login is known now, no longer uncertain.
-            assert bool(watch._control_unknown) is (kind in ("malformed","internal","timeout"))
+            assert bool(watch._control_unknown) is (kind in ("malformed","internal","timeout","wait without a time"))
+            assert bool(watch._control_waits) is (kind in ("wait","other wait"))
             assert (await client._call(sender,request(1))).bytes==link.data[:B]
             lost=asyncio.create_task(client._call(sender,request(1,B)))
             await eventually(lambda:len(link.sent)==2)

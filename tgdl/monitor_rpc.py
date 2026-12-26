@@ -436,14 +436,22 @@ class MediaFetchTimeout(MediaTransferFailure):
     """A monitored Telegram media RPC exhausted Telethon's retries with a timeout."""
 
 
-def exhausted_block(exc: BaseException) -> bool:
-    """Did the server keep failing one request, in Telethon's or our attributed form?
+def mark_control_failure(exc: ValueError) -> None:
+    """Note on Telethon's own exception, otherwise unchanged, that no file block caused it."""
+    exc._tgdl_control_failure = True
 
-    Subclasses such as a CDN or local transport failure have their own recovery.
+
+def exhausted_block(exc: BaseException) -> bool:
+    """Did the server keep failing the request for one file block?
+
+    Telethon's exception alone does not tell: a control request, such as those
+    that prepare another DC's connection, ends with the same one, even inside
+    the call for a block. Subclasses such as a CDN or local transport failure
+    have their own recovery.
     """
-    if type(exc) in (MediaTransferFailure, MediaFetchTimeout) and exc.__cause__ is not None:
+    if type(exc) in (MediaTransferFailure, MediaFetchTimeout):
         exc = exc.__cause__
-    return exhausted_request(exc)
+    return exhausted_request(exc) and not getattr(exc, "_tgdl_control_failure", False)
 
 
 def in_monitor_media_transfer(client: object) -> bool:
