@@ -24,6 +24,7 @@ from tgdl.account_identity import AccountIdentity
 from tgdl.accounts import Account, AccountRegistry
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.history import DownloadHistory
+from tgdl.media_transport import current_file_transport
 from tgdl.monitor import save_channels
 from tgdl.slots import SlotCoordinator, make_plan
 from tgdl.stream_writer import StreamWriter
@@ -32,6 +33,7 @@ from tgdl.stream_writer import StreamWriter
 SECONDARY = "secondary"
 RETRY_DELAYS = (0.035, 0.065, 0.09)
 SETTLE = 0.44
+PRODUCTION_RECONNECT_TIMEOUT = client_module._MONITOR_RECONNECT_TIMEOUT
 
 
 class OfflineAccount(DiagnosticTelegramClient):
@@ -280,12 +282,150 @@ async def worker(root, history, monkeypatch, client, owner, *, slots=None, rows=
         assert not client.list_event_handlers() and not client._tgdl_reconnect_callbacks
 
 
+class _MediaStage:
+    """Timestamp the actual first completion, including off-loop disk work."""
+
+    def __init__(self, label):
+        self.label = label
+        self.loop = asyncio.get_running_loop()
+        self.done = asyncio.Event()
+        self.when = None
+        self.lock = threading.Lock()
+
+    def reached(self):
+        now = time.monotonic()
+        with self.lock:
+            if self.when is not None:
+                return
+            self.when = now
+        self.loop.call_soon_threadsafe(self.done.set)
+
+    async def after(self, previous):
+        with self.lock:
+            observed = self.when
+        if observed is None:
+            # A late observer must not accidentally give a stage another
+            # four seconds. Preserve the deadline from its real predecessor.
+            remaining = max(0, 4 - (time.monotonic() - previous))
+            try:
+                await asyncio.wait_for(self.done.wait(), remaining)
+            except asyncio.TimeoutError:
+                # A worker may have completed before its loop callback ran.
+                # Use the physical timestamp, not the order of timer callbacks.
+                pass
+            with self.lock:
+                observed = self.when
+            if observed is None:
+                pytest.fail(f"No progress in media stage: {self.label}")
+        # An Event can become ready after synchronous work has blocked the
+        # loop longer than wait_for's deadline. Check physical completion too.
+        elapsed = observed - previous
+        assert 0 <= elapsed <= 4, f"Media stage {self.label} took {elapsed:.3f}s"
+        return observed
+
+
+class _RecoveryMediaProgress:
+    """Observe admitted pushes through actual writes and durable publication.
+
+    The transfer and durable-ingestion branches may run in parallel. These
+    recovery tests care about completed work, not a four-second sum of all
+    independent metadata, transfer and publication operations.
+    """
+
+    def __init__(self, monkeypatch, client, history):
+        self.client = client
+        self.history = history
+        self.pushes = {}
+        download_media = OfflineAccount.download_media
+        commit_realtime = DownloadHistory.commit_realtime
+        commit_published = DownloadHistory.commit_published
+
+        async def download(actual_client, message, *, file, progress_callback):
+            tracked = self.pushes.get(message.id) if actual_client is client else None
+            if tracked is not None:
+                assert isinstance(file, StreamWriter)
+                # Instance overrides opt out of native transport in the
+                # downloader. This observer must leave the real path enabled.
+                assert not ({"iter_download", "download_media"} & vars(actual_client).keys())
+                assert current_file_transport(actual_client) is not None
+                tracked.download_started.reached()
+            result = await download_media(actual_client, message, file=file, progress_callback=progress_callback)
+            # The fixture's real StreamWriter.write and progress callback have
+            # both finished, not merely the arrival of the synthetic bytes.
+            if tracked is not None:
+                tracked.written.reached()
+            return result
+
+        def ingested(ledger, account, peer, epoch, completed, items, **kwargs):
+            result = commit_realtime(ledger, account, peer, epoch, completed, items, **kwargs)
+            if (ledger.path == history.path and account == client.name and peer == PEER
+                    and epoch == LIVE["realtime_epoch"] and result[1] is not None):
+                for item in items:
+                    tracked = self.pushes.get(item.message_id)
+                    if tracked is not None and item.peer_id == peer and item.message_id <= result[1]:
+                        # The real transaction durably recorded this item and
+                        # advanced its cursor, even if bytes arrive in parallel.
+                        tracked.ingested.reached()
+            return result
+
+        def committed(ledger, job, account, *args, **kwargs):
+            result = commit_published(ledger, job, account, *args, **kwargs)
+            if (ledger.path == history.path and account == client.name and job.peer_id == PEER
+                    and result[0] == "finished" and result[1] is not None and result[1][1]):
+                tracked = self.pushes.get(job.message_id)
+                if tracked is not None:
+                    # Only the successful real SQLite commit for this account
+                    # and file can finish this stage, after the actual publish.
+                    tracked.published.reached()
+            return result
+
+        monkeypatch.setattr(OfflineAccount, "download_media", download)
+        monkeypatch.setattr(DownloadHistory, "commit_realtime", ingested)
+        monkeypatch.setattr(DownloadHistory, "commit_published", committed)
+
+    async def push(self, mid):
+        if mid not in self.pushes:
+            self.pushes[mid] = SimpleNamespace(
+                pushed=time.monotonic(),
+                ingested=_MediaStage(f"{mid}: durable ingestion"),
+                download_started=_MediaStage(f"{mid}: download start"),
+                written=_MediaStage(f"{mid}: write and progress"),
+                published=_MediaStage(f"{mid}: durable publication"),
+            )
+        # A repeated Telegram push must not reset any stage's deadline.
+        # Bound the synthetic callback itself as well as later milestones.
+        await asyncio.wait_for(self.client.push(mid), 4)
+
+    async def wait_saved(self, mid):
+        tracked = self.pushes[mid]
+
+        async def transfer():
+            started = await tracked.download_started.after(tracked.pushed)
+            return await tracked.written.after(started)
+
+        # Durable ingestion and the fresh push download can legitimately
+        # overlap; each has its own original no-progress deadline. Final
+        # publication needs both, so it starts from the later completion.
+        tasks = (asyncio.create_task(tracked.ingested.after(tracked.pushed)),
+                 asyncio.create_task(transfer()))
+        try:
+            ingested, written = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await tracked.published.after(max(ingested, written))
+        assert self.history.contains(PEER, mid)
+
+
 @pytest.mark.parametrize("owner", [ACCOUNT, SECONDARY])
 def test_terminal_transport_recovery_revalidates_and_survives_a_second_drop(
     fake_wire, tmp_path, monkeypatch, owner,
 ):
     async def run(history):
         client = OfflineAccount(owner)
+        progress = _RecoveryMediaProgress(monkeypatch, client, history)
         authorize = asyncio.Event()
         in_attempt = asyncio.Event()
 
@@ -320,9 +460,9 @@ def test_terminal_transport_recovery_revalidates_and_survives_a_second_drop(
                 assert len(client.connect_calls) == mid - 4
                 assert len(client.connected_receipts) == mid - 3
                 assert client.session is original_session
-                await client.push(mid)
-                await client.push(mid)  # Telegram can repeat the same update.
-                await eventually(lambda: history.contains(PEER, mid))
+                await progress.push(mid)
+                await progress.push(mid)  # Telegram can repeat the same update.
+                await progress.wait_saved(mid)
                 assert history.realtime_cursor(owner, PEER, LIVE["realtime_epoch"]) == mid
             assert client.transport.downloads == [5, 6]
             assert {p.read_bytes() for p in published_photos(tmp_path)} == {payload(5), payload(6)}
@@ -336,6 +476,7 @@ def test_terminal_transport_recovery_revalidates_and_survives_a_second_drop(
 def test_native_auto_reconnect_does_not_open_a_second_transport(fake_wire, tmp_path, monkeypatch, owner):
     async def run(history):
         client = OfflineAccount(owner)
+        progress = _RecoveryMediaProgress(monkeypatch, client, history)
         async with worker(tmp_path, history, monkeypatch, client, owner) as control:
             ready = control.ready
             before = ready.lookup_context(PEER)
@@ -347,9 +488,12 @@ def test_native_auto_reconnect_does_not_open_a_second_transport(fake_wire, tmp_p
             assert client.normal_reconnects == 1 and not client.connect_calls
             assert client.list_event_handlers() == [original_handler]
             check_one_registration(client)
-            await client.push(5)
-            await eventually(lambda: history.contains(PEER, 5))
+            await progress.push(5)
+            await progress.wait_saved(5)
             assert client.transport.downloads == [5]
+            assert history.realtime_cursor(owner, PEER, LIVE["realtime_epoch"]) == 5
+            assert [p.read_bytes() for p in published_photos(tmp_path)] == [payload(5)]
+            assert not history.pending_count() and not history.active_claims()
 
     with closing(DownloadHistory(fake_wire)) as history:
         asyncio.run(run(history))
@@ -453,8 +597,15 @@ def test_user_lifecycle_cancels_an_opening_old_transport(fake_wire, tmp_path, mo
 
 
 def test_other_account_stays_live_while_first_account_recovers(fake_wire, tmp_path, monkeypatch):
+    # This deliberately holds the first connector until the other account
+    # finishes all three stages. The fixture's accelerated 2.5s timeout
+    # would expire before otherwise valid local publication completes.
+    monkeypatch.setattr(client_module, "_MONITOR_RECONNECT_TIMEOUT", PRODUCTION_RECONNECT_TIMEOUT)
+
     async def run(history):
         first, second = OfflineAccount(ACCOUNT), OfflineAccount(SECONDARY)
+        original_session = first.session
+        progress = _RecoveryMediaProgress(monkeypatch, second, history)
         slots = SlotCoordinator()
         slots.configure(make_plan([(owner, 1, [LIVE]) for owner in (ACCOUNT, SECONDARY)]))
         trying, release = asyncio.Event(), asyncio.Event()
@@ -475,9 +626,14 @@ def test_other_account_stays_live_while_first_account_recovers(fake_wire, tmp_pa
                 first.drop(ConnectionError("Only this account's route is broken"))
                 await asyncio.wait_for(trying.wait(), 1.8)
                 assert PEER not in front.ready and PEER in other.ready
-                await second.push(5)
-                await eventually(lambda: history.contains(PEER, 5))
+                await progress.push(5)
+                await progress.wait_saved(5)
+                assert first.session is original_session and len(first.connect_calls) == 1
+                assert first.cancelled_attempts == 0 and not first.is_connected() and PEER not in front.ready
                 assert second.transport.downloads == [5] and not first.transport.downloads
+                assert history.realtime_cursor(SECONDARY, PEER, LIVE["realtime_epoch"]) == 5
+                assert [p.read_bytes() for p in published_photos(tmp_path)] == [payload(5)]
+                assert not history.pending_count() and not history.active_claims()
                 assert other.ready.lookup_context(PEER) is other_context
                 assert second.list_event_handlers() == [same_hook] and not second.connect_calls
                 assert not second.disconnect_calls
@@ -487,6 +643,8 @@ def test_other_account_stays_live_while_first_account_recovers(fake_wire, tmp_pa
             check_one_registration(first)
             check_one_registration(second)
             assert first.is_connected() and second.is_connected() and not second.connect_calls
+            assert first.session is original_session and len(first.connect_calls) == 1
+            assert first.cancelled_attempts == 0
 
     with closing(DownloadHistory(fake_wire)) as history:
         asyncio.run(run(history))
