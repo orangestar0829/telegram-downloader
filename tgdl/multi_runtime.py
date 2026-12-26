@@ -288,8 +288,11 @@ class AccountMonitorRuntime:
                             with self._monitor_controls:
                                 if not scan_stop.is_set():
                                     self._comment_bindings[target] = (source, group)
+                        client = self.client
+                        scope = comment_media.discussion_lookup_scope(self, client, self.account.id, scan_stop)
                         result = await comment_media.scan_comments(
-                            self.client, item=item, bind=bind, **options,
+                            client, item=item, bind=bind,
+                            **({"lookup_scope": scope} if scope is not None else {}), **options,
                         )
                     else:
                         result = await scan_monitor_slice(
@@ -354,7 +357,7 @@ class AccountMonitorRuntime:
         on_unreadable: Callable[[PendingMedia, UnreadableRetry], None] | None = None,
         pause: MonitorPause | None = None, tdln_batches: TdlnBatches | None = None,
         on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
-        prepared_folder=None,
+        prepared_folder=None, comment_generation=None,
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
@@ -386,12 +389,19 @@ class AccountMonitorRuntime:
             # Do not import invites when real-time mode needs to reopen a peer.
             alternate = history.is_media_alternate(peer, mid)
             is_comment = "comment_parent" in item
-            async def resolve_comment():
-                return await comment_media.transfer_comment(self.client, history, item, self.account.id, peer, mid)
+            async def resolve_comment(*, initial=False):
+                client = self.client
+                scope = (comment_media.discussion_lookup_scope(
+                    self, client, self.account.id, comment_generation,
+                ) if initial else None)
+                return await comment_media.transfer_comment(
+                    client, history, item, self.account.id, peer, mid,
+                    **({"lookup_scope": scope} if scope is not None else {}),
+                )
             async def refresh_comment():
-                return (await resolve_comment())[1]
+                return (await resolve_comment(initial=False))[1]
             if is_comment:
-                entity, message = await resolve_comment()
+                entity, message = await resolve_comment(initial=True)
             elif realtime:
                 admission = ClaimedPushAdmission.for_claim(
                     self._realtime_ready, history.path, self.account.id, (peer, mid), claim_token,
@@ -671,6 +681,7 @@ class AccountMonitorRuntime:
                         **({"on_ssd_handoff": handoff_publication}
                            if preview_ssd_handoff and not realtime and tdln_session is None else {}),
                         **({"prepared_folder": prepared_folder} if prepared_folder is not None else {}),
+                        **({"comment_generation": generation} if "comment_parent" in item else {}),
                     ))
                     if isinstance(self._realtime_ready, RealtimeDispatch):
                         task.add_done_callback(self._realtime_ready.task_done)

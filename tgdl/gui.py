@@ -2131,10 +2131,13 @@ class _App(LinkDownloadUI, ManualQueueUI):
                         def bind(source, group):
                             if not scan_stop.is_set():
                                 self._comment_bindings[target] = (source, group)
+                        client = self.client
+                        scope = comment_media.discussion_lookup_scope(self, client, "default", scan_stop)
                         return await comment_media.scan_comments(
-                            self.client, item=item, bind=bind, types=parse_types(item["types"]),
+                            client, item=item, bind=bind, types=parse_types(item["types"]),
                             slice_size=20, match_limit=min(20, remaining), stop_event=scan_stop,
                             should_pause=lambda: gate.interrupted(scan_epoch),
+                            **({"lookup_scope": scope} if scope is not None else {}),
                         )
                     return await scan_monitor_slice(
                         self.client, target=target, types=parse_types(item["types"]),
@@ -2262,6 +2265,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
         from tgdl.slots import SlotCoordinator
         slots = getattr(self, "_slots", None) or SlotCoordinator()
         self._monitor_worker_task = asyncio.current_task()
+        comment_generation = getattr(self, "_monitor_scan_stop", None)
         history = DownloadHistory()
         active = {}
         active_jobs = {}
@@ -2411,12 +2415,17 @@ class _App(LinkDownloadUI, ManualQueueUI):
                         # Real-time mode is only for channels already joined;
                         # legacy scheduled/manual invite behaviour is unchanged.
                         is_comment = "comment_parent" in item
-                        async def resolve_comment():
+                        async def resolve_comment(*, initial=False):
+                            client = self.client
+                            scope = (comment_media.discussion_lookup_scope(
+                                self, client, "default", comment_generation,
+                            ) if initial else None)
                             return await comment_media.transfer_comment(
-                                self.client, history, item, "default", job.peer_id, job.message_id,
+                                client, history, item, "default", job.peer_id, job.message_id,
+                                **({"lookup_scope": scope} if scope is not None else {}),
                             )
                         if is_comment:
-                            entity, message = await resolve_comment()
+                            entity, message = await resolve_comment(initial=True)
                         elif realtime:
                             admission = ClaimedPushAdmission.for_claim(
                                 ready_dispatch, history.path, "default", key, claim_token,
@@ -2470,7 +2479,7 @@ class _App(LinkDownloadUI, ManualQueueUI):
                         folder = (await comment_download_folder(channel_folder, job.peer_id, leaf)
                                   if is_comment else channel_folder / leaf)
                         async def refresh_comment():
-                            return (await resolve_comment())[1]
+                            return (await resolve_comment(initial=False))[1]
                         stats = DownloadStats()
                         pending_transfer = stats
                         path = await _download_with_retry(
