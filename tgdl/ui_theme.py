@@ -67,6 +67,50 @@ def enable_high_dpi() -> None:
             pass
 
 
+def _redraw_window_client(hwnd: int) -> bool:
+    """Repaint the Tk client and its children without requesting a background erase."""
+    import ctypes
+    from ctypes import wintypes
+
+    redraw = ctypes.windll.user32.RedrawWindow
+    redraw.argtypes = (wintypes.HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT)
+    redraw.restype = wintypes.BOOL
+    # RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW
+    return bool(redraw(hwnd, None, None, 0x0001 | 0x0080 | 0x0100))
+
+
+def repaint_after_restore(root: tk.Misc) -> None:
+    """Refresh the main window once on Windows remaps, not on startup or resize."""
+    if sys.platform != "win32":
+        return
+    mapped_once = False
+    pending = False
+
+    def repaint() -> None:
+        nonlocal pending
+        pending = False
+        try:
+            if root.winfo_viewable():
+                _redraw_window_client(root.winfo_id())
+        except (AttributeError, OSError, tk.TclError):
+            # The window may have been destroyed, or Win32 unavailable.
+            pass
+
+    def on_map(event) -> None:
+        nonlocal mapped_once, pending
+        # A Toplevel binding also sees its descendants' Map events.
+        if event.widget is not root:
+            return
+        if not mapped_once:
+            mapped_once = True
+            return
+        if not pending:
+            pending = True
+            root.after_idle(repaint)
+
+    root.bind("<Map>", on_map, add="+")
+
+
 class Theme:
     """Scale helper, fonts and images shared by every window of one root."""
 
@@ -106,7 +150,8 @@ def px(widget: tk.Misc | None, value: float) -> int:
 
 
 def ensure_theme(root: tk.Misc) -> Theme:
-    """Apply the theme to ``root`` once and return the cached :class:`Theme`."""
+    """Apply the theme once per Tk root, even when called with a child widget."""
+    root = root._root()  # ttk elements are shared by the Tk interpreter.
     theme = getattr(root, "_tgdl_theme", None)
     if theme is None:
         theme = Theme(root)
@@ -674,15 +719,20 @@ class ThemedDialogs:
                           initialvalue=initialvalue or "", show=show or "")
 
 
+def centered_position(owner: tk.Misc, width: int, height: int) -> tuple[int, int]:
+    """Top-left corner placing a width x height window over the middle of owner, on screen."""
+    x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
+    y = owner.winfo_rooty() + (owner.winfo_height() - height) // 3
+    x = max(0, min(x, owner.winfo_screenwidth() - width))
+    y = max(0, min(y, owner.winfo_screenheight() - height))
+    return x, y
+
+
 def center_over(win: tk.Toplevel, owner: tk.Misc) -> None:
     """Place a dialog over the middle of its owner, kept on screen."""
     try:
         win.update_idletasks()
-        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
-        x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
-        y = owner.winfo_rooty() + (owner.winfo_height() - height) // 3
-        x = max(0, min(x, win.winfo_screenwidth() - width))
-        y = max(0, min(y, win.winfo_screenheight() - height))
+        x, y = centered_position(owner, win.winfo_reqwidth(), win.winfo_reqheight())
         win.geometry(f"+{x}+{y}")
     except tk.TclError:
         pass

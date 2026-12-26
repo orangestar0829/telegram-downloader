@@ -72,7 +72,7 @@ class Settings:
     proxy_password: str | None = None
     media_concurrency: int = 3
     media_retries: int = 2
-    chunk_concurrency: int = 1
+    chunk_concurrency: int = 1  # Legacy external tdln worker count; native window is automatic.
     media_speed_kib: int = 0
     temp_download_dir: Path | None = None
     session_path: Path | None = None

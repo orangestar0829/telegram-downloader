@@ -43,6 +43,7 @@ _DEFAULT_BUSY_TIMEOUT_MS = 30_000
 _REALTIME_BUSY_TIMEOUT_MS = 25
 _UNREADABLE_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _UNREADABLE_LIMIT = len(_UNREADABLE_RETRY_SECONDS) + 1
+PUSH_RECHECK_SECONDS = 90
 _MEDIA_RETRY_SECONDS = (3600, 6 * 3600, 24 * 3600)
 _MEDIA_ALTERNATE_SECONDS = 90
 _SERVER_DEFERRAL_LIMIT = 3
@@ -76,6 +77,12 @@ class PendingMedia:
     title: str
     kind: str
     base: str
+
+
+@dataclass(frozen=True)
+class PushRecheck(PendingMedia):
+    """A live dispatch may claim only this exact first miss, never a later rung."""
+    first_deadline: float
 
 
 @dataclass(frozen=True)
@@ -113,6 +120,10 @@ class MediaRetry:
 class ServerDeferral:
     streak: int
     stopped: bool
+
+
+class RealtimeSelectionUnavailable(Exception):
+    """The optional queue turn could not read or acquire a claim immediately."""
 
 
 class DownloadHistory:
@@ -611,6 +622,32 @@ class DownloadHistory:
             return queued
 
     @contextmanager
+    def _before_push_race(self) -> Iterator[None]:
+        """Only the candidate query or claim may fail fast, never its cleanup."""
+        if not self._lock.acquire(blocking=False):
+            raise RealtimeSelectionUnavailable
+        try:
+            self._connection.execute("PRAGMA busy_timeout = 0")
+            try:
+                yield
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is not None:
+                    if code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                elif str(exc).partition(":")[0].lower() not in (
+                    # Python 3.10 has no sqlite_errorcode.
+                    "database is busy", "database is locked",
+                    "database table is locked", "database schema is locked",
+                ):
+                    raise
+                raise RealtimeSelectionUnavailable from exc
+            finally:
+                self._connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
+        finally:
+            self._lock.release()
+
+    @contextmanager
     def _realtime_transaction(self, guard=None) -> Iterator[None]:
         # This connection is shared with the ordinary worker. Limit how long
         # new push work can block its loop on another SQLite writer; existing
@@ -772,7 +809,10 @@ class DownloadHistory:
                          limit: int = 16, now: float | None = None,
                          kinds: set[str] | None = None,
                          realtime: bool | None = None,
-                         comment_route: str | None = None) -> list[PendingMedia]:
+                         comment_route: str | None = None,
+                         before_race: bool = False,
+                         defer_retained: tuple[int, ...] = (),
+                         rechecks: dict[int, float] | None = None) -> list[PendingMedia]:
         """Claimable files by canonical peer, constrained to this monitor's media."""
         order = "message_id" if realtime is True else "rowid"
         now = time.time() if now is None else now
@@ -782,10 +822,42 @@ class DownloadHistory:
         route_clause = ("""AND EXISTS (SELECT 1 FROM comment_routes r
                            WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id AND r.route=?)"""
                         if comment_route is not None else "AND p.comment_only=0")
-        with self._lock:
-            return [PendingMedia(*row) for row in self._connection.execute(
+        # Filter before LIMIT, not after a first page of waiting pushes.
+        # Prior unreadable rows and timeout/alternate attempts never use
+        # retained hints and must remain available to the ordinary lookup.
+        wait_clause = ""
+        wait_params = ()
+        if realtime and defer_retained:
+            wait_clause = f"""AND (p.message_id NOT IN ({",".join("?" for _ in defer_retained)})
+                    OR EXISTS (SELECT 1 FROM account_unreadable_media u
+                        WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id)
+                    OR EXISTS (SELECT 1 FROM media_timeout_retry r
+                        WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id))"""
+            wait_params = (*defer_retained, account_id)
+        unreadable = """AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
+                       WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
+                         AND (u.retry_after IS NULL OR u.retry_after>?))"""
+        params = (account_id, now)
+        if rechecks is not None:
+            if not rechecks or not realtime or comment_route is not None:
+                return []
+            # A separate, bounded pass for otherwise hidden jobs. No
+            # ordinary work, expired deadlines or timeout alternates.
+            wait_clause += f""" AND p.message_id IN ({",".join("?" for _ in rechecks)})"""
+            wait_params += tuple(rechecks)
+            pairs = ",".join("(?,?)" for _ in rechecks)
+            unreadable = f"""AND EXISTS (SELECT 1 FROM account_unreadable_media u
+                   WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
+                     AND u.misses=1 AND u.retry_after>?
+                     AND (u.message_id,u.retry_after) IN (VALUES {pairs}))
+                   AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
+                       WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id)"""
+            params += tuple(v for pair in rechecks.items() for v in pair)
+        with self._before_push_race() if before_race else self._lock:
+            return [PushRecheck(*row, rechecks[row[1]]) if rechecks else PendingMedia(*row)
+                    for row in self._connection.execute(
                 f"""SELECT p.peer_id,p.message_id,p.target,p.title,p.kind,p.base
-                   FROM pending_media p WHERE p.peer_id=? {route_clause}
+                   FROM pending_media p WHERE p.peer_id=? {route_clause} {wait_clause}
                    AND NOT (p.peer_id>0 AND p.target=('-'||p.peer_id))
                    AND (? IS NULL OR p.realtime=?)
                    AND (?='' OR p.kind='' OR instr(','||?||',', ','||p.kind||',')>0)
@@ -797,27 +869,35 @@ class DownloadHistory:
                    AND NOT EXISTS (SELECT 1 FROM account_attempt_backoff b
                        WHERE b.account_id=? AND b.peer_id=p.peer_id
                          AND b.message_id=p.message_id AND b.retry_after>?)
-                   AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
-                       WHERE u.account_id=? AND u.peer_id=p.peer_id AND u.message_id=p.message_id
-                         AND (u.retry_after IS NULL OR u.retry_after>?))
+                   {unreadable}
                    {_MEDIA_NOT_READY.format(peer="p.peer_id", message="p.message_id")}
                    {_MONITOR_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    {_SERVER_DEFERRAL_NOT_HELD.format(peer="p.peer_id", message="p.message_id")}
                    ORDER BY p.{order} LIMIT ?""",
-                (peer_id, *((comment_route,) if comment_route is not None else ()), realtime, realtime, selected, selected, now, account_id, now,
-                 account_id, now, now, now, account_id, limit),
+                (peer_id, *((comment_route,) if comment_route is not None else ()), *wait_params,
+                 realtime, realtime, selected, selected, now, account_id, now,
+                 *params, now, now, account_id, limit),
             )]
 
     def try_claim(self, account_id: str, peer_id: int, message_id: int, *,
                   ttl: float = 600, now: float | None = None,
-                  manual_link: bool = False) -> str | None:
+                  manual_link: bool = False, before_race: bool = False,
+                  recheck_after: float | None = None) -> str | None:
         """Return a unique token for this acquisition, not merely for this account."""
         if not 0 < ttl < float("inf"):
             raise ValueError("Lease TTL must be finite and positive")
         token = uuid.uuid4().hex
-        with self._lock, self._connection:
+        with self._before_push_race() if before_race else self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
+            # Keep the real cooldown throughout. A crash, stale selection
+            # or cancelled claim must not unlock ordinary retries.
+            if recheck_after is not None and (
+                manual_link or not self._recheck_matches(
+                    self._connection, account_id, peer_id, message_id, recheck_after, now,
+                )
+            ):
+                return None
             result = self._connection.execute(
                 f"""INSERT INTO download_claims(peer_id,message_id,account_id,expires_at,claim_token)
                    SELECT ?,?,?,?,? WHERE
@@ -845,7 +925,7 @@ class DownloadHistory:
                  manual_link, peer_id, message_id, manual_link, peer_id, message_id, now,
                  peer_id, message_id,
                  account_id, peer_id, message_id, now,
-                 account_id, peer_id, message_id, now,
+                 account_id, peer_id, message_id, now if recheck_after is None else recheck_after,
                  peer_id, message_id, now, now, account_id,
                  peer_id, message_id, manual_link, peer_id, message_id, now),
             )
@@ -989,31 +1069,43 @@ class DownloadHistory:
             ).fetchone() is not None
 
     def begin_media_transfer(self, account_id: str, peer_id: int, message_id: int, *,
-                             token: str, now: float | None = None) -> bool:
+                             token: str, now: float | None = None,
+                             current: Callable[[], bool] | None = None) -> bool:
         """A lease becomes a transfer only after the worker has eligible metadata."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
-            if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
-                return False
-            # A push can time out while this worker is resolving the channel or
-            # reading the message. Recheck the live policy at the transfer boundary.
-            row = self._connection.execute(
-                """SELECT retry_after,fallback_until,fallback_from,fallback_token
-                   FROM media_timeout_retry WHERE peer_id=? AND message_id=?""",
-                (peer_id, message_id),
-            ).fetchone()
-            if row is not None:
-                retry_after, until, origin, spent = row
-                if retry_after is None:
+            if current is not None:
+                # The aged hint may not acquire alternate retry rights, even
+                # if one became available while this file was being staged.
+                # This branch only sets the normal transfer-start marker.
+                if (not current()
+                        or self._retained_claim_state(
+                            self._connection, account_id, peer_id, message_id, token,
+                        ) is not True
+                        or not current()):
                     return False
-                if retry_after > now and spent != token:
-                    if spent is not None or until <= now or origin == account_id:
+            else:
+                if not self._owns_claim_locked(account_id, peer_id, message_id, token, now):
+                    return False
+                # A push can time out while this worker is resolving the channel or
+                # reading the message. Recheck the live policy at the transfer boundary.
+                row = self._connection.execute(
+                    """SELECT retry_after,fallback_until,fallback_from,fallback_token
+                       FROM media_timeout_retry WHERE peer_id=? AND message_id=?""",
+                    (peer_id, message_id),
+                ).fetchone()
+                if row is not None:
+                    retry_after, until, origin, spent = row
+                    if retry_after is None:
                         return False
-                    self._connection.execute(
-                        "UPDATE media_timeout_retry SET fallback_token=? WHERE peer_id=? AND message_id=?",
-                        (token, peer_id, message_id),
-                    )
+                    if retry_after > now and spent != token:
+                        if spent is not None or until <= now or origin == account_id:
+                            return False
+                        self._connection.execute(
+                            "UPDATE media_timeout_retry SET fallback_token=? WHERE peer_id=? AND message_id=?",
+                            (token, peer_id, message_id),
+                        )
             self._connection.execute(
                 "UPDATE download_claims SET transfer_started=1 WHERE peer_id=? AND message_id=?",
                 (peer_id, message_id),
@@ -1251,8 +1343,23 @@ class DownloadHistory:
             ).rowcount == 1
             return resumed or server_deferred or timeout_stopped
 
+    @staticmethod
+    def _recheck_matches(db, account, peer, mid, deadline, now):
+        return (now < deadline <= now + _UNREADABLE_RETRY_SECONDS[0] - PUSH_RECHECK_SECONDS
+                and db.execute(
+                    """SELECT 1 FROM account_unreadable_media u JOIN pending_media p
+                       USING (peer_id,message_id)
+                       WHERE u.account_id=? AND u.peer_id=? AND u.message_id=?
+                         AND u.misses=1 AND u.retry_after=? AND p.realtime=1 AND p.comment_only=0
+                         AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
+                             WHERE r.peer_id=p.peer_id AND r.message_id=p.message_id)""",
+                    (account, peer, mid, deadline),
+                ).fetchone() is not None)
+
     def finish_unreadable_claim(self, account_id: str, peer_id: int, message_id: int, *,
-                                token: str, now: float | None = None) -> UnreadableRetry | None:
+                                token: str, now: float | None = None,
+                                offer_recheck: Callable[[float], bool] | None = None,
+                                recheck_after: float | None = None) -> UnreadableRetry | None:
         """Count a definitive metadata miss and release only this live attempt.
 
         An omitted retry time on the fourth miss means this account no longer
@@ -1261,9 +1368,29 @@ class DownloadHistory:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             now = time.time() if now is None else now
+            if offer_recheck and not self._retained_claim_state(
+                self._connection, account_id, peer_id, message_id, token,
+            ):
+                offer_recheck = None  # Prior miss, timeout retry, hold, or stale lease.
             if not self._release_claim_locked(account_id, peer_id, message_id, token, now):
                 return None
-            return self._record_unreadable_locked(account_id, peer_id, message_id, now)
+            if recheck_after is not None:
+                # The early read is not another failed rung. Restart the
+                # normal first hour only for the exact row we claimed.
+                delay = _UNREADABLE_RETRY_SECONDS[0]
+                changed = self._connection.execute(
+                    """UPDATE account_unreadable_media SET retry_after=?
+                       WHERE account_id=? AND peer_id=? AND message_id=?
+                         AND misses=1 AND retry_after=?""",
+                    (now + delay, account_id, peer_id, message_id, recheck_after),
+                ).rowcount
+                return UnreadableRetry(1, delay) if changed else None
+            retry = self._record_unreadable_locked(account_id, peer_id, message_id, now)
+        # Only the verified live account can opt in, after COMMIT. Other
+        # processes and older versions always see the ordinary first hour.
+        if offer_recheck and retry.misses == 1 and offer_recheck(now + _UNREADABLE_RETRY_SECONDS[0]):
+            return UnreadableRetry(0, PUSH_RECHECK_SECONDS)
+        return retry
 
     def _record_unreadable_locked(self, account: str, peer: int, mid: int, now: float) -> UnreadableRetry:
         key = (account, peer, mid)
@@ -1568,6 +1695,45 @@ class DownloadHistory:
             if path is not None and self._commit_verified_intent(peer, mid, intent, path):
                 recovered.append((peer, mid))
         return recovered
+
+    @staticmethod
+    def retained_realtime_claim(path: Path, account: str, peer: int, mid: int, token: str,
+                                recheck_after: float | None = None) -> bool | None:
+        """Check an explicit lease and optional retention in one read-only snapshot."""
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0.025)) as db:
+            if recheck_after is not None:
+                db.execute("BEGIN")
+                if not DownloadHistory._recheck_matches(db, account, peer, mid, recheck_after, time.time()):
+                    return False
+            return DownloadHistory._retained_claim_state(db, account, peer, mid, token, recheck_after)
+
+    @staticmethod
+    def _retained_claim_state(db, account: str, peer: int, mid: int, token: str,
+                              recheck_after: float | None = None) -> bool | None:
+        now = time.time()
+        row = db.execute(
+            f"""SELECT c.expires_at, EXISTS (SELECT 1 FROM pending_media p
+               WHERE p.peer_id=c.peer_id AND p.message_id=c.message_id
+                 AND p.realtime=1 AND p.comment_only=0
+                 AND NOT EXISTS (SELECT 1 FROM downloaded_media d
+                     WHERE d.peer_id=c.peer_id AND d.message_id=c.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM account_attempt_backoff b
+                     WHERE b.account_id=c.account_id AND b.peer_id=c.peer_id
+                       AND b.message_id=c.message_id AND b.retry_after>?)
+                 AND NOT EXISTS (SELECT 1 FROM account_unreadable_media u
+                     WHERE u.account_id=c.account_id AND u.peer_id=c.peer_id AND u.message_id=c.message_id
+                       AND (? IS NULL OR u.retry_after IS NOT ?))
+                 AND NOT EXISTS (SELECT 1 FROM media_timeout_retry r
+                     WHERE r.peer_id=c.peer_id AND r.message_id=c.message_id)
+                 {_MONITOR_NOT_HELD.format(peer="c.peer_id", message="c.message_id")}
+                 {_SERVER_DEFERRAL_NOT_HELD.format(peer="c.peer_id", message="c.message_id")})
+               FROM download_claims c
+               WHERE c.account_id=? AND c.peer_id=? AND c.message_id=?
+                 AND c.claim_token=? AND c.expires_at>?""",
+            (now, recheck_after, recheck_after, account, peer, mid, token, now),
+        ).fetchone()
+        return bool(row[1]) if row is not None and row[0] > time.time() else None
 
     @staticmethod
     def realtime_push_admission(path: Path, account: str, peer: int, mid: int) -> tuple[bool, str | None, int]:

@@ -612,7 +612,7 @@ class TdlnMedia:
                 progress(size, size)
                 return self.payload, size
 
-            workers = str(max(1, min(8, int(flow.chunks()))))
+            workers = str(max(1, min(8, int(getattr(flow, "external_chunks", flow.chunks)()))))
             if self.peer < 0:
                 # Bot-API-style signed Chat ID. A t.me/c link is channel-only.
                 await run_staging_write(self._write_group_source, path=self.directory)

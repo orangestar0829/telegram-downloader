@@ -348,7 +348,7 @@ def test_media_settings_apply_atomically_and_persist(monkeypatch):
     warnings = []
     app._log = messages.append
     app.messagebox = SimpleNamespace(showwarning=lambda *args: warnings.append(args))
-    monkeypatch.setattr(gui, "read_env_values", lambda: {"media_concurrency": "2", "phone": "saved"})
+    monkeypatch.setattr(gui, "read_env_values", lambda: {"media_concurrency": "2", "phone": "saved", "chunk_concurrency": "1"})
     def persist(values, *, partial=False):
         assert partial
         persisted.append(dict(values))
@@ -383,13 +383,13 @@ def test_media_settings_apply_atomically_and_persist(monkeypatch):
     app.media_speed_kib_var.value = "512"
     app.media_retries_var.value = "4"
     app._apply_media_settings()
-    assert app._monitor_live_chunks == 3
+    assert app._monitor_live_chunks == 1  # Legacy external backend value is not an editable native setting.
     assert app._monitor_live_retries == 4
     assert app._monitor_live_speed_kib == 512
-    assert persisted[-1]["chunk_concurrency"] == "3"
+    assert "chunk_concurrency" not in persisted[-1]
     assert persisted[-1]["media_speed_kib"] == "512"
     assert persisted[-1]["media_retries"] == "4"
-    assert app._media_options() == (3, 4, 3)
+    assert app._media_options() == (3, 4, 1)
 
 
 def test_media_settings_save_failure_keeps_previous_values(monkeypatch):

@@ -151,7 +151,8 @@ def test_account_tag_is_not_repeated_when_print_splits_newline():
         writer.write("\n")
     finally:
         current_account_id.reset(token)
-    assert "".join(out.get_nowait().text for _ in range(2)).count("[账号:" + account_identity.label("acc-b") + "]") == 1
+    assert out.get_nowait().text.count("[账号:" + account_identity.label("acc-b") + "]") == 1
+    assert out.empty()
 
 
 

@@ -34,11 +34,20 @@ from tgdl.downloader import (
 )
 from tgdl.errors import ChannelAccessError
 from tgdl.history import DownloadHistory, PendingMedia, UnreadableRetry
-from tgdl.monitor import MonitorUnreadableSummary, ScheduledScanGate, choose_monitor_download, load_channels
+from tgdl.monitor import (
+    MonitorFolderLookahead, MonitorUnreadableSummary, ScheduledScanGate,
+    choose_monitor_download, load_channels,
+)
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
-from tgdl.realtime_burst import RealtimeBurst, pause_excess_scheduled, realtime_candidates
-from tgdl.slots import SlotCoordinator
-from tgdl.realtime_runtime import LocalPublicationRecovery, RealtimeDispatch, recover_claimed, start_fresh, transfer_push
+from tgdl.realtime_burst import (
+    RealtimeBurst, RealtimeTurn, launch_realtime, pause_excess_scheduled, realtime_candidates,
+)
+from tgdl.slots import SlotCoordinator, ssd_publish_handoff_enabled
+from tgdl.realtime_runtime import (
+    ClaimedPushAdmission, LocalPublicationRecovery, RealtimeDispatch, RealtimeLookupInvalidated,
+    RACE_WAITING, claim_monitor_job, finish_monitor_miss, recover_claimed, resolve_realtime_message,
+    start_fresh, transfer_push,
+)
 from tgdl.qr_auth import login_with_qr
 from tgdl.tdln_backend import scheduled_session, session_key
 from tgdl.tdln_batch import TdlnBatches
@@ -123,6 +132,7 @@ class AccountMonitorRuntime:
         self.on_authenticated = on_authenticated
         self.restore_session_only = restore_session_only
         self.stop_event = threading.Event()
+        self._monitor_transport_settings_stale = threading.Event()
         self._monitor_controls = threading.RLock()
         self._monitor_scan_stop = threading.Event()
         self._monitor_scan_stop.set()
@@ -185,6 +195,12 @@ class AccountMonitorRuntime:
         with self._monitor_controls:
             self._monitor_scan_stop.set()
             self._cancel_transfers_requested.set()
+
+    def invalidate_monitor_transport(self) -> None:
+        # A save during login can precede publication of the owned client.
+        self._monitor_transport_settings_stale.set()
+        if disable := getattr(self.client, "disable_monitor_recovery", None):
+            disable()
 
     def set_download_paths(self, directory: Path, staging: Path | None) -> None:
         """Apply storage settings only to this account's future files."""
@@ -337,11 +353,14 @@ class AccountMonitorRuntime:
         claim_token: str, *, on_claim_committed: Callable[[], None] | None = None,
         on_unreadable: Callable[[PendingMedia, UnreadableRetry], None] | None = None,
         pause: MonitorPause | None = None, tdln_batches: TdlnBatches | None = None,
+        on_ssd_handoff: Callable[[Callable[[], None]], bool] | None = None,
+        prepared_folder=None,
     ) -> None:
         peer, mid = job.peer_id, job.message_id
         cooldown = 0
         server_wait = 0
         unreadable_reply = False
+        admission = None
         retry_reason = None
         pending_transfer = None
         deferred = None
@@ -373,7 +392,15 @@ class AccountMonitorRuntime:
                 return (await resolve_comment())[1]
             if is_comment:
                 entity, message = await resolve_comment()
-            elif realtime or alternate:
+            elif realtime:
+                admission = ClaimedPushAdmission.for_claim(
+                    self._realtime_ready, history.path, self.account.id, (peer, mid), claim_token,
+                )
+                entity, message = await resolve_realtime_message(
+                    self.client, item, job, self._realtime_ready, self._slots, self.account.id,
+                    admission=admission,
+                )
+            elif alternate:
                 from tgdl.realtime import resolve_realtime_peer
                 entity = await resolve_realtime_peer(
                     self.client, target, expected_peer_id=peer,
@@ -388,14 +415,15 @@ class AccountMonitorRuntime:
                     self._next_at[target] = 0
                 self.log("[下载跳过] 监控目标已指向其他频道，重新扫描后再领取")
                 return
-            if not is_comment:
+            if not is_comment and not realtime:
                 message = await self.client.get_messages(entity, ids=mid)
             if getattr(message, "date", None) is None:
                 unreadable_reply = True
                 return
             if preview_policy.skips(message):
                 raise preview_policy.PreviewFiltered
-            history.record_readable_message(self.account.id, peer, mid, token=claim_token)
+            if admission is None or not admission.used_retained:
+                history.record_readable_message(self.account.id, peer, mid, token=claim_token)
             kind = classify_message(message)
             enabled_kinds = {value.strip() for value in item.get("types", "photo,video").split(",")
                              if value.strip()}
@@ -406,6 +434,7 @@ class AccountMonitorRuntime:
             channel_folder = await monitor_download_folder(
                 settings.download_dir, getattr(entity, "title", None) or job.title, entity,
                 account_id=self.account.id,
+                **({"preparation": prepared_folder} if prepared_folder is not None else {}),
             )
             leaf = "photos" if kind == "photo" else "videos"
             folder = (await comment_download_folder(channel_folder, peer, leaf)
@@ -415,7 +444,7 @@ class AccountMonitorRuntime:
                 pause=pause if pause is not None else MonitorPause(),
                 limiter=limiter, chunks=lambda: (
                     limiter.auto_throttle.effective_chunks if limiter.auto_throttle is not None else chunks
-                ),
+                ), tdln_chunks=lambda: chunks,
             )
             pending_transfer = stats
             path = await _download_with_retry(
@@ -426,6 +455,7 @@ class AccountMonitorRuntime:
                 account_id=self.account.id, claim_token=claim_token,
                 on_claim_committed=claim_committed,
                 **({"realtime_ticket": ticket} if ticket is not None else {}),
+                **({"realtime_begin": admission} if admission and admission.push is not None else {}),
                 on_saved=lambda detail: self.on_saved(
                     self.account.id, f"[{label}] [{job.title}] {detail}"
                 ),
@@ -435,6 +465,7 @@ class AccountMonitorRuntime:
                     done, total, state, *rate
                 ),
                 monitor_flow=flow,
+                **({"on_ssd_handoff": on_ssd_handoff} if on_ssd_handoff is not None else {}),
                 **({"refresh_message": refresh_comment,
                     "progress_source": comment_media.progress_source(entity, item)} if is_comment else {}),
                 **({"scheduled_tdln_settings": settings, "tdln_batches": tdln_batches}
@@ -455,6 +486,8 @@ class AccountMonitorRuntime:
                 cooldown = 300
         except asyncio.CancelledError:
             raise
+        except RealtimeLookupInvalidated:
+            return  # finally releases the claim without backoff.
         except preview_policy.PreviewFiltered:
             await finish_file_write(history.discard_filtered_claim, self.account.id, peer, mid, token=claim_token)
         except DownloadLeaseLost:
@@ -512,7 +545,7 @@ class AccountMonitorRuntime:
                 if result is not None and result.stopped:
                     self.log(f"[多次限流等待、未完成] {job.title}/{job.message_id}｜已暂停自动重试，请在「下载重试」处理")
             elif unreadable_reply:
-                retry = history.finish_unreadable_claim(self.account.id, peer, mid, token=claim_token)
+                retry = finish_monitor_miss(history, self.account.id, job, claim_token, admission)
                 if retry is not None and on_unreadable is not None:
                     on_unreadable(job, retry)
             else:
@@ -526,6 +559,8 @@ class AccountMonitorRuntime:
         history = DownloadHistory(self.registry.root / "tgdl_download_history.sqlite3")
         active: dict[tuple[int, int], tuple[asyncio.Task, str, float, str]] = {}
         active_slots = {}
+        saving_slots = {}
+        preview_ssd_handoff = ssd_publish_handoff_enabled()
         active_jobs = {}
         pauses: dict[tuple[int, int], MonitorPause] = {}
         paused_since: dict[tuple[int, int], float] = {}
@@ -552,6 +587,7 @@ class AccountMonitorRuntime:
         account_id = self.account.id
         tdln_batches = TdlnBatches()
         tdln_turns = TdlnChannelTurns()
+        folder_lookahead = MonitorFolderLookahead()
 
         def progress_state(key, status):
             if self.on_progress_state is not None:
@@ -577,7 +613,8 @@ class AccountMonitorRuntime:
             pauses[key].resume()
             return True
 
-        def launch(item, job, generation, limit, *, realtime=False, borrow=False):
+        def launch(item, job, generation, limit, *, realtime=False, borrow=False, turn=RealtimeTurn.DISTINCT,
+                   candidates=()):
             nonlocal last_realtime_peer
             storage = self._configured_paths
             transfer_settings = settings if storage is None else replace(
@@ -591,23 +628,52 @@ class AccountMonitorRuntime:
                 scheduled_comment="comment_parent" in item,
                 realtime_item=item if realtime else None, tdln_session=tdln_session,
                 tdln_group=tdln_batches if tdln_session is not None else None,
+                uncovered_only=realtime and turn is not RealtimeTurn.RACE,
             )
             if slot is None:
                 return False
             token = None
             try:
-                token = history.try_claim(account_id, *key)
+                token = claim_monitor_job(
+                    history, self._realtime_ready, account_id, job, before_race=turn is RealtimeTurn.PROBE,
+                )
                 with self._monitor_controls:
                     if (token is None or not self.monitoring
                             or self._monitor_scan_stop is not generation):
                         return False
                     pause = MonitorPause()
+
+                    def handoff_publication(release_turn) -> bool:
+                        permit = active_slots.get(key)
+                        if (self.stop_event.is_set() or generation.is_set() or key in retiring
+                                or pause.requested or permit is None
+                                or not slots.handoff_scheduled_publication(
+                                    permit, release_turn=release_turn,
+                                )):
+                            return False
+                        saving_slots[key] = active_slots.pop(key)
+                        _task, target, began, _claim = active[key]
+                        occupancy[target] = occupancy.get(target, 0.0) + max(
+                            0.0, time.monotonic() - began
+                        )
+                        if isinstance(self._realtime_ready, RealtimeDispatch):
+                            self._realtime_ready.queued.set()
+                        return True
+
+                    prepared_folder = (folder_lookahead.prepare(
+                        item, job, transfer_settings.download_dir, generation, candidates, active,
+                    ) if not realtime and tdln_session is None else None)
                     task = asyncio.create_task(self._transfer(
                         history, item, job, transfer_settings, limiter, retries, chunks, token,
                         on_claim_committed=lambda: committed.add(token),
                         on_unreadable=unreadable_log.add, pause=pause,
                         tdln_batches=tdln_batches if tdln_session is not None else None,
+                        **({"on_ssd_handoff": handoff_publication}
+                           if preview_ssd_handoff and not realtime and tdln_session is None else {}),
+                        **({"prepared_folder": prepared_folder} if prepared_folder is not None else {}),
                     ))
+                    if isinstance(self._realtime_ready, RealtimeDispatch):
+                        task.add_done_callback(self._realtime_ready.task_done)
                     active[key] = (task, item["target"], time.monotonic(), token)
                     slots.file_tasks.track(key, account_id, task)
                     active_slots[key] = slot
@@ -653,6 +719,8 @@ class AccountMonitorRuntime:
                         continue
                     del active[key]
                     slots.release(active_slots.pop(key, None))
+                    saving = saving_slots.pop(key, None)
+                    slots.release(saving)
                     retiring.discard(key)
                     committed.discard(token)
                     burst.finished(key)
@@ -663,7 +731,7 @@ class AccountMonitorRuntime:
                     staged_jobs.discard(key)
                     if key in realtime_jobs:
                         realtime_jobs.discard(key)
-                    elif key not in paused_since:
+                    elif saving is None and key not in paused_since:
                         occupancy[target] = occupancy.get(target, 0) + max(0, now - began)
                     paused_since.pop(key, None)
                     progress_state(key, "结束")
@@ -716,7 +784,7 @@ class AccountMonitorRuntime:
                         governor = limiter.bind_auto_throttle(log=self.log)
                         governor_generation = generation
                         self._monitor_throttle = governor
-                    governor.set_flow_ceiling(workers, chunks)
+                    governor.set_transport_ceiling(workers, chunks, self.client)
                     governor.configure(manual_kib=manual_kib, enabled=auto_throttle)
                     last_refresh = now
                 try:
@@ -797,15 +865,29 @@ class AccountMonitorRuntime:
                     with self._monitor_controls:
                         if self._monitor_scan_stop is generation and not generation.is_set():
                             self._scheduled_scan_gate.publish(not ordinary_capacity or bool(recovering))
-                    live = getattr(self, "_realtime_ready", None)
-                    fresh = (start_fresh(live, slots, account_id, file_cap, active)
+                    live = getattr(self, "_realtime_ready", ())
+                    after_peer = last_realtime_peer if file_cap < workers else None
+
+                    def fill_live(*, before_race=False):
+                        return launch_realtime(
+                            channels, live, slots, history, account_id, file_cap, active, burst,
+                            lambda item, job, borrow, turn: launch(item, job, generation, file_cap,
+                                                                   realtime=True, borrow=borrow, turn=turn),
+                            after_peer=after_peer, before_race=before_race,
+                        )
+
+                    fresh = (start_fresh(live, slots, account_id, file_cap, active, burst, True)
                              if not generation.is_set() and not self.stop_event.is_set() else None)
+                    if fresh is RACE_WAITING:
+                        if fill_live(before_race=True) or generation.is_set() or self.stop_event.is_set():
+                            continue
+                        fresh = start_fresh(live, slots, account_id, file_cap, active, burst)
                     if fresh is not None:
                         key, permit, push = fresh
                         pause = MonitorPause()
                         storage = self._configured_paths
                         flow = MonitorFlow(pause=pause, limiter=limiter,
-                                           chunks=lambda: governor.effective_chunks)
+                                           chunks=lambda: governor.effective_chunks, tdln_chunks=lambda: chunks)
                         task = asyncio.create_task(transfer_push(
                             push, ready=live, slots=slots, client=self.client, account=account_id,
                             root=settings.download_dir if storage is None else storage[0],
@@ -817,6 +899,8 @@ class AccountMonitorRuntime:
                         ))
                         active[key] = (task, push.item["target"], time.monotonic(), None)
                         slots.file_tasks.track(key, account_id, task, unqueued_job=push.job)
+                        if isinstance(live, RealtimeDispatch):
+                            task.add_done_callback(live.task_done)
                         active_slots[key] = permit
                         active_jobs[key] = push.job
                         pauses[key] = pause
@@ -831,15 +915,10 @@ class AccountMonitorRuntime:
                         else:
                             await asyncio.sleep(0.25)
                         continue
-                    ready = getattr(self, "_realtime_ready", ())
-                    after_peer = last_realtime_peer if file_cap < workers else None
-                    if any(launch(item, job, generation, file_cap, realtime=True)
-                           for item, job in realtime_candidates(
-                               channels, ready, slots, history, account_id, file_cap, active, after_peer=after_peer,
-                           )):
+                    if fill_live():
                         continue
                     overflow = list(realtime_candidates(
-                        channels, ready, slots, history, account_id, workers, active, borrow=True,
+                        channels, live, slots, history, account_id, workers, active, borrow=True,
                         after_peer=after_peer,
                     )) if ordinary_capacity else []
                     if not overflow or burst.ordinary_turn:
@@ -929,7 +1008,7 @@ class AccountMonitorRuntime:
                                 if resume(key, file_cap):
                                     self.log(f"[调度] {active[key][1]}：恢复定时下载")
                                     continue
-                            elif launch(item, job, generation, file_cap):
+                            elif launch(item, job, generation, file_cap, candidates=channel_jobs):
                                 continue
                         elif overflow:
                             # No eligible ordinary job needs the return turn.
@@ -941,8 +1020,10 @@ class AccountMonitorRuntime:
                 except Exception as exc:
                     self.log(f"[下载调度异常] {type(exc).__name__}: {exc}")
                 live = getattr(self, "_realtime_ready", None)
-                if isinstance(live, RealtimeDispatch) and live.service is not None:
-                    await live.wait(0.1 if burst.preempted else 0.25 if active else 1)
+                if isinstance(live, RealtimeDispatch):
+                    await live.wait(
+                        0.1 if burst.preempted else 0.25 if active else 1 if live.service is not None else 0.8
+                    )
                 else:
                     await asyncio.sleep(0.1 if burst.preempted else 0.25 if active else 0.8)
         finally:
@@ -957,7 +1038,7 @@ class AccountMonitorRuntime:
                 )
             for line in unreadable_log.drain(force=True):
                 self.log(line)
-            for slot in active_slots.values():
+            for slot in (*active_slots.values(), *saving_slots.values()):
                 slots.release(slot)
             for key in active:
                 progress_state(key, "结束")
@@ -1086,6 +1167,7 @@ class AccountMonitorRuntime:
                 get_client=lambda: self.client, active=lambda: self.monitoring,
                 # A restart replaces the stop event: old operations retain their generation.
                 generation=lambda: self._monitor_scan_stop,
+                recovery_allowed=lambda: not self._monitor_transport_settings_stale.is_set(),
                 finished=lambda: self.stop_event.is_set() and not self.monitoring_draining,
                 draining=lambda: self.monitoring_draining and not self._cancel_transfers_requested.is_set(),
                 path=self.registry.root / "tgdl_download_history.sqlite3", log=self.log,

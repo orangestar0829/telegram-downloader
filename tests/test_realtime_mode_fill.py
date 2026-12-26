@@ -8,7 +8,7 @@ import pytest
 
 from tests.test_realtime_channel_pause import video
 from tests.test_realtime_lifecycle import (
-    ACCOUNT, GROUP, PEER, TARGET, OfflineTelegram, eventually, make_app, payload, stop_monitor,
+    ACCOUNT, GROUP, PEER, TARGET, OfflineTelegram, eventually, fresh_admission, make_app, payload, stop_monitor,
 )
 from tgdl import gui, multi_runtime
 from tgdl.history import DownloadHistory, PendingMedia
@@ -115,10 +115,11 @@ def test_switch_to_realtime_uses_free_slot_while_old_video_drains(
                 assert load_channels(monitor_path)[0]["mode"] == "realtime"
                 await eventually(lambda: PEER in ready)
                 await client.push(2)  # Same-file duplicate must not launch.
-                if delivery == "fresh_push":
-                    client.server[3] = video(3)
-                    await client.push(3)
-                await eventually(lambda: history.contains(PEER, 3))
+                with fresh_admission(monkeypatch, ready, 3, enabled=delivery == "fresh_push"):
+                    if delivery == "fresh_push":
+                        client.server[3] = video(3)
+                        await client.push(3)
+                    await eventually(lambda: history.contains(PEER, 3))
                 assert not history.contains(PEER, 2)
                 assert app._slots.base_in_use(owner) <= workers
                 assert client.downloads == [2, 3]
