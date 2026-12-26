@@ -577,6 +577,9 @@ def test_two_accounts_can_concurrently_download_one_push_but_publish_once(tmp_pa
             await asyncio.wait_for(tasks[0], 3)
             files = published_photos(root)
             assert len(files) == 1 and files[0].read_bytes() == payload(99)
+            assert ledger._connection.execute("""SELECT account_id, source_kind, source_id, peer_id,
+                message_id, saved_bytes FROM download_completion_events""").fetchall() == [
+                    ("b", "realtime", PEER, PEER, 99, len(payload(99)))]
             assert [progress[a][-1][4] for a in ("a", "b")] == ["已跳过", "完成"]
             for events in progress.values():
                 assert {e[0] for e in events} == {f"{PEER}:99:{job.base}"}

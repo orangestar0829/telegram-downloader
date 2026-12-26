@@ -18,6 +18,7 @@ from typing import Any
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
 from tgdl import preview_policy
+from tgdl.download_ledger import completion_source
 from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import Account, AccountRegistry
 from tgdl import comment_media
@@ -453,6 +454,10 @@ class AccountMonitorRuntime:
                 stats, skip_existing=True, retries=retries,
                 chunk_concurrency=chunks, history=history, peer_id=peer,
                 account_id=self.account.id, claim_token=claim_token,
+                completion_context=completion_source(
+                    self.account.id, "comment" if is_comment else "realtime" if realtime else "scheduled",
+                    getattr(entity, "id", None) if is_comment else peer,
+                    getattr(entity, "title", None) or (None if is_comment else job.title)),
                 on_claim_committed=claim_committed,
                 **({"realtime_ticket": ticket} if ticket is not None else {}),
                 **({"realtime_begin": admission} if admission and admission.push is not None else {}),

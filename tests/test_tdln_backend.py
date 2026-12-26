@@ -723,6 +723,10 @@ def test_scheduled_dispatcher_passes_photos_to_tdln_for_either_account(monkeypat
             await asyncio.wait_for(child_done.wait(), 5)
             await asyncio.wait_for(published.wait(), 5)
             assert all(ledger.contains(CHANNEL, mid) for mid in ids)
+            events = ledger._connection.execute("""SELECT account_id, source_kind, source_id, message_id,
+                engine, saved_bytes, resumed_payload_bytes FROM download_completion_events ORDER BY message_id""").fetchall()
+            assert events == [("secondary" if secondary else "default", "scheduled", CHANNEL, mid, "tdln",
+                               len(f"test-media-{mid}".encode()), 0) for mid in sorted(ids)]
             assert len(calls) == 2 and not client.downloads
             for mid in ids:
                 assert next(settings.download_dir.rglob(f"post{mid}.jpg")).read_bytes() == f"test-media-{mid}".encode()
