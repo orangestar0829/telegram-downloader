@@ -1,4 +1,4 @@
-"""One optional, bounded official media-only transport per native account.
+"""Up to seven more official media-only connections per DC of a native account.
 
 This module deliberately does not establish accounts, read/write sessions,
 expand the media request budget, or own file dispatch/publication policy.
@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 import time
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import copy
 from dataclasses import dataclass
 from weakref import ref
@@ -30,15 +31,21 @@ from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaTransferFailure
 
 CONNECT_SECONDS = 5.0
 IDLE_SECONDS = 60.0
-REOPEN_COOLDOWN_SECONDS = 60.0
 DRAIN_GRACE_SECONDS = 30.0
+# A connection removed for timeouts may still answer what it already accepted.
+# After this long the rest is sent again on the remaining connections.
+TIMEOUT_DRAIN_SECONDS = 8.0
+CONFIG_RETRY_SECONDS = 120.0
+CONFIG_RENEW_SECONDS = 300.0
 MAX_REVOKED_IDENTITIES = 64
 EXPERIMENT_ENV = "TGDL_NATIVE_MEDIA_ASSIST"
 
 
 def experiment_enabled() -> bool:
-    # The experimental switch changes no membership or network budget.
-    return os.environ.get(EXPERIMENT_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    # On unless switched off. It changes no membership.
+    return os.environ.get(EXPERIMENT_ENV, "").strip().lower() not in {"0", "false", "no", "off"}
+
+
 _TCP_CONNECTIONS = (ConnectionTcpFull, ConnectionTcpAbridged, ConnectionTcpIntermediate)
 _AUTH_ERRORS = tuple(t for name in (
     "AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyInvalidError",
@@ -119,6 +126,35 @@ class _AuthorizedMediaSender(MTProtoSender):
         raise MediaAssistUnavailable("原有授权不可核实，未启用辅助媒体线")
 
 
+async def close_sender(sender, error=None) -> None:
+    """Close a connection of our own; `error` goes to its unanswered requests."""
+    wire = sender._connection
+    try:
+        if error is None:
+            await sender.disconnect()
+        else:
+            # Pinned sender.disconnect cancels its own reconnect task
+            # before terminal _disconnect. Preserve that lifecycle but
+            # supply the real local generation-loss error for consumers.
+            if sender._reconnect_task is not None:
+                sender._reconnect_task.cancel()
+                await asyncio.gather(sender._reconnect_task, return_exceptions=True)
+            await sender._disconnect(error=error)
+    finally:
+        # Pinned connect may be cancelled after publishing a writer but
+        # before Connection._connected. Only our extra writer is owned.
+        writer = getattr(wire, "_writer", None)
+        if writer is not None and not writer.is_closing():
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=CONNECT_SECONDS)
+            except (OSError, asyncio.TimeoutError):
+                pass
+        ended = sender._disconnected
+        if ended.done() and not ended.cancelled():
+            ended.exception()  # Its requests already carry this error.
+
+
 def _key_identity(sender):
     # The pinned library has already derived this identity. Do not read
     # raw key bytes, serialize the holder, or put the identity in logs.
@@ -149,31 +185,41 @@ class _AuthorizationIdentity:
 
 
 @dataclass(eq=False)
-class _Auxiliary:
+class _Pool:
+    """The connections of one DC, for one generation of its original connection."""
     primary: MTProtoSender
     connection: object
     primary_loop: object
     dc: int
-    endpoint: types.DcOption
     authorization: _AuthorizationIdentity
+    routes: SenderPoolPolicy
+    last_used: float
+    on_primary_end: object = None
+
+
+@dataclass(eq=False)
+class _Auxiliary:
+    pool: _Pool
+    endpoint: types.DcOption
     sender: MTProtoSender | None = None
-    initializing: bool = False
-    first_enqueued: bool = False
+    setup: asyncio.Task | None = None
+    trial: bool = False  # One request is proving this connection.
+    trial_raw: asyncio.Future | None = None
     ready: bool = False
     retiring: bool = False
-    reusable: bool = False
     calls: int = 0
     idle_timer: asyncio.TimerHandle | None = None
     drain_timer: asyncio.TimerHandle | None = None
     close_task: asyncio.Task | None = None
-    primary_watch: asyncio.Task | None = None
     terminal_error: Exception | None = None
-    routes: SenderPoolPolicy | None = None
+
+
+def _auxiliary(sender) -> _Auxiliary | None:
+    return getattr(sender, "_tgdl_media_assist_member", None)
 
 
 @dataclass(eq=False)
 class _SelectedCall:
-    auxiliary: _Auxiliary | None
     finished: bool = False
     raised: BaseException | None = None
     authorization_error: BaseException | None = None
@@ -193,11 +239,14 @@ class MediaAssist:
         self._config_signature = None
         self._config_conflict = False
         self._config_pending = {}
-        self.attempted = False
-        self.retry_after = 0.0
+        self._config_request: asyncio.Task | None = None
+        self._config_due = -math.inf
+        self._endpoints = {}
         self.closed = False
-        self.aux: _Auxiliary | None = None
-        self.setup: asyncio.Task | None = None
+        self._pools: dict[int, _Pool] = {}
+        self._former: dict[int, _Pool] = {}
+        self.members: list[_Auxiliary] = []  # Every extra connection not yet closed.
+        self._refused = set()  # Media endpoints that do not know the existing key.
         self.fatal: BaseException | None = None
         self._fatal_context = None
         self._invalid_context = None
@@ -271,9 +320,8 @@ class MediaAssist:
             self._config_signature = signature
         self.config = result if not self._config_conflict else None
         self._config_source = source
-        a = self.aux
-        if a is not None and not self._endpoint_current(a):
-            self._request_retire(a, "原媒体专用端点已无法核实，停止新的分派")
+        self._endpoints.clear()
+        self._drop_unverified()
 
     def _refresh_authorization(self):
         # Raw Future completion precedes its scheduled observer. A main
@@ -360,11 +408,11 @@ class MediaAssist:
         # The raw may have entered the real sender before this helper
         # existed. Re-evaluate the current/pending trial's exact identity
         # when its true result arrives, regardless of sender object/DC.
-        a = self.aux
-        return bool(a is not None and a.authorization.context == context
-                    and identity.key_id == a.authorization.key_id
-                    and _key_identity(a.primary) == identity.key_id
-                    and (a.sender is None or _key_identity(a.sender) == identity.key_id))
+        return any(a.pool.authorization.context == context
+                   and identity.key_id == a.pool.authorization.key_id
+                   and _key_identity(a.pool.primary) == identity.key_id
+                   and (a.sender is None or _key_identity(a.sender) == identity.key_id)
+                   for a in self.members)
 
     def _remember_revoked(self, identity):
         credential = identity.credential
@@ -376,11 +424,9 @@ class MediaAssist:
             # Permanently stop media for this one runtime instance, not an
             # unrelated account instance or its normal control/ACK path.
             self._identity_capacity_exhausted = True
-            self.attempted = True
             self._log_event("本地媒体授权身份保护记录已满，停止本实例媒体准入")
             self.owner._tgdl_transport.authorization_invalidated(MediaAuthorizationCapacityUnavailable)
-            if self.aux is not None:
-                self._request_retire(self.aux, "本地媒体授权身份保护记录已满，停止辅助试用")
+            self._drain_all("本地媒体授权身份保护记录已满，停止使用额外连接")
             return
         self._revoked_keys.add(credential)
         self.owner._tgdl_transport.authorization_identity_changed()
@@ -399,8 +445,7 @@ class MediaAssist:
         self._log_event("服务端确认关联媒体授权失效，停止本实例原生媒体准入")
         self.owner.disable_monitor_recovery()
         self.owner._tgdl_transport.authorization_invalidated()
-        if self.aux is not None:
-            self._request_retire(self.aux, "已确认关联授权异常，停止辅助线分派")
+        self._drain_all("已确认关联授权异常，停止使用额外连接")
 
     def _route_valid(self, primary, dc) -> bool:
         if (self.closed or not isinstance(primary, MTProtoSender) or not dc
@@ -424,27 +469,29 @@ class MediaAssist:
                 and self._owner_context() is not None and _key_identity(primary) is not None
                 and self._route_valid(primary, dc))
 
-    def _current_primary(self, a: _Auxiliary) -> bool:
-        return bool(supplied_sender_gate(a.primary) is self.owner._tgdl_transport
-                    and (a.sender is None or supplied_sender_gate(a.sender) is self.owner._tgdl_transport)
-                    and self._base_valid(a.primary, a.dc) and a.primary._connection is a.connection
-                    and a.primary._send_loop_handle is a.primary_loop
-                    and a.authorization.context == self._owner_context()
-                    and a.authorization.key_id == _key_identity(a.primary)
-                    and (a.sender is None or a.authorization.key_id == _key_identity(a.sender)))
+    def _current(self, pool: _Pool) -> bool:
+        return bool(supplied_sender_gate(pool.primary) is self.owner._tgdl_transport
+                    and self._base_valid(pool.primary, pool.dc) and pool.primary._connection is pool.connection
+                    and pool.primary._send_loop_handle is pool.primary_loop
+                    and pool.authorization.context == self._owner_context()
+                    and pool.authorization.key_id == _key_identity(pool.primary))
 
-    def _qualifies(self, primary, dc, scope) -> bool:
-        return (supplied_sender_gate(primary) is self.owner._tgdl_transport
-                and not self.media_authorization_blocked(self.authorization_identity(primary, dc)) and self._base_valid(primary, dc)
-                and not self.owner._tgdl_media_waits.has_active_wait()
-                and self.owner._tgdl_transport.wants_assist(dc, scope, primary))
+    def _usable(self, a: _Auxiliary) -> bool:
+        return bool(not self.closed and not a.retiring and self._current(a.pool) and self._endpoint_current(a)
+                    and (a.sender is None or (supplied_sender_gate(a.sender) is self.owner._tgdl_transport
+                                              and _key_identity(a.sender) == a.pool.authorization.key_id)))
 
     def _endpoint(self, primary, dc):
         self._refresh_config()
-        if not self._base_valid(primary, dc) or not self._source_current(self._config_source):
+        if self.config is None or not self._base_valid(primary, dc) or not self._source_current(self._config_source):
             return None
-        endpoint=verified_endpoint(self.config, dc=dc, ipv6=bool(self.owner._use_ipv6), now=time.time())
-        if (endpoint is not None and primary is self.owner._sender
+        now, ipv6 = time.time(), bool(self.owner._use_ipv6)
+        if (dc, ipv6) not in self._endpoints:
+            self._endpoints[dc, ipv6] = verified_endpoint(self.config, dc=dc, ipv6=ipv6, now=now)
+        endpoint = self._endpoints[dc, ipv6]
+        if endpoint is None or self.config.expires.timestamp() <= now:
+            return None
+        if (primary is self.owner._sender
                 and _address(endpoint.ip_address) == _address(primary._connection._ip)
                 and endpoint.port == primary._connection._port):
             return None  # Never open a second parallel main-control endpoint.
@@ -454,7 +501,26 @@ class MediaAssist:
         # A newer or now expired official Config can revoke our choice.
         # Stop new dispatch to the old address; previously accepted raw
         # requests still retain their proven transport lifetime.
-        return _same_endpoint(self._endpoint(a.primary, a.dc), a.endpoint)
+        return _same_endpoint(self._endpoint(a.pool.primary, a.pool.dc), a.endpoint)
+
+    def _config_ending(self) -> bool:
+        return (self.config is None or not self._source_current(self._config_source)
+                or self.config.expires.timestamp() - time.time() < CONFIG_RENEW_SECONDS)
+
+    def _renew_config(self) -> None:
+        """Ask for the official endpoints again once the known ones go stale."""
+        now = time.monotonic()
+        if now < self._config_due or (self._config_request is not None and not self._config_request.done()):
+            return
+        self._config_due = now + CONFIG_RETRY_SECONDS
+        # Not a part of the media call that noticed it.
+        self._config_request = Context().run(asyncio.create_task, self._fetch_config())
+
+    async def _fetch_config(self) -> None:
+        try:
+            await self.owner(functions.help.GetConfigRequest())
+        except Exception as exc:
+            self._log_event(f"官方端点列表未能更新（{type(exc).__name__}），稍后再试")
 
     def owns(self, sender) -> bool:
         return getattr(sender, "_tgdl_media_assist_owner", None) is self
@@ -462,141 +528,190 @@ class MediaAssist:
     def can_send(self, sender, scope) -> bool:
         if not self.owns(sender):
             return True
-        a = self.aux
-        return bool(a is not None and a.sender is sender and not a.retiring and self._current_primary(a)
-                    and self._endpoint_current(a) and sender.is_connected() and not sender._reconnecting
-                    and not self.owner._tgdl_media_waits.has_active_wait()
-                    and self.owner._tgdl_transport.assist_safe(a.dc, scope))
+        return bool(self._usable(_auxiliary(sender)) and sender.is_connected() and not sender._reconnecting)
+
+    def moved(self, sender, error) -> bool:
+        """Is this failure only the loss of one extra connection?
+
+        The request then never got an answer, and its caller never got a
+        block: it is simply sent again on one of the remaining connections.
+        """
+        if self.closed or not self.owns(sender):
+            return False
+        if isinstance(error, MediaAssistUnavailable):
+            return True
+        if isinstance(error, _AUTH_ERRORS):
+            return not isinstance(error, _SHARED_AUTH_LOST)
+        return not sender.is_connected() and not isinstance(error, (errors.RPCError, MediaAuthorizationUnavailable))
+
+    def _of(self, pool: _Pool) -> list[_Auxiliary]:
+        return [a for a in self.members if a.pool is pool]
+
+    def _pool(self, primary, dc) -> _Pool | None:
+        pool = self._pools.get(dc)
+        if pool is not None:
+            if self._current(pool):
+                return pool if pool.primary is primary else None
+            self._end(pool, "原媒体连接代际已变化，关闭额外连接")
+        gate = self.owner._tgdl_transport
+        identity = self.authorization_identity(primary, dc)
+        if (supplied_sender_gate(primary) is not gate or not self._base_valid(primary, dc)
+                or self.media_authorization_blocked(identity)):
+            return None
+        routes = SenderPoolPolicy(gate, dc, retire=self._timed_out)
+        now = gate._clock()
+        former = self._former.get(dc)
+        if former is not None and now - former.last_used < IDLE_SECONDS:
+            routes.inherit(former.routes)  # A reconnect does not forgive earlier timeouts.
+        try:
+            routes.register(primary)
+            gate.set_route_policy(routes)
+        except ValueError:
+            return None
+        self._former.pop(dc, None)
+        pool = _Pool(primary, primary._connection, primary._send_loop_handle, dc, identity, routes, now)
+        # Observes the exact original sender's real loop. When that ends, only
+        # the independently owned extra connections are closed.
+        pool.on_primary_end = lambda _: self._end(pool, "原媒体连接代际已终止，关闭额外连接")
+        pool.primary_loop.add_done_callback(pool.on_primary_end)
+        self._pools[dc] = pool
+        return pool
+
+    def _end(self, pool: _Pool, reason: str) -> None:
+        if self._pools.get(pool.dc) is not pool:
+            return
+        del self._pools[pool.dc]
+        self._former[pool.dc] = pool
+        pool.primary_loop.remove_done_callback(pool.on_primary_end)
+        self.owner._tgdl_transport.clear_route_policy(pool.routes)
+        for a in self._of(pool):
+            self._close(a, reason)
 
     def select(self, primary, request, scope):
         if (not self.enabled or self.closed or not isinstance(request, functions.upload.GetFileRequest)
                 or scope is None or not scope.summary):
             return primary
-        dc = actual_media_dc(self.owner, primary)
-        a = self.aux
-        if a is not None:
-            if (not self._current_primary(a) or not self._endpoint_current(a)
-                    or self.owner._tgdl_media_waits.has_active_wait()):
-                self._request_retire(a, "主链代际变化或服务端等待，已停止分派辅助线")
-            if self.setup is not None:
-                # _connect owns a partially constructed sender. No request
-                # may select it until its original socket AND wrapped first
-                # media path have both been installed; primary continues.
-                if a.retiring:
-                    self.setup.cancel()
-                return primary
-            if a.primary is primary and not self.owner._tgdl_transport.assist_safe(dc, scope):
-                self._request_retire(a,"现有自动降档或主动限速，停止辅助线分派")
-            if (not a.retiring and a.sender is not None and not a.sender.is_connected()):
-                self._request_retire(a, "辅助媒体连接已终止")
-            if (a.primary is primary and a.sender is not None and not a.retiring
-                    and self._current_primary(a) and not self.owner._tgdl_media_waits.has_active_wait()
-                    and self.owner._tgdl_transport.may_use_assist(dc,scope)):
-                if not a.ready:
-                    if a.initializing:
-                        return primary
-                    a.initializing = True
-                elif a.routes is None or a.routes.choose(request.limit) is not a.sender:
-                    return primary
-                a.calls += 1
-                self._touch(a)
-                return a.sender
+        pool = self._pool(primary, actual_media_dc(self.owner, primary))
+        if pool is None:
             return primary
-        if self.attempted or time.monotonic() < self.retry_after:
-            return primary
-        if not self._qualifies(primary, dc, scope):
-            self._log_once("尚无连续健康满窗需求，沿用原连接")
-            return primary
-        endpoint = self._endpoint(primary, dc)
-        if endpoint is None:
-            self._log_once("无同DC已验证兼容媒体专用端点，沿用原连接")
-            return primary
-        self.attempted = True  # A failed/pressured trial never loops in this runtime.
-        a = self.aux = _Auxiliary(primary, primary._connection, primary._send_loop_handle, dc, endpoint,
-                                  self.authorization_identity(primary, dc))
-        self.setup = asyncio.create_task(self._open(a, endpoint, scope))
-        return primary  # Existing transfer always continues during setup.
+        now = self.owner._tgdl_transport._clock()
+        if now - pool.last_used >= IDLE_SECONDS:
+            pool.routes.forget()
+        pool.last_used = now
+        self._drop_unverified()
+        members = self._of(pool)
+        for a in members:
+            if not a.retiring and a.setup is None and not a.sender.is_connected():
+                self._lost(a)
+        if members and self._config_ending():
+            self._renew_config()
+        self._expand(pool, scope, now)
+        for a in members:
+            if not (a.ready or a.trial or a.retiring or a.setup is not None or a.sender._reconnecting):
+                a.trial = True
+                return self._take(a)
+        a = _auxiliary(pool.routes.choose(request.limit))
+        return self._take(a) if a is not None else primary
 
-    async def _connect(self, a: _Auxiliary, endpoint):
+    def _take(self, a: _Auxiliary) -> MTProtoSender:
+        a.calls += 1
+        self._touch(a)
+        return a.sender
+
+    def _expand(self, pool: _Pool, scope, now: float) -> None:
+        if any(not a.ready or a.retiring for a in self._of(pool)):
+            return  # One change at a time, each judged by its own replies.
+        if (not pool.routes.can_expand(demand=True, blocked=self.owner._tgdl_media_waits.has_active_wait(), now=now)
+                or not self.owner._tgdl_transport.wants_route(pool.dc, scope)
+                or (pool.dc, pool.authorization.key_id) in self._refused):
+            return
+        endpoint = self._endpoint(pool.primary, pool.dc)
+        if endpoint is None:
+            if self._config_ending():
+                self._renew_config()
+            else:
+                self._log_once(f"DC{pool.dc} 没有可核实的官方媒体专用端点，沿用原连接")
+            return
+        a = _Auxiliary(pool, endpoint)
+        self.members.append(a)
+        a.setup = asyncio.create_task(self._open(a))
+        a.setup.add_done_callback(lambda _: self._opened(a))
+
+    async def _connect(self, a: _Auxiliary) -> None:
         # AuthKey's pinned library constructor accepts another AuthKey,
         # creating a distinct in-memory holder. No raw key extraction,
         # session persistence, login or new authentication agreement.
-        sender = _AuthorizedMediaSender(AuthKey(a.primary.auth_key), loggers=self.owner._log,
+        sender = _AuthorizedMediaSender(AuthKey(a.pool.primary.auth_key), loggers=self.owner._log,
                                         retries=0, delay=0, auto_reconnect=False,
                                         connect_timeout=CONNECT_SECONDS)
-        if not sender.auth_key or _key_identity(sender) != a.authorization.key_id:
+        if not sender.auth_key or _key_identity(sender) != a.pool.authorization.key_id:
             raise MediaAssistUnavailable("原有授权不可核实")
         # Only this already verified provider's newly constructed sender
         # inherits its original factory owner; observation cannot claim one.
         sender._tgdl_native_route_owner = ref(self.owner)
         a.sender = sender
-        sender.dc_id = a.dc
+        sender.dc_id = a.pool.dc
         sender._tgdl_media_assist_owner = self
+        sender._tgdl_media_assist_member = a
         install_native_sender(sender)
-        wire = self.owner._connection(endpoint.ip_address, endpoint.port, a.dc,
+        wire = self.owner._connection(a.endpoint.ip_address, a.endpoint.port, a.pool.dc,
                                       loggers=self.owner._log, proxy=self.owner._proxy,
                                       local_addr=self.owner._local_addr)
         await asyncio.wait_for(sender.connect(wire), timeout=CONNECT_SECONDS)
         if not sender.is_connected():
             raise MediaAssistUnavailable("辅助媒体连接未建立")
-        return sender
 
-    async def _open(self, a: _Auxiliary, endpoint, scope):
+    async def _open(self, a: _Auxiliary) -> None:
+        def allowed():
+            return self._usable(a) and not self.owner._tgdl_media_waits.has_active_wait()
+
         try:
             # Recheck even after scheduling: a late FLOOD/changed primary
-            # must not initiate an auxiliary connection or a media request.
-            if not self._qualifies(a.primary, a.dc, scope) or not self._current_primary(a) or not self._endpoint_current(a):
-                self._request_retire(a,"媒体专线条件已变化，沿用原连接")
+            # must not initiate another connection or a media request.
+            if not allowed():
+                self._drain(a, "条件已变化，暂不增加媒体连接")
                 return
-            sender = await self._connect(a, endpoint)
-            a.sender = sender
-            if self.closed or a.retiring or not self._current_primary(a) or not self._endpoint_current(a) or not self._qualifies(a.primary,a.dc,scope):
-                self._request_retire(a,"媒体专线连接期间条件已变化，沿用原连接")
+            await self._connect(a)
+            if not allowed():
+                self._drain(a, "连接期间条件已变化，沿用现有连接")
                 return
             self._wrap_first_media(a)
-            self.owner._tgdl_observe_sender(sender)
-            a.primary_watch = asyncio.create_task(self._watch_primary(a))
+            self.owner._tgdl_observe_sender(a.sender)
             self._touch(a)
-            self._log_event("已连接官方媒体专用端点，等待同预算首个媒体回应")
-        except asyncio.CancelledError:
-            self._request_retire(a,"辅助媒体连接试用已取消")
-            raise
         except Exception as exc:
-            if isinstance(exc,_AUTH_ERRORS):
-                self._stash_authorization_error(exc, a.authorization)
-                self._note_authorization_loss(exc, a.authorization)
-                self._request_retire(a,"辅助媒体线收到真实授权异常，停止试用")
+            if isinstance(exc, _SHARED_AUTH_LOST):
+                self._stash_authorization_error(exc, a.pool.authorization)
+                self._note_authorization_loss(exc, a.pool.authorization)
+            elif isinstance(exc, _AUTH_ERRORS):
+                self._refuse(a)
             else:
-                self._request_retire(a,"辅助媒体连接未能安全建立，沿用原连接")
-        finally:
-            self.setup = None
-            if a.retiring:
-                self._retire_if_quiet(a)
+                a.pool.routes.refused(self.owner._tgdl_transport._clock())
+            self._drain(a, f"额外的媒体连接未能建立（{type(exc).__name__}），沿用现有连接")
+
+    def _opened(self, a: _Auxiliary) -> None:
+        # Also reached when the task was cancelled before its first step.
+        a.setup = None
+        self._retire_if_quiet(a)
 
     def _wrap_first_media(self, a: _Auxiliary) -> None:
         sender = a.sender
         send = sender.send
 
         def first_media(request, ordered=False):
-            raw = unwrap_rpc(request)
-            if not isinstance(raw,functions.upload.GetFileRequest):
+            if not isinstance(unwrap_rpc(request), functions.upload.GetFileRequest):
                 raise MediaAssistUnavailable("辅助媒体线只接纳原生GetFile")
-            initial = not a.first_enqueued
+            initial = not a.ready
             if initial:
-                if not a.initializing:
-                    raise MediaAssistUnavailable("辅助媒体线初始化尚未获准")
+                # The server may have refused an earlier one before it took
+                # note of initConnection: repeat it until one real reply.
                 init = copy(self.owner._init_request)
                 init.query = request  # only this real media call; no probe RPC
-                packet = functions.InvokeWithLayerRequest(LAYER, init)
-            else:
-                if not a.ready:
-                    raise MediaAssistUnavailable("辅助媒体线首个响应尚未确认")
-                packet = request
-            future = send(packet, ordered=ordered)
+                request = functions.InvokeWithLayerRequest(LAYER, init)
+            future = send(request, ordered=ordered)
             if initial:
-                a.first_enqueued = True
-            call = _selected_call.get()
-            self._raw_auth_observations[future] = a, initial, call, self.authorization_identity(sender, a.dc)
+                a.trial_raw = future
+            self._raw_auth_observations[future] = (
+                a, initial, _selected_call.get(), self.authorization_identity(sender, a.pool.dc))
             future.add_done_callback(self._media_done)
             return future
 
@@ -614,26 +729,26 @@ class MediaAssist:
         self._raw_auth_observations[future] = None, False, _selected_call.get(), identity
         future.add_done_callback(self._media_done)
 
-    def _activate_routes(self, a: _Auxiliary) -> bool:
-        # Keep the existing verified endpoint/provider and account gate.
-        # Only the first accepted media reply activates the stricter
-        # per-sender window; never create more senders here.
-        if (self.aux is not a or a.retiring or not self._current_primary(a)
-                or not self._endpoint_current(a) or self.owner._tgdl_media_waits.has_active_wait()):
-            self._request_retire(a, "媒体路由代际已变化，沿用原调度")
-            return False
-        pool = SenderPoolPolicy(self.owner._tgdl_transport, a.dc,
-                                retire=lambda route, reason: self._request_retire(
-                                    a, "逐连接真实超时达到阈值，停止辅助线分派"))
+    def _activate(self, a: _Auxiliary) -> None:
+        # The first accepted media reply makes this connection a route of its
+        # own, with a cold window. The others keep what they have proven.
+        pool, gate = a.pool, self.owner._tgdl_transport
         try:
-            pool.register(a.primary, warm_primary=True)
-            pool.register(a.sender)
-            self.owner._tgdl_transport.set_route_policy(pool)
+            if not self._usable(a):
+                raise ValueError
+            if len(pool.routes.routes) == 1:
+                pool.routes.warm(pool.primary, gate._window(pool.dc).limit)
+            pool.routes.register(a.sender)
         except ValueError:
-            self._request_retire(a, "媒体路由代际已变化，沿用原调度")
-            return False
-        a.routes = pool
-        return True
+            self._drain(a, "媒体连接代际已变化，沿用现有连接")
+            return
+        a.ready = True
+        self._log_event(f"DC{pool.dc} 已使用 {len(pool.routes.routes)} 条媒体连接")
+
+    def _refuse(self, a: _Auxiliary) -> None:
+        # Not a loss of the account: its original connection keeps working.
+        self._refused.add((a.pool.dc, a.pool.authorization.key_id))
+        self._log_event(f"DC{a.pool.dc} 的媒体专用端点不接受现有授权，本次运行沿用原连接")
 
     def _media_done(self, future):
         info = self._raw_auth_observations.pop(future, None)
@@ -641,17 +756,19 @@ class MediaAssist:
             return
         a, initial, call, identity = info
         error = None if future.cancelled() else future.exception()
-        if a is not None and initial:
-            if not future.cancelled() and error is None and isinstance(future.result(), (types.upload.File,types.upload.FileCdnRedirect)):
-                if not a.retiring:
-                    a.ready = True
-                    if self._activate_routes(a):
-                        self._log_event("辅助媒体线首个真实响应确认，独立冷窗4，仍共享原请求上限")
-            else:
-                self._request_retire(a,"辅助媒体线首个响应未确认，停止试用")
-        if a is not None and isinstance(error, MEDIA_WAIT_ERRORS):
-            self._request_retire(a,"收到服务器媒体等待，停止辅助线分派")
-        if isinstance(error, _AUTH_ERRORS) and (a is not None or isinstance(error, _SHARED_AUTH_LOST)):
+        if a is not None and initial and not a.ready:
+            if a.trial_raw is future:
+                a.trial_raw = None
+            if (not future.cancelled() and error is None
+                    and isinstance(future.result(), (types.upload.File, types.upload.FileCdnRedirect))):
+                self._activate(a)
+            elif future.cancelled() or isinstance(error, (*MEDIA_WAIT_ERRORS, errors.BadRequestError,
+                                                          errors.InvalidDCError)):
+                a.trial = a.trial_raw is not None  # About this request, not this connection.
+            elif not a.retiring and not isinstance(error, _AUTH_ERRORS):
+                a.pool.routes.refused(self.owner._tgdl_transport._clock())
+                self._drain(a, "额外的媒体连接首个响应异常，停止使用")
+        if isinstance(error, _SHARED_AUTH_LOST):
             self._note_authorization_loss(error, identity)
             # If a cancelled consumer no longer has a path to the actual
             # response, deliver this exact authorization error on the next
@@ -662,24 +779,28 @@ class MediaAssist:
                 call.authorization_identity = identity
             if call is None or (call.finished and call.raised is not error):
                 self._stash_authorization_error(error, identity)
-            if self.aux is not None and (identity.context == self._owner_context()
-                                         or self._related_credential(identity)):
-                self._request_retire(self.aux,"原生媒体收到真实授权异常，停止辅助试用")
+            if identity.context == self._owner_context() or self._related_credential(identity):
+                self._drain_all("原生媒体收到真实授权异常，停止使用额外连接")
+        elif a is not None and isinstance(error, _AUTH_ERRORS):
+            # The original connection gets this request next. If the login
+            # really is gone, its own reply says so.
+            self._refuse(a)
+            self._drain(a, "媒体专用端点不接受现有授权，停止使用")
         if a is not None:
-            asyncio.get_running_loop().call_soon(self._retire_if_quiet,a)
+            asyncio.get_running_loop().call_soon(self._retire_if_quiet, a)
 
     @contextmanager
     def selected_call(self, sender, primary, *, media, amount=0):
         if not media or not self.enabled:
             yield
             return
-        a = self.aux if sender is not primary else None
-        call = _SelectedCall(a)
+        a = _auxiliary(sender) if sender is not primary else None
+        pool = a.pool if a is not None else self._pools.get(actual_media_dc(self.owner, primary))
+        call = _SelectedCall()
         token = _selected_call.set(call)
         failure = None
-        routes = self.aux.routes if self.aux is not None else None
         try:
-            with routes.selection(sender, amount) if routes is not None else nullcontext():
+            with pool.routes.selection(sender, amount) if pool is not None else nullcontext():
                 yield
         except BaseException as exc:
             failure = exc
@@ -691,14 +812,17 @@ class MediaAssist:
             if call.authorization_error is not None and failure is not call.authorization_error:
                 self._stash_authorization_error(call.authorization_error, call.authorization_identity)
             if a is not None:
-                self.finish(a, failure)
+                self._finish(a)
 
-    def finish(self, a, failure=None):
+    def _finish(self, a: _Auxiliary) -> None:
         a.calls -= 1
-        if failure is not None and (not isinstance(failure, asyncio.CancelledError) or not a.ready):
-            self._request_retire(a,"辅助媒体调用未完成，后续沿用原调度")
-        else:
-            self._touch(a)
+        if not a.retiring:
+            if not a.sender.is_connected():
+                self._lost(a)
+            else:
+                if not a.ready and a.trial_raw is None:
+                    a.trial = False  # Never sent: the next request proves it.
+                self._touch(a)
         self._retire_if_quiet(a)
 
     def _touch(self, a):
@@ -706,7 +830,7 @@ class MediaAssist:
             return
         if a.idle_timer is not None:
             a.idle_timer.cancel()
-        a.idle_timer = asyncio.get_running_loop().call_later(IDLE_SECONDS,self._idle_retire,a)
+        a.idle_timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self._idle_retire, a)
 
     def _idle_retire(self, a):
         if a.retiring:
@@ -714,157 +838,123 @@ class MediaAssist:
         pending = getattr(a.sender, "_tgdl_native_media_futures", {})
         if a.calls or any(p.interested() for p in pending.values()):
             self._touch(a)  # Not genuinely idle; never cut off a live caller.
-            return
-        if pending:
-            self._request_retire(a, "辅助媒体线只剩已取消的请求，等待真实退场")
-            return
-        reusable = bool(a.ready and self._current_primary(a) and not self.owner._tgdl_media_waits.has_active_wait())
-        self._request_retire(a,"辅助媒体线正常空闲退休",reusable=reusable)
+        else:
+            self._drain(a, "额外的媒体连接已空闲，关闭", cause="idle")
 
-    def _request_retire(self, a, reason, *, reusable=False):
-        first = not a.retiring
-        a.retiring = True
-        a.reusable = reusable
-        if a.routes is not None and (route := a.routes.routes.get(a.sender)) is not None:
-            # No new choices on a retiring route. Its already accepted
-            # raw states keep the stricter packing budget until settlement.
-            a.routes.retire(route, a.routes.gate._clock(), reason="provider", notify=False)
-        if first:
+    def _timed_out(self, route, reason) -> None:
+        a = _auxiliary(route.sender)
+        self._drain(a, "多次响应超时，减少一条媒体连接")
+        if a.close_task is None:
+            if a.drain_timer is not None:
+                a.drain_timer.cancel()
+            a.drain_timer = asyncio.get_running_loop().call_later(
+                TIMEOUT_DRAIN_SECONDS, self._close, a, "媒体连接因多次超时被移除")
+
+    def _lost(self, a: _Auxiliary) -> None:
+        if not a.ready:
+            a.pool.routes.refused(self.owner._tgdl_transport._clock())
+        self._drain(a, "额外的媒体连接已断开，未完成的请求改由其他连接发送", cause="lost")
+
+    def _drop_unverified(self) -> None:
+        for a in tuple(self.members):
+            if not a.retiring and not self._endpoint_current(a):
+                self._drain(a, "原媒体专用端点已无法核实，停止新的分派")
+
+    def _drain_all(self, reason: str) -> None:
+        for a in tuple(self.members):
+            self._drain(a, reason)
+
+    def _drain(self, a: _Auxiliary, reason: str, *, cause: str = "provider") -> None:
+        """No new requests from now on; close it once the accepted ones settled."""
+        if not a.retiring:
+            a.retiring = True
             self._log_event(reason)
-        if a.idle_timer is not None:
-            a.idle_timer.cancel()
-            a.idle_timer = None
+            if (route := a.pool.routes.routes.get(a.sender)) is not None:
+                # No new choices on a retiring route. Its already accepted
+                # raw states keep the stricter packing budget until settlement.
+                a.pool.routes.retire(route, a.pool.routes.gate._clock(), reason=cause, notify=False)
+            if a.idle_timer is not None:
+                a.idle_timer.cancel()
+                a.idle_timer = None
         self._retire_if_quiet(a)
 
-    async def _watch_primary(self, a):
-        # Observes the exact primary sender's real loop terminal state. A
-        # cancelled watcher must never cancel that shared control transport.
-        try:
-            await asyncio.shield(a.primary_loop)
-        except asyncio.CancelledError:
-            if not a.primary_loop.done():
-                return
-        except Exception:
-            pass
-        if self.closed or self.aux is not a or a.close_task is not None:
-            return
-        if a.calls or (a.sender is not None and a.sender._tgdl_native_media_futures):
-            # The primary authorization/transport generation has gone away.
-            # Stop admission and terminally close only the independently
-            # owned auxiliary line. Its accepted raw Futures settle through
-            # the existing real terminal hook, never by invented free slots.
-            a.terminal_error = ConnectionError("原媒体连接代际已终止，辅助媒体线随之关闭")
-            self._request_retire(a,"原媒体连接代际已终止，关闭辅助线")
-            if a.close_task is None:
-                a.close_task = asyncio.create_task(self._retire(a))
+    def _close(self, a: _Auxiliary, reason: str) -> None:
+        """Close it now. Whatever it has not answered is sent again elsewhere."""
+        if a.terminal_error is None:
+            a.terminal_error = ConnectionError(reason)
+        self._drain(a, reason)
+        if a.setup is not None:
+            a.setup.cancel()
         else:
-            # Ordinary exported-sender idle cleanup can coincide with the
-            # auxiliary idle period. A later generation may re-qualify only
-            # after a fresh full health proof and the normal cooldown.
-            reusable = bool(a.ready and not self.owner._tgdl_media_waits.has_active_wait() and not a.retiring)
-            self._request_retire(a,"原媒体连接已退休，关闭空闲辅助线",reusable=reusable)
+            self._start_close(a)
+
+    def _start_close(self, a: _Auxiliary) -> None:
+        if a.close_task is None and a in self.members:
+            a.close_task = asyncio.create_task(self._retire(a))
 
     def _retire_if_quiet(self, a):
-        if not a.retiring or self.setup is not None or a.calls or a.close_task is not None:
+        if not a.retiring or a.setup is not None or a.close_task is not None:
             return
-        pending = getattr(a.sender, "_tgdl_native_media_futures", {})
-        if pending:
-            # Only this independently-owned retired line, never a main or
-            # exported connection. Give genuinely abandoned raws a bounded
-            # chance to return a late result/FLOOD before terminal close.
-            if not any(p.interested() for p in pending.values()) and a.drain_timer is None:
-                a.drain_timer = asyncio.get_running_loop().call_later(
-                    DRAIN_GRACE_SECONDS, self._finish_abandoned_drain, a
-                )
-            return
-        if a.drain_timer is not None:
-            a.drain_timer.cancel()
-            a.drain_timer = None
-        a.close_task = asyncio.create_task(self._retire(a))
+        if a.sender is not None and a.sender.is_connected():
+            if a.calls:
+                return
+            pending = getattr(a.sender, "_tgdl_native_media_futures", {})
+            if pending:
+                # Only this independently-owned retired line, never a main or
+                # exported connection. Give genuinely abandoned raws a bounded
+                # chance to return a late result/FLOOD before terminal close.
+                if not any(p.interested() for p in pending.values()) and a.drain_timer is None:
+                    a.drain_timer = asyncio.get_running_loop().call_later(
+                        DRAIN_GRACE_SECONDS, self._finish_abandoned_drain, a
+                    )
+                return
+        self._start_close(a)
 
     def _finish_abandoned_drain(self, a):
         a.drain_timer = None
-        if self.aux is not a or a.close_task is not None or not a.retiring or a.calls:
-            return
         pending = getattr(a.sender, "_tgdl_native_media_futures", {})
-        if any(p.interested() for p in pending.values()):
+        if a.calls or any(p.interested() for p in pending.values()):
             return
-        if pending:
-            a.terminal_error = ConnectionError("已取消的辅助媒体请求排空宽限结束，关闭自有辅助连接")
-            self._log_event("已取消的辅助媒体请求排空宽限结束，关闭自有辅助连接")
-        a.close_task = asyncio.create_task(self._retire(a))
-
-    async def _disconnect_sender(self, sender, error=None):
-        wire = sender._connection
-        try:
-            if error is None:
-                await sender.disconnect()
-            else:
-                # Pinned sender.disconnect cancels its own reconnect task
-                # before terminal _disconnect. Preserve that lifecycle but
-                # supply the real local generation-loss error for consumers.
-                if sender._reconnect_task is not None:
-                    sender._reconnect_task.cancel()
-                    await asyncio.gather(sender._reconnect_task,return_exceptions=True)
-                await sender._disconnect(error=error)
-        finally:
-            # Pinned connect may be cancelled after publishing a writer but
-            # before Connection._connected. Only our extra writer is owned.
-            writer = getattr(wire,"_writer",None)
-            if writer is not None and not writer.is_closing():
-                writer.close()
-                try:
-                    await asyncio.wait_for(writer.wait_closed(),timeout=CONNECT_SECONDS)
-                except (OSError,asyncio.TimeoutError):
-                    pass
+        self._close(a, "已取消的辅助媒体请求排空宽限结束，关闭自有辅助连接")
 
     async def _retire(self, a):
-        if a.drain_timer is not None:
-            a.drain_timer.cancel()
-            a.drain_timer = None
-        try:
-            if a.primary_watch is not None and not a.primary_watch.done():
-                a.primary_watch.cancel()
-                await join_cleanup(asyncio.gather(a.primary_watch,return_exceptions=True))
-            if a.sender is not None:
-                await join_cleanup(self._disconnect_sender(a.sender,a.terminal_error))
-        except Exception:
-            # Never start another trial or affect the main sender when a
-            # dedicated line has a shutdown error. Explicit account close
-            # may attempt its own bounded cleanup again below.
-            self._log_once("辅助媒体线退休异常，已禁止继续使用")
-            a.close_task = None
-            return
-        if self.aux is a:
-            if a.routes is not None:
-                self.owner._tgdl_transport.clear_route_policy(a.routes)
-            self.aux = None
-            if a.reusable and not self.closed:
-                # Healthy idle retirement is allowed to re-open later, but
-                # only with fresh continuous saturation evidence and cooldown.
-                self.attempted = False
-                self.retry_after = time.monotonic()+REOPEN_COOLDOWN_SECONDS
-                self.owner._tgdl_transport.reset_assist_evidence(a.dc)
+        for timer in (a.drain_timer, a.idle_timer):
+            if timer is not None:
+                timer.cancel()
+        a.drain_timer = a.idle_timer = None
+        if a.sender is not None:
+            # Telethon cancels the requests of a sender closed without an
+            # error, which would look like the user's own stop to a caller.
+            error = None if self.closed else a.terminal_error or ConnectionError("额外的媒体连接已关闭")
+            try:
+                await join_cleanup(close_sender(a.sender, error))
+            except Exception:
+                # Never affect the original sender when an extra connection
+                # has a shutdown error. It stays retired and blocks growth;
+                # explicit account close attempts its own cleanup again.
+                self._log_once("额外的媒体连接关闭异常，已禁止继续使用")
+                a.close_task = None
+                return
+        if a in self.members:
+            self.members.remove(a)
+        if (route := a.pool.routes.routes.get(a.sender)) is not None:
+            a.pool.routes.remove(route)
 
     async def close(self):
         self.closed = True
+        for pool in tuple(self._pools.values()):
+            self._end(pool, "账号连接正在关闭")
         self.config = None
         self._config_source = None
         self._config_pending.clear()
-        task = self.setup
-        if task is not None:
+        tasks = [task for task in (self._config_request, *(a.setup for a in self.members)) if task is not None]
+        for task in tasks:
             task.cancel()
-            await join_cleanup(asyncio.gather(task,return_exceptions=True))
-        a = self.aux
-        if a is None:
-            return
-        a.retiring = True
-        if a.routes is not None:
-            a.routes.closed = True  # Retain bounds, discard all new evidence during close.
-        if a.idle_timer is not None:
-            a.idle_timer.cancel()
-        if a.close_task is None:
-            # Explicit account shutdown owns this distinct auxiliary wire;
-            # its real terminal sender hook settles accepted raw Futures.
-            a.close_task = asyncio.create_task(self._retire(a))
-        await join_cleanup(a.close_task)
+        await join_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+        for a in tuple(self.members):
+            # Explicit account shutdown owns these distinct extra wires; the
+            # real terminal sender hook settles their accepted raw Futures.
+            a.setup = None
+            a.retiring = True
+            self._start_close(a)
+        await join_cleanup(asyncio.gather(*(a.close_task for a in self.members), return_exceptions=True))

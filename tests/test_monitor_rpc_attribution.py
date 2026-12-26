@@ -326,6 +326,7 @@ def test_inline_and_repeated_wait_never_spend_file_retry(wait_class, cdn, retrie
     from telethon.client import users
     from telethon.sessions import MemorySession
     from telethon.tl.types import InputDocumentFileLocation
+    from tgdl import client as client_module
 
     sleeps = []
     now = [time.monotonic()]
@@ -337,6 +338,7 @@ def test_inline_and_repeated_wait_never_spend_file_retry(wait_class, cdn, retrie
         await asyncio.sleep(0)
 
     monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=no_sleep))
+    monkeypatch.setattr(client_module, "asyncio", SimpleNamespace(sleep=no_sleep, Lock=asyncio.Lock))
     monkeypatch.setattr(users, "time", SimpleNamespace(time=lambda: now[0] + wall))
 
     async def scenario():
@@ -373,7 +375,11 @@ def test_inline_and_repeated_wait_never_spend_file_retry(wait_class, cdn, retrie
             )
         assert wait.value.seconds == 4
         assert stats.media_server_wait and stats.failed == 0 and stats.media_retry_reason is None
-        assert sleeps == [4] and sender.sends == retries + 1
+        # Short waits postpone this one request, independently of Telethon's
+        # retry count, until the bounded inline total returns it to the
+        # scheduler with the genuine last response.
+        waited = int(client_module.MONITOR_INLINE_WAIT_BUDGET // 4)
+        assert sleeps == pytest.approx([4] * waited) and sender.sends == waited + 1
         await asyncio.sleep(0)
         kind = "FLOOD_WAIT" if wait_class is FloodWaitError else "FLOOD_PREMIUM_WAIT"
         count = 0 if cdn else sender.sends

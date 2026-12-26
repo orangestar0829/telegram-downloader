@@ -88,7 +88,7 @@ def test_real_cdn_wait_race_joins_export_return(tmp_path, monitored, external_ca
         class ProbeTask(asyncio.Task):
             def cancel(self, msg=None):
                 name = self.get_coro().__qualname__
-                if "fetch_range" in name or ".worker" in name:
+                if "first_lane" in name or ".worker" in name:
                     lane_cancelled.set()
                 return super().cancel(msg)
 
@@ -127,7 +127,7 @@ def test_real_cdn_wait_race_joins_export_return(tmp_path, monitored, external_ca
             assert not list((tmp_path / "destination").glob("*.mp4"))
             if controls is not None:
                 assert not controls.pause.in_transfer
-            labels = ("fetch_range", ".worker", "next_block", "monitor_ranges", "close_chunk_stream", "_return_exported_sender")
+            labels = ("first_lane", "extra_lane", ".worker", "next_block", "monitor_ranges", "close_chunk_stream", "_return_exported_sender")
             assert not any(any(label in task.get_coro().__qualname__ for label in labels)
                            for task in asyncio.all_tasks() - before)
         finally:
@@ -276,6 +276,12 @@ def test_real_raw_wait_before_telethon_task_resume_prevents_cdn_fallback(tmp_pat
                 pytest.fail("known raw wait must prevent native CDN fallback")
 
         client = offline(Client)
+
+        async def unhandled(sender, request, scope, send):
+            return await send(sender, request)
+        # Our own client follows a redirect itself (test_media_cdn.py). The
+        # fallback remains for clients that leave it to Telethon.
+        client._tgdl_media_cdn.get_file = unhandled
 
         def send(request, ordered=False):
             assert isinstance(request, functions.upload.GetFileRequest)

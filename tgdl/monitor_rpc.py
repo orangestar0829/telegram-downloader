@@ -146,8 +146,22 @@ class MediaSendDeferred(Exception):
         self.deadline = deadline
 
 
+@dataclass(frozen=True, eq=False)
+class OwnWait:
+    """One server wait that only the request which received it sits out."""
+
+    client: MediaWaitDeadlines
+    method: int
+    error: FloodWaitError | FloodPremiumWaitError
+    deadline: _MethodDeadline
+    scope: ParallelMediaWaits | None
+
+
 class MediaWaitDeadlines:
     """Authoritative monotonic deadlines for one actual sending client.
+
+    A wait short enough for its own request stays with that request. Only a
+    wait nobody sits out is shared with every other request of its method.
 
     Telethon's wall-clock cache can be overwritten by a concurrent shorter
     response or removed while sleeping. Observe only completed, genuinely
@@ -183,12 +197,14 @@ class MediaWaitDeadlines:
             raise RuntimeError("Media deadline authority must be bound before the first media send")
         self._authority = authority
 
-    def watch(self, request, future, scope: ParallelMediaWaits | None) -> None:
+    def watch(self, request, future, scope: ParallelMediaWaits | None,
+              claim: Callable[[int, OwnWait], bool] | None = None) -> None:
+        """Observe one sent request; `claim` lets its caller sit a wait out alone."""
         authority = self._authority
         if future in authority._seen:
             return
         authority._seen.add(future)
-        authority._pending[future] = self, request.CONSTRUCTOR_ID, scope
+        authority._pending[future] = self, request.CONSTRUCTOR_ID, scope, claim
         if future.done():
             authority._finish(future)
         else:
@@ -199,18 +215,35 @@ class MediaWaitDeadlines:
         if receipt is None or future.cancelled():
             return
         error = future.exception()
-        actual, method, scope = receipt
+        actual, method, scope, claim = receipt
         if not isinstance(error, MEDIA_WAIT_ERRORS):
             return
         seconds = max(1, error.seconds)
         deadline = _MethodDeadline(type(error), self._clock() + seconds, self._wall_clock() + seconds)
+        own = OwnWait(actual, method, error, deadline, scope)
+        if claim is not None and claim(seconds, own):
+            actual._raw_errors[error] = (method, None)
+            return
         actual._raw_errors[error] = (method, deadline)
+        self._share(own)
+
+    def _share(self, wait: OwnWait) -> None:
+        """Hold every later request of this method, on the whole account."""
+        method, deadline = wait.method, wait.deadline
         prior = self._latest.get(method)
         if prior is None or deadline.until > prior.until:
             self._latest[method] = deadline
-        if scope is not None:
-            scope.observe_deadline(_WaitDeadline(error, deadline.until, deadline.wall_until))
-        actual._mirror(method, deadline)
+        if wait.scope is not None:
+            wait.scope.observe_deadline(_WaitDeadline(wait.error, deadline.until, deadline.wall_until))
+        wait.client._mirror(method, deadline)
+
+    def own_remaining(self, wait: OwnWait) -> float:
+        return max(0.0, wait.deadline.until - self._authority._clock())
+
+    def abandon(self, wait: OwnWait) -> None:
+        """Its request is gone, but the server's unexpired answer still stands."""
+        if self.own_remaining(wait) > 0:
+            self._authority._share(wait)
 
     def _refresh(self) -> None:
         # A raw response can be done while its callback and/or the awaiting
@@ -254,13 +287,20 @@ class MediaWaitDeadlines:
         wall = self._authority._wall_clock()
         if written is None or abs(written - (wall + error.seconds)) > 0.1:
             return
-        remaining = max(0.0, deadline.until - self._authority._clock())
+        if deadline is None:
+            # Only this request waits. Telethon's cache would stop all others.
+            deadline = self._authority._latest.get(method)
+        remaining = max(0.0, deadline.until - self._authority._clock()) if deadline is not None else 0.0
         due = wall + remaining
         if written > due:
             if remaining:
                 cache[method] = due
             else:
                 cache.pop(method, None)
+
+    def cached_wait(self, request, cache: dict[int, float]) -> int:
+        """Telethon's own cached wait, rounded and measured on its wall clock."""
+        return round(cache.get(request.CONSTRUCTOR_ID, 0) - self._authority._wall_clock())
 
     def remaining(self, blocked: MediaSendDeferred) -> float:
         return max(0.0, blocked.deadline.until - self._authority._clock())

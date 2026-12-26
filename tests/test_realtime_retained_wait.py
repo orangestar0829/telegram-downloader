@@ -43,7 +43,7 @@ def waiting(client, seconds=3):
     client._flood_waited_requests[GET_FILE] = runtime.time.time() + seconds
 
 
-def test_telethon_retry_can_leave_an_expired_getfile_entry(history, age):
+def test_expired_getfile_entry_is_not_a_wait_for_a_retained_push(history, age):
     async def run():
         telegram = DiagnosticTelegramClient(MemorySession(), 1, "offline")
         requests = []
@@ -62,7 +62,10 @@ def test_telethon_retry_can_leave_an_expired_getfile_entry(history, age):
         with monitor_media_requests(telegram, None):
             assert await telegram._call(SimpleNamespace(send=send), request)
         assert len(requests) == 2
-        remaining = telegram._flood_waited_requests[GET_FILE]
+        # Our own repeated send retires the entry it has fully waited out.
+        assert GET_FILE not in telegram._flood_waited_requests
+        # Telethon's own inline retry (any other client) can leave one behind.
+        remaining = telegram._flood_waited_requests[GET_FILE] = time.time()
         await eventually(lambda: time.time() >= remaining)
 
         client = Transport()

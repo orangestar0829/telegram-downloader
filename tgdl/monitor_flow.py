@@ -16,6 +16,7 @@ from collections.abc import Callable
 from tgdl.auto_throttle import MonitorAutoThrottle
 from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_reference import REFERENCE_ERRORS, DocumentReference
 from tgdl.media_transport import current_file_transport
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
@@ -204,6 +205,7 @@ async def monitor_download_document(
     *,
     on_bytes: Callable[[int], None] | None = None,
     before_request: Callable[[], None] | None = None,
+    reference: DocumentReference | None = None,
 ) -> Path:
     """Download a document with independently placed windows of up to 4 MiB.
 
@@ -224,7 +226,7 @@ async def monitor_download_document(
     writer = ChunkWriter(output, retries=CHUNK_RETRIES)
     scope = current_file_transport(client)
     shared_window = getattr(client, "_tgdl_transport", None) is not None and scope is not None
-    lanes = scope.logical_cap if shared_window else 8
+    lanes = scope.lanes((size + REQUEST_BYTES - 1) // REQUEST_BYTES) if shared_window else 8
     span = _window_span(size)
     region_blocks, extra_regions = _balanced_regions(size, lanes) if shared_window else (0, 0)
     region_index = 0
@@ -259,6 +261,7 @@ async def monitor_download_document(
 
     async def worker(lane: int) -> None:
         nonlocal next_window, in_flight, region_index
+        resumed = False
         while True:
             if next_window >= size and not returned_ranges and not in_flight:
                 return
@@ -271,12 +274,21 @@ async def monitor_download_document(
                 # A slower lane may still return an unfinished range when
                 # the limit drops. Do not let its replacement exit early.
                 # Manual caps can also change from the GUI; no event belongs
-                # to that callback. Keep the pre-existing 100 ms upper bound.
+                # to that callback. Keep the pre-existing 100 ms upper bound
+                # for the next lane; starting, it wakes the ones after it.
+                if lane > limits()[0]:
+                    await changed.wait()
+                    resumed = True
+                    continue
                 try:
                     await asyncio.wait_for(changed.wait(), timeout=0.1)
                 except asyncio.TimeoutError:
                     pass
+                resumed = True
                 continue
+            if resumed:
+                resumed = False
+                notify()
             owns_window = False
             flow.pause.register()
             try:
@@ -300,19 +312,21 @@ async def monitor_download_document(
                 owns_window = True
                 position = start
                 handed_off = False
-                for attempt in range(CHUNK_RETRIES + 1):
-                    if position >= end:
-                        break
+                attempt = 0
+                while position < end:
                     stream = None
                     iterator = None
+                    used = None
+                    expired = None
 
                     async def next_block():
-                        nonlocal stream, iterator
+                        nonlocal stream, iterator, used
                         # wait_for may schedule a separate task. Check there,
                         # immediately before creating or advancing the stream.
                         if before_request is not None:
                             before_request()
                         if stream is None:
+                            used = getattr(document, "file_reference", None)
                             stream = client.iter_download(
                                 document, offset=position,
                                 limit=aligned_stream_limit(position, end, REQUEST_BYTES),
@@ -381,16 +395,25 @@ async def monitor_download_document(
                                 on_bytes(count)
                     except ChunkWriteError:
                         raise
+                    except REFERENCE_ERRORS as exc:
+                        if reference is None:
+                            raise
+                        expired = exc
                     except (TimeoutError, OSError, ChunkDownloadStalled, MediaIdleTimeout) as exc:
                         if attempt >= CHUNK_RETRIES:
                             raise ChunkDownloadStalled(
                                 f"Monitor window {start}:{end} stalled at {position}"
                             ) from exc
-                        await asyncio.sleep(min(2 ** attempt, 8))
+                        attempt += 1
+                        await asyncio.sleep(min(2 ** (attempt - 1), 8))
                     finally:
                         await close_chunk_stream(stream)
                     if handed_off:
                         break
+                    if expired is not None:
+                        # Continue this window at the same position, without
+                        # spending a retry, once the reference is renewed.
+                        await reference.renew(used, expired)
                 if position != end and not handed_off:
                     raise ChunkDownloadStalled(f"Incomplete monitor window {position} != {end}")
             finally:

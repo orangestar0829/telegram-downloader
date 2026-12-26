@@ -17,7 +17,7 @@ from telethon.network.mtprotosender import MTProtoSender
 BLOCK_BYTES = 128 * 1024
 COLD_ROUTE = 4
 MAX_ROUTE = 16
-MAX_ROUTES = 8  # Policy bound, not a production connection factory.
+MAX_ROUTES = 8  # Telethon's own connection of that DC plus at most seven more.
 MAX_RETIREMENTS = 64
 GOOD_RTT_SECONDS = 8.0
 TIMEOUTS_TO_RETIRE = 4
@@ -97,6 +97,16 @@ class SenderPoolPolicy:
         self.on_retire = retire
         self.closed = False
 
+    def inherit(self, former: SenderPoolPolicy) -> None:
+        self.retirements = list(former.retirements)
+        self.retry_after = former.retry_after
+
+    def forget(self) -> None:
+        """An idle DC starts over, without its earlier timeouts."""
+        self.retirements = [0] * MAX_ROUTES
+        self.retry_after = 0.0
+        self.timeout_debt = 0
+
     def register(self, sender: MTProtoSender, *, warm_primary: bool = False) -> SenderRoute:
         """Provider supplies a verified connected sender and its real loop.
 
@@ -136,12 +146,34 @@ class SenderPoolPolicy:
         permits = getattr(sender, "_tgdl_native_media_futures", {})
         owned = [p for p in permits.values() if p.gate is self.gate and p.dc == self.dc
                  and (not packed_only or p.packed)]
-        return len(owned), sum(p.amount for p in owned)
+        # A request sitting out its own server wait keeps its place here too.
+        held, held_bytes = self.gate.held_on(sender)
+        return len(owned) + held, sum(p.amount for p in owned) + held_bytes
 
     def route_for(self, sender, dc: int) -> SenderRoute | None:
         # Capacity includes the actual sender's old-generation and retiring
         # raw work, even when that route may no longer be selected.
         return self.routes.get(sender) if dc == self.dc else None
+
+    def limited(self, sender, dc: int) -> SenderRoute | None:
+        """The route whose own window applies. A sole connection has the DC window."""
+        return self.route_for(sender, dc) if len(self.routes) > 1 else None
+
+    def allowance(self) -> int:
+        """Requests that the usable extra connections add to this DC's own window."""
+        return sum(route.limit for route in self.routes.values()
+                   if route.ordinal and not route.retiring and route.sender.is_connected())
+
+    def reduce(self) -> None:
+        for route in self.routes.values():
+            if route.ordinal:
+                route.limit = max(COLD_ROUTE, route.limit // 2)
+
+    def warm(self, sender, limit: int) -> None:
+        """Keep what this connection had already proven while it was alone."""
+        route = self.routes.get(sender)
+        if route is not None:
+            route.limit = max(route.limit, limit)
 
     def choose(self, amount: int):
         if self.closed:
@@ -231,7 +263,7 @@ class SenderPoolPolicy:
         if (demand and evidence.window_at_pack == route.limit
                 and evidence.bytes_at_pack == route.limit * BLOCK_BYTES
                 and evidence.count_at_pack <= route.limit):
-            route.limit = min(MAX_ROUTE, route.limit + 1)
+            route.limit = max(route.limit, min(MAX_ROUTE, route.limit + 1))
         if self.timeout_debt and self._cohort_ready():
             self.timeout_debt -= 1
             self.reset_health()
@@ -279,14 +311,25 @@ class SenderPoolPolicy:
         if not route.ordinal or route.retiring or self.routes.get(route.sender) is not route:
             return
         route.retiring = True
-        self.retirements[route.ordinal] = min(MAX_RETIREMENTS, self.retirements[route.ordinal] + 1)
         # Old true raw results still settle and may report real server
         # waits/global faults, but cannot seed a new pool's health/debt.
         self.retire_epoch = object()
-        self.retry_after = max(self.retry_after, now + RETIRE_COOLDOWN * (1 + self.retirements[route.ordinal]))
+        self._penalize(route.ordinal, now)
         self.reset_health()
         if notify and self.on_retire is not None:
             self.on_retire(route, reason)
+
+    def _penalize(self, ordinal: int, now: float) -> None:
+        self.retirements[ordinal] = min(MAX_RETIREMENTS, self.retirements[ordinal] + 1)
+        self.retry_after = max(self.retry_after, now + RETIRE_COOLDOWN * (1 + self.retirements[ordinal]))
+
+    def refused(self, now: float) -> None:
+        """The provider could not open the next connection at all."""
+        used = {route.ordinal for route in self.routes.values()}
+        ordinal = next((i for i in range(1, MAX_ROUTES) if i not in used), None)
+        if ordinal is not None:
+            self._penalize(ordinal, now)
+        self.reset_health()
 
     def idle(self, now: float) -> SenderRoute | None:
         # No socket manipulation: stop selecting an actually idle extra
@@ -299,8 +342,9 @@ class SenderPoolPolicy:
         return None
 
     def remove(self, route: SenderRoute) -> bool:
-        if (not route.retiring or route.intentions or route.sender.is_connected()
-                or self.load(route.sender) != (0, 0) or self.routes.get(route.sender) is not route):
+        # A closed connection has settled every request it had accepted. A
+        # caller that still intends to use it will pick another one.
+        if not route.retiring or route.sender.is_connected() or self.routes.get(route.sender) is not route:
             return False
         del self.routes[route.sender]
         self.retire_epoch = object()
@@ -308,7 +352,7 @@ class SenderPoolPolicy:
         return True
 
     def blocked_by_orphans(self, permit, expired) -> bool:
-        route = self.route_for(permit.sender, permit.dc)
+        route = self.limited(permit.sender, permit.dc)
         if route is None:
             return False
         own = [old for old in expired if old.sender is permit.sender and old.dc == permit.dc and old.packed]

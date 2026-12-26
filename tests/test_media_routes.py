@@ -177,6 +177,8 @@ def test_real_route_bytes_and_cancelled_orphans_still_charge_actual_raw(monkeypa
                 await aux.result(aux.media[0][0])
                 await small
             with media_transport_scope(env.client):
+                # A wire that cannot be restarted keeps every real charge.
+                aux.sender._start_reconnect = lambda error: None
                 fs = [aux.sender.send(request(2, i * B)) for i in range(4)]
                 await queues([aux], 4)
                 await aux.pack()

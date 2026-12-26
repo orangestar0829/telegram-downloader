@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
-from tgdl.media_transport import PREMIUM_MAX_REQUESTS
+from tgdl.media_transport import MAX_DC_REQUESTS
 
 MIN_KIB = 300
 MAX_KIB = 1048576
@@ -186,8 +186,8 @@ class MonitorAutoThrottle:
     def set_transport_ceiling(self, workers: int, legacy_chunks: int, client) -> None:
         """Both monitor entry points use the same native/legacy policy."""
         native = getattr(client, "_tgdl_transport", None)
-        self.set_flow_ceiling(workers, PREMIUM_MAX_REQUESTS if native is not None else legacy_chunks,
-                              native_capacity=native.native_capacity if native is not None else None)
+        self.set_flow_ceiling(workers, MAX_DC_REQUESTS if native is not None else legacy_chunks,
+                              native_capacity=native.request_capacity if native is not None else None)
 
     def _sync(self) -> None:
         self._limiter.bytes_per_second = self.effective_kib * 1024

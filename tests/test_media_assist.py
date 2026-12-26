@@ -20,8 +20,7 @@ from tests.test_parallel_native_cleanup import document, offline
 from tgdl import downloader, media_assist
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.media_assist import MediaAssist, _AuthorizedMediaSender, verified_endpoint, unwrap_rpc
-from tgdl.media_transport import (REQUEST_BYTES as B, MAX_REQUESTS, MAX_REQUEST_BYTES,
-                                  ASSIST_HEALTHY_BYTES, media_transport_scope)
+from tgdl.media_transport import REQUEST_BYTES as B, MAX_REQUESTS, MAX_REQUEST_BYTES, media_transport_scope
 from tgdl.monitor_flow import MonitorFlow, MonitorPause, SharedSpeedLimiter
 
 
@@ -71,7 +70,7 @@ class PackedWire:
         self.max_requests=32 if premium else 16
         self.hold_initial=hold_initial;self.flood_auxiliary=flood_auxiliary;self.auth_auxiliary=auth_auxiliary; self.hol=hol
         self.links=[];self.active={};self.counts={};self.peak=self.peak_bytes=0
-        self.first_layers=[];self.first_waiting=False;self.first_done=False
+        self.first_layers=[];self.first_waiting=set();self.first_done=set()  # Extra senders.
         self.aux_connects=0;self.cfg_requests=0;self.verified_primary_bytes=0
         self.started_after=None;self.closed_links=[];self.callbacks=[]
         # This is a synthetic key in an isolated MemorySession, never a user
@@ -85,6 +84,8 @@ class PackedWire:
         async def disconnect():
             wire._connected=False
             self.closed_links.append(sender)
+            # Nothing is in flight on a closed socket.
+            for key in [key for key in self.active if key[0] is sender]:del self.active[key]
         wire.disconnect=disconnect
         task=asyncio.create_task(self.drive(sender,aux))
         sender._send_loop_handle=task
@@ -92,7 +93,7 @@ class PackedWire:
 
     async def aux_connect(self,sender,wire):
         self.aux_connects+=1
-        assert all(not previous.is_connected() for previous in self.links[1:])
+        assert sum(link.is_connected() for link in self.links)<=7
         assert sender.auth_key and sender.auth_key is not self.client._sender.auth_key
         assert sender.auth_key.key_id==self.client._sender.auth_key.key_id
         assert sender._updates_queue is None and sender._auth_key_callback is None and not sender._auto_reconnect
@@ -137,20 +138,21 @@ class PackedWire:
                     assert isinstance(raw,types.MsgsAck) if hasattr(types,"MsgsAck") else \
                         type(raw).__name__=="MsgsAck"
                     continue
-                if aux and not self.first_done:
-                    assert not self.first_waiting
+                if aux and sender not in self.first_done:
+                    assert sender not in self.first_waiting
                     assert isinstance(state.request,functions.InvokeWithLayerRequest)
                     assert isinstance(state.request.query,functions.InitConnectionRequest)
                     self.first_layers.append(state.request)
-                    self.first_waiting=True
+                    self.first_waiting.add(sender)
                 key=(sender,state.msg_id)
                 sender._pending_state[state.msg_id]=state
                 self.active[key]=raw.limit
                 self.counts[sender]=self.counts.get(sender,0)+1
                 self.peak=max(self.peak,len(self.active));self.peak_bytes=max(self.peak_bytes,sum(self.active.values()))
-                assert self.peak<=self.max_requests and self.peak_bytes<=self.max_requests*B
+                allowed=self.max_requests+16*sum(link.is_connected() for link in self.links[1:])
+                assert len(self.active)<=allowed and sum(self.active.values())<=allowed*B
                 now=loop.time(); due=now+self.rtt
-                if aux and not self.first_done:
+                if aux and sender not in self.first_done:
                     due+=self.hold_initial
                 if self.hol:
                     # Same delayed logical blocks in both 1/2 connection
@@ -168,8 +170,8 @@ class PackedWire:
         self.active.pop((sender,state.msg_id),None)
         if state.future.done():
             return
-        if aux and not self.first_done:
-            self.first_done=True;self.first_waiting=False
+        if aux and sender not in self.first_done:
+            self.first_done.add(sender);self.first_waiting.discard(sender)
             if self.flood_auxiliary or self.auth_auxiliary:
                 error=(types.RpcError(420,"FLOOD_WAIT_45") if self.flood_auxiliary else
                        types.RpcError(406,"AUTH_KEY_DUPLICATED") if self.auth_auxiliary=="shared" else
@@ -198,7 +200,7 @@ def make_message(size,id):
 
 @pytest.mark.parametrize("monitored",[False,True])
 @pytest.mark.parametrize("multiple",[False,True])
-def test_real_download_engine_triggers_assist_only_after_full_health(tmp_path,monkeypatch,monitored,multiple):
+def test_real_download_engine_adds_connections_while_healthy(tmp_path,monkeypatch,monitored,multiple):
     async def run():
         client=offline(DiagnosticTelegramClient)
         sizes=[40*1024*1024+1,40*1024*1024+2] if multiple else [130*1024*1024+1]
@@ -211,7 +213,7 @@ def test_real_download_engine_triggers_assist_only_after_full_health(tmp_path,mo
         await wire.config_reply()
         limiter=SharedSpeedLimiter()
         governor=limiter.bind_auto_throttle(log=lambda _:None)
-        governor.set_flow_ceiling(2,MAX_REQUESTS)
+        governor.set_transport_ceiling(2,1,client)  # As both monitor entry points do.
         governor.configure(0,True)
         async def one(i,n):
             flow=MonitorFlow(MonitorPause(),limiter,lambda:governor.effective_chunks) if monitored else None
@@ -220,12 +222,13 @@ def test_real_download_engine_triggers_assist_only_after_full_health(tmp_path,mo
                         stats=downloader.DownloadStats(),monitor_flow=flow,chunk_concurrency=2)
         try:
             results=await asyncio.wait_for(asyncio.gather(*(one(i,n) for i,n in enumerate(sizes,1))),15)
-            assert wire.aux_connects==1 and wire.started_after>=ASSIST_HEALTHY_BYTES
-            assert len(wire.first_layers)==1 and wire.cfg_requests==1
+            assert wire.aux_connects>=2 and wire.started_after>0
+            assert len(wire.first_layers)==wire.aux_connects and wire.cfg_requests==1
             assert client._init_request.query is init_original
             assert sum(wire.counts.values()) == sum(math.ceil(n/B) for n in sizes)
-            assert wire.peak==MAX_REQUESTS and wire.peak_bytes==MAX_REQUEST_BYTES
-            assert len(wire.counts)==2 and wire.counts[wire.links[1]]>1
+            # The wire itself checks the bound of the open connections.
+            assert wire.peak>MAX_REQUESTS and wire.peak_bytes>MAX_REQUEST_BYTES
+            assert all(wire.counts[link]>1 for link in wire.links)
             for i,result in enumerate(results,1):
                 assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(data[i]).digest()
             assert not wire.active and client._tgdl_transport._reserved==0
@@ -242,44 +245,48 @@ def test_missing_verified_endpoint_and_rate_never_start_auxiliary(monkeypatch):
             pytest.fail("unverified/actively limited transfer must not open extra connection")
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",forbidden)
         await wire.config_reply()
-        gate=client._tgdl_transport
-        state=gate._window(1);state.limit=16;state.assist_bytes=ASSIST_HEALTHY_BYTES
-        state.assist_full_at=gate._clock()
-        state.assist_sender=client._sender;state.assist_transport=client._sender._send_loop_handle
+        warm(client)
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
             # Even if a later original Config includes a media-only option,
             # a deliberate rate cap cannot make it eligible.
             wire.cfg=config(endpoints(),date=wire.cfg.date+timedelta(seconds=1));await wire.config_reply()
-            state.assist_bytes=ASSIST_HEALTHY_BYTES;state.assist_full_at=gate._clock()
-            state.assist_sender=client._sender;state.assist_transport=client._sender._send_loop_handle
+            warm(client)
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024,rate=lambda:1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-            assert len(wire.links)==1 and not client._tgdl_media_assist.attempted
+            assert len(wire.links)==1 and not client._tgdl_media_assist.members
         finally:
             await wire.close()
     asyncio.run(run())
 
 
-def warm(client):
+def warm(client,primary=None,dc=1):
     """Set already established health for isolated lifecycle-only tests."""
     gate=client._tgdl_transport
-    state=gate._window(1);state.limit=MAX_REQUESTS
-    state.assist_bytes=ASSIST_HEALTHY_BYTES;state.assist_full_at=gate._clock();state.assist_gap=30
-    state.assist_sender=client._sender;state.assist_transport=client._sender._send_loop_handle
+    state=gate._window(dc);state.limit=MAX_REQUESTS
+    pool=client._tgdl_media_assist._pool(primary or client._sender,dc)
+    if pool is not None:
+        for route in pool.routes.routes.values():
+            route.successes=pool.routes._cohort_target();route.last_activity=gate._clock()
     return state
 
 
-@pytest.mark.parametrize("auth",[False,True],ids=["real-flood","real-auth-denied"])
-def test_auxiliary_first_actual_error_not_replayed_on_main(monkeypatch,auth):
+def newest(manager):
+    return manager.members[-1] if manager.members else None
+
+
+def opened(manager):
+    return bool(manager.members) and all(a.setup is None for a in manager.members)
+
+
+def test_first_flood_of_an_extra_connection_is_reported_and_keeps_the_connection(monkeypatch):
     from tests.test_media_wait_deadline import Clock
     async def run():
         clock=Clock(monkeypatch)
         client=offline(DiagnosticTelegramClient);client.flood_sleep_threshold=0
         clock.attach(client)
-        wire=PackedWire(client,{1:b"x"*B},config(endpoints()),rtt=.005,
-                        flood_auxiliary=not auth,auth_auxiliary=auth)
+        wire=PackedWire(client,{1:b"x"*B},config(endpoints()),rtt=.005,flood_auxiliary=True)
         async def connect(sender,connection):return await wire.aux_connect(sender,connection)
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
         await wire.config_reply();warm(client)
@@ -287,36 +294,66 @@ def test_auxiliary_first_actual_error_not_replayed_on_main(monkeypatch,auth):
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                await eventually(lambda: manager.aux is not None and manager.aux.sender is not None and manager.setup is None)
-                start=clock.now
-                kind=errors.AuthKeyUnregisteredError if auth else errors.FloodWaitError
-                with pytest.raises(kind):
+                await eventually(lambda:opened(manager))
+                extra=newest(manager);start=clock.now
+                with pytest.raises(errors.FloodWaitError):
                     await client._call(client._sender,request(1))
-                assert wire.counts[client._sender]==1 and sum(wire.counts.values())==2
-                await eventually(lambda: manager.aux is None)
-                assert manager.attempted and wire.aux_connects==1 and client._sender.is_connected()
-                if not auth:
-                    assert client.flood_snapshot()["FLOOD_WAIT"]==(1,45)
-                    clock.now=start+44.999
-                    with pytest.raises(errors.FloodWaitError):
-                        await client._call(client._sender,request(1))
-                    assert sum(wire.counts.values())==2
-                    clock.now=start+45
+                assert wire.counts=={client._sender:1,extra.sender:1}  # Not replayed on main.
+                assert client.flood_snapshot()["FLOOD_WAIT"]==(1,45)
+                clock.now=start+44.999
+                with pytest.raises(errors.FloodWaitError):
+                    await client._call(client._sender,request(1))
+                assert sum(wire.counts.values())==2
+                clock.now=start+45
+                # A server wait says nothing about the connection itself.
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert wire.counts[client._sender]==2 and wire.aux_connects==1
+                assert extra.ready and wire.counts[extra.sender]==2 and wire.aux_connects==1
+        finally:
+            await wire.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel",[False,True])
+def test_media_endpoint_that_refuses_the_key_leaves_the_file_to_the_original_connection(monkeypatch,cancel):
+    async def run():
+        client=offline(DiagnosticTelegramClient)
+        wire=PackedWire(client,{1:b"x"*B},config(endpoints()),rtt=.005,hold_initial=.03,auth_auxiliary=True)
+        async def connect(sender,connection):return await wire.aux_connect(sender,connection)
+        monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
+        await wire.config_reply();warm(client)
+        manager=client._tgdl_media_assist
+        try:
+            with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
+                await client._call(client._sender,request(1))
+                await eventually(lambda:opened(manager))
+                extra=newest(manager)
+                task=asyncio.create_task(client._call(client._sender,request(1)))
+                await eventually(lambda:extra.sender in wire.first_waiting)
+                raw=next(iter(extra.sender._tgdl_native_media_futures))
+                if cancel:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):await task
+                else:
+                    assert (await task).bytes==b"x"*B
+                await eventually(lambda:not manager.members)
+                assert isinstance(raw.exception(),errors.AuthKeyUnregisteredError)
+                assert manager.fatal is None and not manager.authorization_invalid
+                warm(client)
+                assert (await client._call(client._sender,request(1))).bytes==b"x"*B
+                await asyncio.sleep(.02)
+                assert wire.aux_connects==1 and wire.counts[extra.sender]==1  # Never asked again.
+                assert client._sender.is_connected() and client._tgdl_transport._reserved==0
         finally:
             await wire.close()
     asyncio.run(run())
 
 
 def test_healthy_idle_retires_then_needs_new_evidence_and_cooldown(monkeypatch):
-    import time
     now=[100.0]
-    monkeypatch.setattr(media_assist,"time",SimpleNamespace(time=time.time,monotonic=lambda:now[0]))
     monkeypatch.setattr(media_assist,"IDLE_SECONDS",.03)
-    monkeypatch.setattr(media_assist,"REOPEN_COOLDOWN_SECONDS",60.0)
     async def run():
         client=offline(DiagnosticTelegramClient)
+        client._tgdl_transport._clock=lambda:now[0]
         wire=PackedWire(client,{1:b"x"*B},config(endpoints()),rtt=.001)
         async def connect(sender,connection):return await wire.aux_connect(sender,connection)
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
@@ -325,21 +362,26 @@ def test_healthy_idle_retires_then_needs_new_evidence_and_cooldown(monkeypatch):
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda: manager.aux is not None and manager.aux.sender is not None and manager.setup is None)
+                await eventually(lambda:opened(manager))
                 await client._call(client._sender,request(1))
-                assert manager.aux.ready
-                await eventually(lambda:manager.aux is None)
-                assert not manager.attempted and manager.retry_after==160
-                assert client._tgdl_transport._windows[1].assist_bytes==0
-                warm(client)
+                first=newest(manager);assert first.ready
+                await eventually(lambda:not manager.members)
+                assert not first.sender.is_connected() and client._sender.is_connected()
+                monkeypatch.setattr(media_assist,"IDLE_SECONDS",60.0)
+                pool=manager._pools[1].routes
+                assert len(pool.routes)==1 and pool.retry_after==116
+                now[0]=115.9;warm(client)
                 await client._call(client._sender,request(1))
                 assert wire.aux_connects==1
-                now[0]=160
+                now[0]=116
+                for route in pool.routes.values():route.successes-=2
+                await client._call(client._sender,request(1))
+                assert wire.aux_connects==1  # The cooldown alone is not enough.
                 warm(client)
                 await client._call(client._sender,request(1))
-                await eventually(lambda: manager.aux is not None and manager.aux.sender is not None and manager.setup is None)
-                assert wire.aux_connects==2 and not wire.links[1].is_connected()
-                await client._call(client._sender,request(1))
+                await eventually(lambda:opened(manager))
+                assert wire.aux_connects==2
+                await client._call(client._sender,request(1));assert newest(manager).ready
         finally:
             await wire.close()
     asyncio.run(run())
@@ -385,15 +427,17 @@ def test_auxiliary_retire_waits_for_real_cancelled_consumer_raw(monkeypatch):
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.aux.sender is not None and manager.setup is None)
-                a=manager.aux
+                await eventually(lambda:opened(manager))
+                a=newest(manager)
                 task=asyncio.create_task(client._call(client._sender,request(1)))
                 await eventually(lambda:wire.first_waiting)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):await task
-                assert a.retiring and a.close_task is None and a.sender.is_connected()
+                assert not a.retiring
+                manager._drain(a,"test retirement request")
+                assert a.close_task is None and a.sender.is_connected()
                 assert client._tgdl_transport._reserved==1
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 assert not a.sender.is_connected() and client._sender.is_connected()
                 assert client._tgdl_transport._reserved==0 and wire.aux_connects==1
         finally:
@@ -420,10 +464,10 @@ def test_auxiliary_slow_writer_retains_bounded_per_file_blocks(tmp_path,monkeypa
         manager=client._tgdl_media_assist
         with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
             assert (await client._call(client._sender,request(1))).bytes==payload[:B]
-            await eventually(lambda:manager.aux is not None and manager.setup is None)
+            await eventually(lambda:opened(manager))
             assert (await client._call(client._sender,request(1))).bytes==payload[:B]
-            assert manager.aux.ready and manager.aux.routes is not None
-            auxiliary=manager.aux.sender
+            assert newest(manager).ready and len(newest(manager).pool.routes.routes)==2
+            auxiliary=newest(manager).sender
             warm_aux_count=wire.counts[auxiliary]
             assert warm_aux_count==1 and wire.first_done and wire.aux_connects==1
         hold=asyncio.Event();release=asyncio.Event()
@@ -442,9 +486,10 @@ def test_auxiliary_slow_writer_retains_bounded_per_file_blocks(tmp_path,monkeypa
             await asyncio.sleep(.2)
             # A completed raw releases network budget; each logical worker
             # still owns at most one block awaiting its write. No refill of
-            # local buffers while those 16 workers are stopped.
-            assert sum(wire.counts.values())-before<=16
-            assert wire.peak<=16 and wire.peak_bytes<=MAX_REQUEST_BYTES and wire.aux_connects==1
+            # local buffers while those workers are stopped.
+            assert sum(wire.counts.values())-before<=client._tgdl_transport.request_capacity()
+            await asyncio.sleep(.2)
+            assert not wire.active and client._tgdl_transport._reserved==0
             release.set()
             result=await asyncio.wait_for(task,10)
             assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(payload).digest()
@@ -472,20 +517,20 @@ def test_primary_keeps_serving_while_auxiliary_connection_setup_is_pending(monke
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
                 await asyncio.wait_for(entered.wait(),1)
-                assert not manager.aux.sender.is_connected()
+                assert not newest(manager).sender.is_connected()
                 for _ in range(3):
                     assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert wire.counts[client._sender]==4 and not manager.aux.retiring
+                assert wire.counts[client._sender]==4 and not newest(manager).retiring
                 allow.set()
-                await eventually(lambda:manager.setup is None and manager.aux is not None)
+                await eventually(lambda:opened(manager))
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert wire.aux_connects==1 and manager.aux.ready
+                assert wire.aux_connects==1 and newest(manager).ready
         finally:
             allow.set();await wire.close()
     asyncio.run(run())
 
 
-def test_primary_real_generation_terminal_closes_only_owned_extra_with_original_local_error(monkeypatch):
+def test_primary_generation_end_closes_only_extras_and_resends_their_requests(monkeypatch):
     async def run():
         client=offline(DiagnosticTelegramClient)
         wire=PackedWire(client,{1:b"x"*B},config(endpoints()),hold_initial=.1)
@@ -496,21 +541,22 @@ def test_primary_real_generation_terminal_closes_only_owned_extra_with_original_
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.aux.sender is not None and manager.setup is None)
-                a=manager.aux
+                await eventually(lambda:opened(manager))
+                a=newest(manager)
                 task=asyncio.create_task(client._call(client._sender,request(1)))
-                await eventually(lambda:wire.first_waiting)
+                await eventually(lambda:a.sender in wire.first_waiting)
+                raw=next(iter(a.sender._tgdl_native_media_futures))
                 # A real existing sender task reaches a terminal generation
-                # (simulating its native disconnect/reconnect). The watcher
-                # does not disconnect or cancel the primary on its own.
+                # (simulating its native reconnect) and is replaced.
                 old=client._sender._send_loop_handle
                 old.cancel();await asyncio.gather(old,return_exceptions=True)
-                with pytest.raises(ConnectionError,match="代际已终止"):
-                    await asyncio.wait_for(task,1)
-                await eventually(lambda:manager.aux is None)
+                client._sender._send_loop_handle=asyncio.create_task(wire.drive(client._sender,False))
+                assert (await asyncio.wait_for(task,1)).bytes==b"x"*B
+                assert isinstance(raw.exception(),ConnectionError)
+                await eventually(lambda:not manager.members)
                 assert a.sender in wire.closed_links and client._sender not in wire.closed_links
+                assert wire.counts[client._sender]==2 and wire.aux_connects==1
                 assert client._sender.is_connected() and client._tgdl_transport._reserved==0
-                assert manager.attempted and wire.aux_connects==1
         finally:
             await wire.close()
     asyncio.run(run())
@@ -529,13 +575,13 @@ def test_stale_health_and_changed_proxy_never_open_a_new_media_socket(monkeypatc
             client._sender._send_loop_handle=asyncio.create_task(wire.drive(client._sender,False))
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert not client._tgdl_media_assist.attempted
+                assert not client._tgdl_media_assist.members
                 # Even new health evidence must not reuse a now-stale proxy
                 # configuration or create a direct route instead.
                 warm(client)
                 client._proxy=("socks5","127.0.0.1",1)
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert not client._tgdl_media_assist.attempted
+                assert not client._tgdl_media_assist.members
         finally:
             await wire.close()
     asyncio.run(run())
@@ -555,7 +601,7 @@ def test_auxiliary_connection_failure_keeps_primary_and_does_not_repeat(monkeypa
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                await eventually(lambda:client._tgdl_media_assist.attempted and client._tgdl_media_assist.aux is None)
+                await eventually(lambda:attempts and not client._tgdl_media_assist.members)
                 for _ in range(3):
                     warm(client)
                     assert (await client._call(client._sender,request(1))).bytes==b"x"*B
@@ -584,13 +630,13 @@ def test_ipv6_verified_media_endpoint_preserves_proxy_and_local_binding(monkeypa
             await wire.config_reply()
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                assert not client._tgdl_media_assist.attempted
+                assert not client._tgdl_media_assist.members
                 wire.cfg=config(eps,date=wire.cfg.date+timedelta(seconds=1));await wire.config_reply();warm(client)
                 await client._call(client._sender,request(1))
                 manager=client._tgdl_media_assist
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
+                await eventually(lambda:opened(manager))
                 await client._call(client._sender,request(1))
-                assert manager.aux.ready and wire.aux_connects==1
+                assert newest(manager).ready and wire.aux_connects==1
         finally:
             await wire.close()
     asyncio.run(run())
@@ -608,9 +654,9 @@ def test_config_refresh_or_expiry_stops_new_dispatch_to_old_endpoint(monkeypatch
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
+                await eventually(lambda:opened(manager))
                 await client._call(client._sender,request(1))
-                a=manager.aux
+                a=newest(manager)
                 assert a.ready and wire.counts[a.sender]>0
                 before=wire.counts[a.sender]
                 if expires:
@@ -618,41 +664,8 @@ def test_config_refresh_or_expiry_stops_new_dispatch_to_old_endpoint(monkeypatch
                 else:
                     wire.cfg=config(endpoints()[:1],date=wire.cfg.date+timedelta(seconds=1));await wire.config_reply()
                 assert (await client._call(client._sender,request(1))).bytes==b"x"*B
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 assert wire.counts[a.sender]==before and wire.aux_connects==1 and client._sender.is_connected()
-        finally:
-            await wire.close()
-    asyncio.run(run())
-
-
-def test_late_real_auxiliary_auth_error_after_consumer_cancel_reaches_next_native_call(monkeypatch):
-    async def run():
-        client=offline(DiagnosticTelegramClient)
-        wire=PackedWire(client,{1:b"x"*B},config(endpoints()),hold_initial=.05,auth_auxiliary=True)
-        async def connect(sender,connection):return await wire.aux_connect(sender,connection)
-        monkeypatch.setattr(_AuthorizedMediaSender,"connect",connect)
-        await wire.config_reply();warm(client)
-        manager=client._tgdl_media_assist
-        try:
-            with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
-                await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                a=manager.aux
-                task=asyncio.create_task(client._call(client._sender,request(1)))
-                await eventually(lambda:wire.first_waiting)
-                raw=next(iter(a.sender._tgdl_native_media_futures))
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):await task
-                assert not raw.done() and a.retiring
-                await eventually(lambda:manager.aux is None)
-                assert isinstance(raw.exception(),errors.AuthKeyUnregisteredError)
-                assert manager.fatal is raw.exception()
-            # Even a non-summary native preview must see the actual error.
-            with pytest.raises(errors.AuthKeyUnregisteredError) as denied:
-                await client._call(client._sender,request(1))
-            assert denied.value is raw.exception()
-            assert sum(wire.counts.values())==2 and manager.fatal is None
-            assert client._sender.is_connected()
         finally:
             await wire.close()
     asyncio.run(run())
@@ -671,8 +684,8 @@ def test_shared_auth_loss_stops_already_queued_main_and_cdn_after_aux_cancel(mon
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                a=manager.aux
+                await eventually(lambda:opened(manager))
+                a=newest(manager)
                 task=asyncio.create_task(client._call(client._sender,request(1)))
                 await eventually(lambda:wire.first_waiting)
                 raw=next(iter(a.sender._tgdl_native_media_futures))
@@ -687,7 +700,7 @@ def test_shared_auth_loss_stops_already_queued_main_and_cdn_after_aux_cancel(mon
                 assert sum(a is raw.exception() for a in answers)==1
                 assert sum(isinstance(a,MediaAuthorizationUnavailable) for a in answers)==1
                 assert sum(wire.counts.values())==2
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 assert manager.authorization_invalid and manager.fatal is None and client._tgdl_monitor_recovery_disabled
                 assert client._sender.is_connected() and client._tgdl_transport._reserved==0
                 with pytest.raises(MediaAuthorizationUnavailable):
@@ -733,8 +746,8 @@ def test_shared_auth_loss_stops_already_accepted_main_packer_states_without_losi
                 await eventually(lambda:bool(main._send_queue._deque))
                 await wire.respond_main(types.upload.File(types.storage.FileUnknown(),0,b"x"*B))
                 await first
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                a=manager.aux
+                await eventually(lambda:opened(manager))
+                a=newest(manager)
                 consumed=asyncio.create_task(client._call(main,request(1)))
                 await eventually(lambda:wire.first_waiting)
                 raw=next(iter(a.sender._tgdl_native_media_futures))
@@ -778,10 +791,18 @@ def test_shared_auth_loss_stops_already_accepted_main_packer_states_without_losi
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("setting",[None,"0","false"])
-def test_disabled_by_default_has_no_assist_config_or_health_probe(monkeypatch,setting):
+@pytest.mark.parametrize("setting,enabled",[(None,True),("",True),("1",True),("0",False),("false",False),("off",False)])
+def test_extra_connections_are_on_unless_switched_off(monkeypatch,setting,enabled):
     if setting is None:monkeypatch.delenv(media_assist.EXPERIMENT_ENV,raising=False)
     else:monkeypatch.setenv(media_assist.EXPERIMENT_ENV,setting)
+    async def run():
+        assert offline(DiagnosticTelegramClient)._tgdl_media_assist.enabled is enabled
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("setting",["0","false"])
+def test_switched_off_has_no_assist_config_or_routes(monkeypatch,setting):
+    monkeypatch.setenv(media_assist.EXPERIMENT_ENV,setting)
     async def run():
         client=offline(DiagnosticTelegramClient)
         assert not client._tgdl_media_assist.enabled
@@ -789,7 +810,7 @@ def test_disabled_by_default_has_no_assist_config_or_health_probe(monkeypatch,se
         async def forbidden(*args):pytest.fail("disabled experiment dialed an extra connection")
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",forbidden)
         def health_probe(*args):pytest.fail("disabled experiment did unnecessary health work")
-        monkeypatch.setattr(client._tgdl_transport,"_assist_response",health_probe)
+        monkeypatch.setattr(client._tgdl_transport,"wants_route",health_probe)
         monkeypatch.setattr(client._tgdl_media_assist,"observe_native_authorization",health_probe)
         await wire.config_reply()
         assert client._tgdl_media_assist.config is None
@@ -840,7 +861,7 @@ def test_actual_out_of_order_config_cannot_resurrect_withdrawn_endpoint(monkeypa
             monkeypatch.setattr(_AuthorizedMediaSender,"connect",forbidden)
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert (await client._call(main,request(1))).bytes==b"x"*B
-                assert not manager.attempted
+                assert not manager.members
         finally:
             wire.cfg=original_handle_config
             await wire.close()
@@ -860,24 +881,25 @@ def test_retired_own_auxiliary_abandonment_has_bounded_actual_terminal_cleanup(m
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                a=manager.aux
+                await eventually(lambda:opened(manager))
+                a=newest(manager)
                 task=asyncio.create_task(client._call(client._sender,request(1)))
                 await eventually(lambda:wire.first_waiting)
                 raw=next(iter(a.sender._tgdl_native_media_futures))
                 if cancel:
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):await task
-                    assert a.retiring and not raw.done()
-                    await eventually(lambda:manager.aux is None)
+                    manager._drain(a,"test retirement request")
+                    assert not raw.done()
+                    await eventually(lambda:newest(manager) is None)
                     assert raw.done() and isinstance(raw.exception(),ConnectionError)
                     assert a.sender in wire.closed_links and client._tgdl_transport._reserved==0
                 else:
-                    manager._request_retire(a,"test retirement request")
+                    manager._drain(a,"test retirement request")
                     await asyncio.sleep(.07)
                     assert not task.done() and not raw.done() and a.sender.is_connected()
                     assert (await task).bytes==b"x"*B
-                    await eventually(lambda:manager.aux is None)
+                    await eventually(lambda:newest(manager) is None)
                 assert client._sender.is_connected() and client._sender not in wire.closed_links
         finally:
             await wire.close()
@@ -927,8 +949,8 @@ def test_primary_real_shared_auth_stops_auxiliary_and_all_later_media(monkeypatc
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                await client._call(client._sender,request(1));assert manager.aux.ready
+                await eventually(lambda:opened(manager))
+                await client._call(client._sender,request(1));assert newest(manager).ready
                 wire.fail_primary=True
                 task=asyncio.create_task(client._call(client._sender,request(1)))
                 await eventually(lambda:bool(client._sender._tgdl_native_media_futures))
@@ -943,7 +965,7 @@ def test_primary_real_shared_auth_stops_auxiliary_and_all_later_media(monkeypatc
                 else:
                     with pytest.raises(errors.AuthKeyDuplicatedError) as denied:await task
                 assert denied.value is raw.exception()
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 assert manager.authorization_invalid and manager.fatal is None
                 with pytest.raises(MediaAuthorizationUnavailable):
                     await client._call(client._sender,request(1))
@@ -971,8 +993,8 @@ def test_cdn_real_auth_key_distinguished_from_definite_account_revocation(monkey
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                await client._call(client._sender,request(1));assert manager.aux.ready
+                await eventually(lambda:opened(manager))
+                await client._call(client._sender,request(1));assert newest(manager).ready
                 task=asyncio.create_task(child._call(child._sender,req))
                 await eventually(lambda:bool(child._sender._send_queue._deque))
                 batch,_=await child._sender._send_queue.get()
@@ -983,7 +1005,7 @@ def test_cdn_real_auth_key_distinguished_from_definite_account_revocation(monkey
                 assert manager.media_authorization_blocked() is account_lost
                 with pytest.raises(kind) as denied:await task
                 assert denied.value is state.future.exception()
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 if account_lost:
                     with pytest.raises(MediaAuthorizationUnavailable):
                         await client._call(client._sender,request(1))
@@ -1010,7 +1032,7 @@ def test_auxiliary_real_user_deactivated_ban_is_definite_shared_terminal(monkeyp
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 await client._call(client._sender,request(1))
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
+                await eventually(lambda:opened(manager))
                 with pytest.raises(errors.UserDeactivatedBanError):
                     await client._call(client._sender,request(1))
                 assert manager.authorization_invalid
@@ -1048,11 +1070,11 @@ def test_primary_real_406_before_callback_stops_both_nonempty_native_packers(mon
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 first=asyncio.create_task(client._call(main,request(1)))
                 await reply(main,await take(main),file);await first
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                aux=manager.aux.sender
+                await eventually(lambda:opened(manager))
+                aux=newest(manager).sender
                 second=asyncio.create_task(client._call(main,request(1)))
                 await reply(aux,await take(aux),file);await second
-                assert manager.aux.ready
+                assert newest(manager).ready
                 revoked=asyncio.create_task(client._call(main,request(1)))
                 revoked_state=await take(main)
                 # With one primary raw in flight, next transfers queue on
@@ -1074,7 +1096,7 @@ def test_primary_real_406_before_callback_stops_both_nonempty_native_packers(mon
                 assert outcomes[0] is revoked_state.future.exception()
                 assert all(isinstance(x,MediaAuthorizationUnavailable) for x in outcomes[1:])
                 assert manager.authorization_invalid and manager.fatal is None
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
                 assert client._tgdl_transport._reserved==0
         finally:
             await wire.close()
@@ -1137,7 +1159,7 @@ def test_actual_old_exported_raw_authorization_is_dynamically_related_to_current
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 old=asyncio.create_task(client._call(source,request(1)))
                 old_state=await take(source)
-                assert manager.aux is None
+                assert newest(manager) is None
                 captured=manager._raw_auth_observations[old_state.future][3]
                 assert captured.key_id==source.auth_key.key_id and captured.dc==source.dc_id
                 if scenario=="before":
@@ -1149,20 +1171,18 @@ def test_actual_old_exported_raw_authorization_is_dynamically_related_to_current
                     assert captured.key_id!=exported.auth_key.key_id
                 # Same DC real saturation evidence now qualifies a helper.
                 gate=client._tgdl_transport
-                state=gate._window(2);state.limit=MAX_REQUESTS;state.assist_bytes=ASSIST_HEALTHY_BYTES
-                state.assist_full_at=gate._clock();state.assist_gap=30
-                state.assist_sender=exported;state.assist_transport=exported._send_loop_handle
+                warm(client,exported,2)
                 if scenario=="before":
                     with pytest.raises(MediaAuthorizationUnavailable):
                         await client._call(exported,request(1))
-                    assert manager.aux is None and not manager.authorization_invalid
+                    assert newest(manager) is None and not manager.authorization_invalid
                     root_task=asyncio.create_task(client._call(main,request(1)))
                     await reply(main,await take(main),file);await root_task
                     return
                 trigger=asyncio.create_task(client._call(exported,request(1)))
                 await reply(exported,await take(exported),file);await trigger
-                await eventually(lambda:manager.aux is not None and manager.setup is None)
-                a=manager.aux;aux=a.sender
+                await eventually(lambda:opened(manager))
+                a=newest(manager);aux=a.sender
                 first=asyncio.create_task(client._call(exported,request(1)))
                 await reply(aux,await take(aux),file);await first
                 assert a.ready
@@ -1197,7 +1217,7 @@ def test_actual_old_exported_raw_authorization_is_dynamically_related_to_current
                     assert manager.authorization_invalid
                     if filler is not None:
                         await reply(exported,filler_state,file);await filler
-                await eventually(lambda:manager.aux is None)
+                await eventually(lambda:newest(manager) is None)
         finally:
             await wire.close()
     asyncio.run(asyncio.wait_for(run(),10))
@@ -1376,7 +1396,7 @@ def test_real_authorization_identity_capacity_never_reopens_this_instance_after_
     asyncio.run(asyncio.wait_for(run(),15))
 
 
-def test_verified_member_experimental_aux_still_shares_one_real_4mib_budget(tmp_path,monkeypatch):
+def test_verified_member_adds_connections_to_its_own_4mib_budget(tmp_path,monkeypatch):
     async def run():
         size=80*1024*1024
         client=offline(DiagnosticTelegramClient)
@@ -1391,8 +1411,8 @@ def test_verified_member_experimental_aux_still_shares_one_real_4mib_budget(tmp_
             result=await asyncio.wait_for(downloader._download_one(client,make_message(size,1),tmp_path,"paid",
                          skip_existing=False,stats=downloader.DownloadStats(),chunk_concurrency=4),15)
             assert hashlib.sha256(result.read_bytes()).digest()==hashlib.sha256(payload).digest()
-            assert wire.aux_connects==1 and len(wire.counts)==2 and all(wire.counts.values())
-            assert wire.peak==32 and wire.peak_bytes==32*B
+            assert wire.aux_connects>=1 and len(wire.counts)==wire.aux_connects+1 and all(wire.counts.values())
+            assert wire.peak>32 and wire.peak_bytes==wire.peak*B
         finally:
             await wire.close()
     asyncio.run(run())
@@ -1411,13 +1431,13 @@ def test_bare_observed_sender_cannot_trigger_official_media_provider(monkeypatch
             pytest.fail("observation alone must not authorize a new auxiliary sender")
         monkeypatch.setattr(_AuthorizedMediaSender,"connect",forbidden)
         await wire.config_reply()
-        state=warm(client);state.assist_sender=naked;state.assist_transport=naked._send_loop_handle
+        warm(client)
         try:
             with media_transport_scope(client,summary=True,remaining=lambda:32*1024*1024):
                 assert not hasattr(naked,"_tgdl_native_route_owner")
                 assert (await client._call(naked,request(1))).bytes==payload
                 assert not hasattr(naked,"_tgdl_native_route_owner")
-                assert client._tgdl_media_assist.setup is None and client._tgdl_media_assist.aux is None
+                assert not client._tgdl_media_assist.members
                 assert wire.aux_connects==0
         finally:
             await wire.close()

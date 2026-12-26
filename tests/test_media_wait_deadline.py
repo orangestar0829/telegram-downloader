@@ -222,6 +222,9 @@ def test_native_retry_or_early_cache_pop_cannot_send_after_new_long_wait(monkeyp
             clock.now += delay
 
         monkeypatch.setattr(users, "asyncio", SimpleNamespace(sleep=held_sleep))
+        # A raw wait of our own is slept in the shared deadline loop; only a
+        # foreign native cache entry still sleeps inside Telethon.
+        monkeypatch.setattr(client_module, "asyncio", SimpleNamespace(sleep=held_sleep))
         if early_cache:
             # Native cached pre-check (independent of our new ledger).
             client._flood_waited_requests[getfile().CONSTRUCTOR_ID] = clock.wall() + 5

@@ -18,7 +18,8 @@ from telethon.client.downloads import _CdnRedirect, _DirectDownloadIter
 
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.media_transport import PREMIUM_MAX_REQUESTS, current_file_transport
+from tgdl.media_reference import REFERENCE_ERRORS, DocumentReference
+from tgdl.media_transport import MIN_LANE_BLOCKS, PREMIUM_MAX_REQUESTS, current_file_transport
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, parallel_media_waits
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
@@ -195,6 +196,7 @@ async def download_chunked(
     diagnostic_idle_seconds: float = 10.0,
     diagnostic_repeat_seconds: float = 20.0,
     before_request: Callable[[], None] | None = None,
+    reference: DocumentReference | None = None,
 ) -> Path:
     """Download exact ranges and reject any truncated part before publishing."""
     size = getattr(document, "size", None)
@@ -219,27 +221,82 @@ async def download_chunked(
         timings["prepare_s"] = time.perf_counter() - prepare_started
 
     completed = 0
-    states = [
-        {"start": start, "end": end, "last": time.monotonic(), "bytes": 0,
-         "attempt": 0, "done": False, "warned": False, "next_log": 0.0}
-        for start, end in ranges
-    ]
+    changed = asyncio.Event()
+    announced = 0
+
+    def new_state(start: int, end: int) -> dict:
+        return {"start": start, "end": end, "offset": start, "last": time.monotonic(), "bytes": 0,
+                "attempt": 0, "done": False, "warned": False, "next_log": 0.0}
+
+    states = [new_state(start, end) for start, end in ranges]
+    # With one connection every range has its own lane from the start. Further
+    # connections add lanes, and those take over part of an existing range.
+    growth = (max(0, scope.lanes((size + REQUEST_BYTES - 1) // REQUEST_BYTES) - scope.logical_cap)
+              if transport is not None and scope is not None else 0)
+
+    def extra_lanes() -> int:
+        return min(growth, max(0, scope.ceiling() - scope.logical_cap)) if growth else 0
+
+    def wake_lanes() -> None:
+        nonlocal changed
+        changed.set()
+        changed = asyncio.Event()
+
     def report_progress(amount: int) -> None:
-        nonlocal completed
+        nonlocal completed, announced
         completed += amount
         if on_bytes:
             on_bytes(amount)
+        if growth:
+            allowed = extra_lanes()
+            if allowed > announced or completed >= size:
+                wake_lanes()
+            announced = allowed
 
-    async def fetch_range(index: int, start: int, end: int) -> None:
+    def split_range() -> int | None:
+        """Give the unrequested second half of the longest range to a new lane."""
+        longest = max((state for state in states if not state["done"]),
+                      key=lambda state: state["end"] - state["offset"], default=None)
+        if longest is None:
+            return None
+        # The block at its offset may be on the wire or being written.
+        first = longest["offset"] + REQUEST_BYTES
+        blocks = (longest["end"] - first + REQUEST_BYTES - 1) // REQUEST_BYTES
+        if blocks < MIN_LANE_BLOCKS:
+            return None
+        middle = first + (blocks - blocks // 2) * REQUEST_BYTES
+        states.append(new_state(middle, longest["end"]))
+        longest["end"] = middle
+        return len(states) - 1
+
+    async def extra_lane(position: int) -> None:
+        while completed < size:
+            index = split_range() if position < extra_lanes() else None
+            if index is None:
+                await changed.wait()
+            else:
+                await fetch_range(index)
+
+    async def first_lane(index: int) -> None:
+        await fetch_range(index)
+        if growth:
+            await extra_lane(0)  # Help the others while there are extra connections.
+
+    async def fetch_range(index: int) -> None:
         state = states[index]
-        offset = start
-        for attempt in range(retries + 1):
+        start = offset = state["start"]
+        attempt = 0
+        while True:
             state["attempt"] = attempt + 1
             if before_request:
                 before_request()
+            # The stream copies the reference when it opens. Remember which
+            # one it used, so only a really newer one counts as a renewal.
+            used = getattr(document, "file_reference", None)
+            expired = None
             stream = client.iter_download(
                 document, offset=offset,
-                limit=aligned_stream_limit(offset, end, REQUEST_BYTES),
+                limit=aligned_stream_limit(offset, state["end"], REQUEST_BYTES),
                 chunk_size=REQUEST_BYTES, request_size=REQUEST_BYTES,
                 file_size=size,
             )
@@ -253,7 +310,7 @@ async def download_chunked(
                         observed_waits.observe_raised(wait)
                         raise
 
-                while offset < end:
+                while offset < state["end"]:
                     try:
                         if getattr(client, "_tgdl_transport", None) is not None:
                             # Gate admission and server waits are local wait,
@@ -269,9 +326,9 @@ async def download_chunked(
                             chunk = await asyncio.wait_for(next_block(), timeout=idle_timeout)
                     except StopAsyncIteration as exc:
                         raise ChunkDownloadStalled(
-                            f"Range {start}:{end} ended at {offset}"
+                            f"Range {start}:{state['end']} ended at {offset}"
                         ) from exc
-                    take = checked_block_size(chunk, end - offset, REQUEST_BYTES)
+                    take = checked_block_size(chunk, state["end"] - offset, REQUEST_BYTES)
                     now = time.monotonic()
                     if state["warned"]:
                         print(
@@ -284,6 +341,7 @@ async def download_chunked(
                     finally:
                         state["writing"] = False
                     offset += take
+                    state["offset"] = offset
                     state["last"] = time.monotonic()
                     state["bytes"] += take
                     state["warned"] = False
@@ -293,6 +351,10 @@ async def download_chunked(
                 return
             except ChunkWriteError:
                 raise
+            except REFERENCE_ERRORS as exc:
+                if reference is None:
+                    raise
+                expired = exc
             except (TimeoutError, OSError, MediaIdleTimeout) as exc:
                 print(
                     f"[分块诊断] {diagnostic_label} 路{index + 1} 请求异常："
@@ -301,12 +363,13 @@ async def download_chunked(
                 )
                 if attempt >= retries:
                     raise ChunkDownloadStalled(
-                        f"Range {start}:{end} stalled at {offset} "
+                        f"Range {start}:{state['end']} stalled at {offset} "
                         f"after {retries + 1} attempts"
                     ) from exc
                 delay = min(2 ** attempt, 8)
-                print(f"[分块] 区间 {start}:{end} 停顿，{delay}s 后重试 "
+                print(f"[分块] 区间 {start}:{state['end']} 停顿，{delay}s 后重试 "
                       f"({attempt + 1}/{retries}): {exc}")
+                attempt += 1
                 await asyncio.sleep(delay)
             finally:
                 try:
@@ -315,6 +378,10 @@ async def download_chunked(
                     # A failed network iterator may also fail to close.
                     # The next attempt or outer fallback still owns recovery.
                     pass
+            if expired is not None:
+                # Not a stalled range: continue at the same offset, without
+                # spending a retry, once the shared reference is renewed.
+                await reference.renew(used, expired)
 
     async def monitor_ranges() -> None:
         while True:
@@ -335,7 +402,7 @@ async def download_chunked(
                 if idle < diagnostic_idle_seconds or now < state["next_log"]:
                     continue
                 print(
-                    f"[分块诊断] {diagnostic_label} 路{index + 1}/{len(ranges)} "
+                    f"[分块诊断] {diagnostic_label} 路{index + 1}/{len(states)} "
                     f"连续{idle:.1f}s未收到数据，累计{state['bytes'] / 1048576:.1f} MiB，"
                     f"尝试次数{state['attempt']}"
                 )
@@ -345,7 +412,8 @@ async def download_chunked(
 
     transfer_started = time.perf_counter()
     with parallel_media_waits(client) as observed_waits:
-        tasks = [asyncio.create_task(fetch_range(i, a, b)) for i, (a, b) in enumerate(ranges)]
+        tasks = [asyncio.create_task(first_lane(i)) for i in range(len(ranges))]
+        tasks += [asyncio.create_task(extra_lane(i)) for i in range(growth)]
         monitor = asyncio.create_task(monitor_ranges())
         cancelled = None
         try:

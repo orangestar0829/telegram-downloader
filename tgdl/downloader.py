@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import math
 import os
 import re
 import sqlite3
@@ -69,6 +70,7 @@ from tgdl.chunked import (
     document_suffix, download_chunked,
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
+from tgdl.media_reference import DocumentReference
 from tgdl.media_transport import (
     REQUEST_BYTES, MediaAuthorizationUnavailable, media_transport_scope,
 )
@@ -210,6 +212,30 @@ def _download_media_identity(message):
     if isinstance(media, (Document, Photo)):
         return type(media), media.id, _media_variant(target)
     return None
+
+
+def _document_reference(client, message, document, refresh_message) -> DocumentReference | None:
+    """How to renew this exact message's document reference mid-transfer.
+
+    The parallel paths hand Telethon a bare document, so it cannot refetch
+    the message by itself as it does for an ordinary message download.
+    """
+    identity = _download_media_identity(message)
+    peer = getattr(message, "input_chat", None) or getattr(message, "peer_id", None)
+    get_messages = getattr(client, "get_messages", None)
+    if identity is None or (refresh_message is None and (peer is None or not callable(get_messages))):
+        return None
+
+    async def refetch():
+        # A discussion viewer can only reach its message through the post.
+        updated = await (refresh_message() if refresh_message is not None
+                         else get_messages(peer, ids=message.id))
+        if (updated is None or updated.id != message.id or updated.peer_id != message.peer_id
+                or _download_media_identity(updated) != identity):
+            return None  # Deleted, or edited to other media.
+        return chunkable_document(download_target(updated), 2)
+
+    return DocumentReference(document, refetch)
 
 
 def _selected_photo_size(photo: Photo):
@@ -1369,6 +1395,7 @@ async def _download_one(
     scheduled_tdln_settings=None,
     tdln_batches=None,
     thread_reference: bool = False,
+    refresh_message: Callable | None = None,
     preview_admission: preview_policy.Admission | None = None,
     manual_link: Callable | None = None,
     claim_finalize: asyncio.Lock | None = None,
@@ -1517,6 +1544,10 @@ async def _download_one(
         target, max(2, ranges_cap) if monitor_flow is not None else ranges_cap
     )
     use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
+    # A push whose reference is already dead belongs to the durable queue,
+    # which may deduplicate it or find the message deleted.
+    reference = (_document_reference(client, message, document, refresh_message)
+                 if use_chunks and realtime_publish is None else None)
     transfer = TransferProgress(
         f"{peer_id or 0}:{message.id}:{base}",
         f"{dest_dir.parent.name} / {base}",
@@ -1577,13 +1608,14 @@ async def _download_one(
                     client, before_send=begin_manual_chunk if manual_link else begin_transport,
                     pause=monitor_flow.pause if monitor_flow is not None else None,
                     logical_cap=ranges_cap,
-                    cap=lambda: min(client._tgdl_transport.native_capacity(),
-                                    governor.effective_chunks if governor is not None and governor.enabled else ranges_cap),
+                    cap=lambda: min(client._tgdl_transport.request_capacity(),
+                                    governor.effective_chunks if governor is not None and governor.enabled else math.inf),
                     rate=lambda: monitor_flow.limiter.bytes_per_second if monitor_flow is not None else 0,
                     # A full file may have up to one not-yet-committed
                     # block per logical lane. Subtract the entire bounded
                     # window as a conservative known-not-yet-requested size.
-                    remaining=lambda: max(0, transfer.total - transfer.done - ranges_cap * REQUEST_BYTES),
+                    remaining=lambda: max(0, transfer.total - transfer.done
+                                          - client._tgdl_transport.request_capacity() * REQUEST_BYTES),
                     summary=True,
                     diagnostic_label=(f"｜频道ID={peer_id} 消息ID={message.id}" if peer_id is not None else ""),
                 ) if native_engine else nullcontext()
@@ -1724,6 +1756,7 @@ async def _download_one(
                             client, document, chunk_output, monitor_flow,
                             on_bytes=chunk_bytes,
                             before_request=None if native_engine else begin_transport,
+                            reference=reference,
                         )
                         mode = "监控动态分块"
                     except (ChunkDownloadStalled, ChunkDownloadRedirect) as exc:
@@ -1746,6 +1779,7 @@ async def _download_one(
                                 bar.update(n), transfer.advance(n)
                             ),
                             timings=chunk_timings,
+                            reference=reference,
                             **({"before_request": begin_manual_chunk} if manual_link and not native_engine else {}),
                             diagnostic_label=f"{dest_dir.parent.name}/{base}",
                         )
@@ -2025,7 +2059,8 @@ async def _download_with_retry(
                 **({"manual_link": manual_link, "claim_finalize": claim_finalize} if manual_link else {}),
                 **({"manual_admission": manual_admission} if manual_admission else {}),
                 **({"on_ssd_handoff": handoff} if on_ssd_handoff is not None else {}),
-                **({"thread_reference": True} if refresh_message is not None else {}),
+                **({"thread_reference": True, "refresh_message": refresh_message}
+                   if refresh_message is not None else {}),
                 **({"preview_admission": preview_admission} if preview_admission is not None else {}),
             )
         except RealtimeSiblingSaved:

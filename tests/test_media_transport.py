@@ -664,7 +664,7 @@ def test_real_requeued_previously_sent_state_retained_until_terminal_disconnect(
     asyncio.run(run())
 
 
-def test_real_orphan_grace_fails_only_the_blocked_waiter_without_releasing_raw(monkeypatch):
+def test_unrestartable_wire_fails_only_the_blocked_waiter_without_releasing_raw(monkeypatch):
     import tgdl.media_transport as transport
     monkeypatch.setattr(transport, "ORPHAN_GRACE_SECONDS", .03)
 
@@ -672,6 +672,9 @@ def test_real_orphan_grace_fails_only_the_blocked_waiter_without_releasing_raw(m
         client = offline(DiagnosticTelegramClient)
         gate = client._tgdl_transport
         real = RealSenderWire(client)
+        # Normally the overdue connection is restarted (test_media_replies).
+        # Here it cannot be: the real requests must not be released by guess.
+        real.sender._start_reconnect = lambda error: None
         with media_transport_scope(client):
             tasks = [asyncio.create_task(client._call(real.sender,request(1,i*B))) for i in range(4)]
             await eventually(lambda: len(real.queued()) == 4)
@@ -845,16 +848,18 @@ def test_real_packer_deferred_media_other_method_and_terminal_shutdown(monkeypat
         real.sender._send_loop_handle = waiting  # same cancellable library lifecycle
         await asyncio.sleep(.01)
         assert not waiting.done()
-        # Only the never-packed request may be withdrawn by cancellation.
-        await cancel_all([b,c])
+        # A live request is retained by the blocked packer; actual terminal
+        # teardown cancels that wait, settles the raw future and leaves
+        # nothing to replay next time.
+        await cancel_all([c])
         await eventually(lambda: gate._reserved == 1)
         assert state_c.future.cancelled() and state_b in real.queued() and not state_b.future.done()
         assert not waiting.done()
-        # Actual terminal teardown cancels the sender's blocked packer wait,
-        # settles the retained raw and leaves nothing to replay next time.
         await real.sender.disconnect()
         await eventually(lambda: gate._reserved == 0)
         assert waiting.done() and state_b.future.cancelled() and not real.queued()
+        with pytest.raises(asyncio.CancelledError):
+            await b
         assert real.disconnected and not gate._accepted and not real.sender._tgdl_native_media_futures
     asyncio.run(run())
 

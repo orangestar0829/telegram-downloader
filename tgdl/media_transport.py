@@ -8,13 +8,14 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from telethon import errors
 from telethon.network.mtprotosender import MTProtoSender
 
 from tgdl.media_idle import current_media_idle
-from tgdl.media_routes import PackedRoute, SenderPoolPolicy, BLOCK_BYTES
+from tgdl.media_replies import ReplyWatch, reply_watch
+from tgdl.media_routes import PackedRoute, SenderPoolPolicy, BLOCK_BYTES, MAX_ROUTE, MAX_ROUTES
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaTransferFailure
 
 REQUEST_BYTES = 128 * 1024
@@ -24,13 +25,17 @@ PREMIUM_MAX_REQUESTS = 32
 MAX_LOGICAL_RANGES = MAX_REQUESTS  # Ordinary/unknown per-file default.
 MAX_REQUEST_BYTES = MAX_REQUESTS * REQUEST_BYTES
 PREMIUM_MAX_REQUEST_BYTES = PREMIUM_MAX_REQUESTS * REQUEST_BYTES
+# One DC never has more than eight full connection windows (16 MiB) in flight.
+MAX_DC_REQUESTS = MAX_ROUTES * MAX_ROUTE
+# A file is only spread over more lanes while each still has some blocks.
+MIN_LANE_BLOCKS = 4
 RECOVERY_BYTES = 2 * 1024 * 1024
 RECOVERY_SECONDS = 8.0
 IDLE_WINDOW_SECONDS = 300.0
 ORPHAN_GRACE_SECONDS = 30.0
 SENDER_HANDOFF_SECONDS = 5.0
-ASSIST_HEALTHY_BYTES = 16 * 1024 * 1024
-ASSIST_REMAINING_BYTES = 8 * 1024 * 1024
+# Too little left to be worth another connection.
+ROUTE_DEMAND_BYTES = 8 * 1024 * 1024
 
 
 class MediaAuthorizationUnavailable(RuntimeError):
@@ -87,6 +92,7 @@ def install_native_sender(sender) -> asyncio.Event | None:
         return None
     if not hasattr(sender, "_tgdl_native_media_futures"):
         tracked = sender._tgdl_native_media_futures = {}
+        sender._tgdl_reply_watch = ReplyWatch(sender, tracked)
         ready = sender._tgdl_native_ready = asyncio.Event()
         old_loop = sender._send_loop_handle
         if old_loop is None or old_loop.done():
@@ -145,6 +151,13 @@ def install_native_sender(sender) -> asyncio.Event | None:
                         continue
                     if (not accepted.packed and (accepted.consumer.cancelled() or not accepted.scope.active)
                             and _remove_queued_request(sender,state.future,only_unsent=True)):
+                        state.future.cancel()
+                        continue
+                    if (accepted.packed and accepted.consumer.cancelled()
+                            and _remove_queued_request(sender, state.future, only_unsent=False)):
+                        # A once-sent state is queued again only after its
+                        # session or message ID was discarded. No reply can
+                        # reach it any more and nobody wants a repetition.
                         state.future.cancel()
                         continue
                     rejection = accepted.authorization_rejection() if accepted.authorization_rejection is not None else None
@@ -298,12 +311,20 @@ class FileTransport:
     peak_window: int = 0
     waited: bool = False
     logical_cap: int = MAX_LOGICAL_RANGES
+    # What the usable extra connections add at this moment.
+    extra: Callable[[], int] = lambda: 0
+    potential: int = MAX_LOGICAL_RANGES
+    cdn: dict = field(default_factory=dict)  # Where Telegram redirected this transfer to.
 
     def ready(self) -> bool:
         return self.active and not (self.pause is not None and self.pause.requested)
 
     def ceiling(self) -> int:
-        return max(1, min(self.logical_cap, int(self.cap())))
+        return max(1, min(self.logical_cap + self.extra(), int(self.cap())))
+
+    def lanes(self, blocks: int) -> int:
+        """The most lanes this file could ever use, if connections are added."""
+        return max(self.logical_cap, min(self.potential, blocks // MIN_LANE_BLOCKS))
 
 
 _file_transport: ContextVar[FileTransport | None] = ContextVar("tgdl_native_file_transport", default=None)
@@ -324,7 +345,10 @@ def media_transport_scope(owner: object, **controls) -> Iterator[FileTransport]:
     if transport is not None:
         capacity = transport.native_capacity()
         controls["logical_cap"] = max(1, min(capacity, controls.get("logical_cap", capacity)))
-        controls.setdefault("cap", transport.native_capacity)
+        controls.setdefault("cap", transport.request_capacity)
+        controls["extra"] = transport.extra_requests
+        controls["potential"] = (MAX_DC_REQUESTS if getattr(getattr(owner, "_tgdl_media_assist", None), "enabled", False)
+                                 else controls["logical_cap"])
     scope = FileTransport(owner, **controls)
     token = _file_transport.set(scope)
     try:
@@ -338,12 +362,13 @@ def media_transport_scope(owner: object, **controls) -> Iterator[FileTransport]:
                   f"{scope.diagnostic_label}")
 
 
-@dataclass
+@dataclass(eq=False)
 class _Window:
     limit: int = COLD_REQUESTS
     reserved: int = 0
     wire: int = 0
     packed: int = 0
+    held: int = 0
     epoch: int = 0
     loss_generation: int = 0
     initial: bool = True
@@ -357,17 +382,6 @@ class _Window:
     slow_windows: int = 0
     slow_saturated: bool = False
     last_used: float = 0.0
-    assist_bytes: int = 0
-    assist_credit: int = 0
-    assist_sender: object = None
-    assist_transport: object = None
-    assist_full_at: float | None = None
-    assist_gap: float = 1.0
-    def reset_assist(self) -> None:
-        self.assist_bytes = 0
-        self.assist_credit = 0
-        self.assist_sender = self.assist_transport = None
-        self.assist_full_at = None
 
     def reset_evidence(self) -> None:
         self.healthy = self.healthy_bytes = 0
@@ -387,12 +401,10 @@ class _Window:
         self.failure_healthy_bytes = 0
         self.reset_evidence()
         self.reset_slow()
-        self.reset_assist()
 
     def failure(self, now: float) -> None:
         self.reset_evidence()
         self.reset_slow()
-        self.reset_assist()
         if self.last_failure is not None and now - self.last_failure <= 120:
             self.reduce(now)
         else:
@@ -461,6 +473,37 @@ class _Waiter:
 
 
 @dataclass(eq=False)
+class HeldShare:
+    """The budget of one request that is sitting out its own server wait.
+
+    It is off the wire, yet keeps its place: the more requests are told to
+    wait, the fewer new ones can start, without shrinking the window.
+    """
+
+    gate: MediaTransport
+    scope: FileTransport
+    dc: int
+    amount: int
+    window: _Window
+    sender: object
+    active: bool = True
+
+    def take(self) -> bool:
+        if not self.active:
+            return False
+        self.active = False
+        self.window.held -= 1
+        self.gate._held -= 1
+        self.gate._held_bytes -= self.amount
+        self.gate._held_shares.discard(self)
+        return True
+
+    def release(self) -> None:
+        if self.take():
+            self.gate._free(self)
+
+
+@dataclass(eq=False)
 class _Permit:
     gate: MediaTransport
     scope: FileTransport
@@ -489,6 +532,10 @@ class _Permit:
     capacity_deferred: bool = False
     capacity_wait: object = None
     route_evidence: PackedRoute | None = None
+    packed_at: float = -math.inf
+    # Set once this request's caller sits out the server wait it received.
+    keep_share: Callable[[HeldShare], None] | None = None
+    flood_delayed: bool = False
 
     def defer_capacity(self) -> None:
         self.capacity_deferred = True
@@ -502,6 +549,9 @@ class _Permit:
             waiting.__exit__(None, None, None)
 
     def mark_packed(self) -> None:
+        self.packed_at = self.gate._clock()
+        if (watch := reply_watch(self.sender)) is not None:
+            watch.packed(self)
         if self.packed:
             if self.route_evidence is not None:
                 self.route_evidence.replayed = True
@@ -513,7 +563,7 @@ class _Permit:
         self.window.packed += 1
         self.scope.packed += 1
         self.scope.peak_packed = max(self.scope.peak_packed, self.scope.packed)
-        if (pool := self.gate._route_policy) is not None:
+        if (pool := self.gate._route_policies.get(self.dc)) is not None:
             self.route_evidence = pool.packed(self)
 
     def packer_wait(self) -> float:
@@ -550,7 +600,7 @@ class _Permit:
         self.scope.wire += 1
         self.scope.requests += 1
         self.scope.peak = max(self.scope.peak, self.scope.wire)
-        self.scope.peak_window = max(self.scope.peak_window, self.window.limit)
+        self.scope.peak_window = max(self.scope.peak_window, self.gate._dc_limit(self.dc))
 
     def uninterrupted(self) -> bool:
         return (not self.reconnecting and not getattr(self.sender, "_reconnecting", False)
@@ -570,12 +620,12 @@ class _PackingPlan:
         self.route_plans = {}
 
     def route(self, permit):
-        pool = self.gate._route_policy
+        pool = self.gate._route_policies.get(permit.dc)
         if pool is None:
             return None
         key = permit.sender, permit.dc
         if key not in self.routes:
-            self.routes[key] = pool.route_for(permit.sender, permit.dc)
+            self.routes[key] = pool.limited(permit.sender, permit.dc)
         return self.routes[key]
 
     def admit(self, permit: _Permit) -> bool:
@@ -584,15 +634,16 @@ class _PackingPlan:
         by_file = self.files.get(scope, 0)
         if scope not in self.file_limits:
             self.file_limits[scope] = scope.ceiling()
-        if (gate._packed + self.count >= gate._hard
-                or gate._packed_bytes + self.amount + permit.amount > gate._hard * REQUEST_BYTES
-                or state.packed + by_dc >= state.limit
+        if (gate._packed + gate._held + self.count >= gate._hard
+                or (gate._packed_bytes + gate._held_bytes + self.amount + permit.amount
+                    > gate._hard * REQUEST_BYTES)
+                or state.packed + state.held + by_dc >= gate._dc_limit(permit.dc)
                 or scope.packed + by_file >= self.file_limits[scope]):
             return False
         route = self.route(permit)
         if route is not None:
             if route not in self.route_plans:
-                self.route_plans[route] = gate._route_policy.load(route.sender, packed_only=True)
+                self.route_plans[route] = gate._route_policies[permit.dc].load(route.sender, packed_only=True)
             count, size = self.route_plans[route]
             if count >= route.limit or size + permit.amount > route.limit * BLOCK_BYTES:
                 return False
@@ -616,7 +667,8 @@ class MediaTransport:
     def __init__(self, clock: Callable[[], float] = time.monotonic, *, membership=None) -> None:
         self._clock = clock
         self._membership = membership
-        self._hard = MAX_REQUESTS
+        self._base = MAX_REQUESTS  # What this account may use on its original connections.
+        self._hard = MAX_REQUESTS  # The same plus what the extra connections add.
         self._capacity_identity = None
         self._capacity_stamp = None
         self._windows: OrderedDict[int, _Window] = OrderedDict()
@@ -630,22 +682,45 @@ class MediaTransport:
         self._bytes = 0
         self._packed = 0
         self._packed_bytes = 0
-        self._route_policy: SenderPoolPolicy | None = None
+        self._held = 0
+        self._held_bytes = 0
+        self._held_shares: set[HeldShare] = set()
+        self._route_policies: dict[int, SenderPoolPolicy] = {}  # One per DC.
 
     def set_route_policy(self, policy: SenderPoolPolicy) -> None:
-        if policy.gate is not self or (self._route_policy is not None and self._route_policy is not policy):
+        if policy.gate is not self or self._route_policies.get(policy.dc, policy) is not policy:
             raise ValueError("Native route policy owner mismatch")
-        self._route_policy = policy
+        self._route_policies[policy.dc] = policy
         self._wake_capacity_packers()
 
     def clear_route_policy(self, policy: SenderPoolPolicy) -> None:
-        if self._route_policy is policy:
+        if self._route_policies.get(policy.dc) is policy:
             policy.closed = True
-            self._route_policy = None
+            del self._route_policies[policy.dc]
             self._wake_capacity_packers()
+
+    @staticmethod
+    def _extra(sender) -> bool:
+        return getattr(sender, "_tgdl_media_assist_owner", None) is not None
+
+    def held_on(self, sender) -> tuple[int, int]:
+        held = [share.amount for share in self._held_shares if share.sender is sender]
+        return len(held), sum(held)
 
     def native_capacity(self) -> int:
         return PREMIUM_MAX_REQUESTS if self._membership is not None and self._membership.premium() else MAX_REQUESTS
+
+    def extra_requests(self) -> int:
+        return sum(pool.allowance() for pool in self._route_policies.values())
+
+    def request_capacity(self) -> int:
+        return self.native_capacity() + self.extra_requests()
+
+    def _dc_limit(self, dc: int) -> int:
+        """The window of the original connection plus that of each usable extra one."""
+        limit = self._windows[dc].limit
+        pool = self._route_policies.get(dc)
+        return limit if pool is None else max(limit, min(MAX_DC_REQUESTS, limit + pool.allowance()))
 
     def _sync_capacity(self) -> None:
         paid, identity, stamp = self._membership.capacity_snapshot() if self._membership is not None else (False, None, None)
@@ -655,12 +730,13 @@ class MediaTransport:
         intervening_downgrade = changed_stamp and stamp[1] != self._capacity_stamp[1]
         self._capacity_identity = identity
         self._capacity_stamp = stamp
-        if hard == self._hard and not changed_identity and not changed_stamp:
+        self._hard = hard + self.extra_requests()
+        if hard == self._base and not changed_identity and not changed_stamp:
             return
-        if hard != self._hard:
-            print(f"[网络诊断] 原生请求窗口身份额度｜{self._hard} → {hard}｜"
+        if hard != self._base:
+            print(f"[网络诊断] 原生请求窗口身份额度｜{self._base} → {hard}｜"
                   f"{'Telegram 已核实会员' if hard == PREMIUM_MAX_REQUESTS else '普通或未知身份'}")
-        self._hard = hard
+        self._base = hard
         for state in self._windows.values():
             # Preserve every actual raw/reservation and existing loss
             # reduction. Retire only healthy-window evidence belonging to
@@ -671,7 +747,9 @@ class MediaTransport:
             state.failure_healthy_bytes = 0
             state.reset_evidence()
             state.reset_slow()
-            state.reset_assist()
+        for pool in self._route_policies.values():
+            for route in pool.routes.values():
+                route.limit = min(route.limit, max(MAX_REQUESTS, hard))
         self._wake_capacity_packers()
 
     def _wake_capacity_packers(self) -> None:
@@ -714,7 +792,7 @@ class MediaTransport:
 
     def _eligible(self, scope: FileTransport, dc: int) -> bool:
         return (self._file_available(scope) and self._reserved < self._hard
-                and self._windows[dc].reserved < self._windows[dc].limit)
+                and self._windows[dc].reserved < self._dc_limit(dc))
 
     def _available(self, scope: FileTransport, dc: int, amount: int) -> bool:
         return self._eligible(scope, dc) and self._bytes + amount <= self._hard * REQUEST_BYTES
@@ -724,7 +802,7 @@ class MediaTransport:
         # the task owning a just-granted permit has not resumed yet.
         self._sync_capacity()
         return (permit.scope.ready() and self._file_reserved[permit.scope] <= permit.scope.ceiling()
-                and permit.window.reserved <= permit.window.limit
+                and permit.window.reserved <= self._dc_limit(permit.dc)
                 and self._reserved <= self._hard and self._bytes <= self._hard * REQUEST_BYTES)
 
     def _reserve(self, scope: FileTransport, dc: int, amount: int) -> _Permit:
@@ -735,9 +813,7 @@ class MediaTransport:
         self._file_reserved[scope] = self._file_reserved.get(scope, 0) + 1
         return _Permit(self, scope, dc, amount, state)
 
-    def _release(self, permit: _Permit) -> None:
-        if permit.done:
-            return
+    def _leave_wire(self, permit: _Permit) -> None:
         permit.done = True
         permit.finish_capacity_wait()
         if permit.packed:
@@ -745,63 +821,126 @@ class MediaTransport:
             self._packed_bytes -= permit.amount
             permit.window.packed -= 1
             permit.scope.packed -= 1
-        self._reserved -= 1
-        self._bytes -= permit.amount
-        permit.window.reserved -= 1
         if permit.on_wire:
             permit.window.wire -= 1
             permit.scope.wire -= 1
-        count = self._file_reserved[permit.scope] - 1
+
+    def _release(self, permit: _Permit) -> None:
+        if permit.done:
+            return
+        self._leave_wire(permit)
+        self._free(permit)
+
+    def _hold(self, permit: _Permit) -> None:
+        """Settled by a server wait its own caller sits out: keep its place."""
+        if permit.done:
+            return
+        self._leave_wire(permit)
+        permit.window.held += 1
+        self._held += 1
+        self._held_bytes += permit.amount
+        share = HeldShare(self, permit.scope, permit.dc, permit.amount, permit.window, permit.sender)
+        self._held_shares.add(share)
+        permit.keep_share(share)
+
+    def _reclaim(self, share: HeldShare, scope: FileTransport, dc: int, amount: int) -> _Permit | None:
+        """Send the waited-out request in its own place, or let it queue again."""
+        if (not share.active or share.scope is not scope or share.dc != dc or share.amount != amount
+                or not self._grant_valid(share)):
+            share.release()
+            return None
+        share.take()
+        return _Permit(self, scope, dc, amount, share.window)
+
+    def _free(self, owner: _Permit | HeldShare) -> None:
+        self._reserved -= 1
+        self._bytes -= owner.amount
+        owner.window.reserved -= 1
+        count = self._file_reserved[owner.scope] - 1
         if count:
-            self._file_reserved[permit.scope] = count
+            self._file_reserved[owner.scope] = count
         else:
-            del self._file_reserved[permit.scope]
-        permit.window.last_used = self._clock()
+            del self._file_reserved[owner.scope]
+        owner.window.last_used = self._clock()
         self._pump()
         self._wake_capacity_packers()
-        if not permit.window.reserved and not any(
-            w.dc == permit.dc for queue in self._queue.values() for w in queue
+        if not owner.window.reserved and not any(
+            w.dc == owner.dc for queue in self._queue.values() for w in queue
         ):
-            permit.window.reset_evidence()
-            permit.window.reset_slow()
+            owner.window.reset_evidence()
+            owner.window.reset_slow()
+
+    def replies_lost(self, permits: list[_Permit]) -> None:
+        """One lost-reply incident of one connection is one failure per window."""
+        now = self._clock()
+        windows = {}
+        for permit in permits:
+            windows.setdefault(permit.window, []).append(permit)
+        for state, lost in windows.items():
+            counted = any(permit.failure_observed or permit.loss_generation != state.loss_generation
+                          for permit in lost)
+            for permit in lost:
+                permit.failure_observed = True
+            route = next((p.route_evidence for p in lost if p.route_evidence is not None), None)
+            if route is not None and route.pool is self._route_policies.get(route.pool.dc):
+                route.pool.timeout(route, now)
+            if not counted and not self._extra(lost[0].sender):
+                state.failure(now)
+
+    def _orphan_blocked(self, expired: list[_Permit]) -> tuple[list[_Permit], list[_Waiter]]:
+        """Everything that abandoned requests alone prevent from being sent.
+
+        A healthy in-flight request may free the budget soon; ordinary
+        contention is not loss.
+        """
+        total = len(expired)
+        amount = sum(permit.amount for permit in expired)
+
+        def blocked(scope, dc, size, limit):
+            return (total >= self._hard or amount + size > self._hard * REQUEST_BYTES
+                    or sum(old.dc == dc for old in expired) >= limit
+                    or sum(old.scope is scope for old in expired) >= scope.ceiling())
+
+        permits = [permit for permit in self._accepted.values()
+                   if not permit.packed and permit.capacity_deferred and not permit.raw.done()
+                   and permit.scope.active
+                   and (blocked(permit.scope, permit.dc, permit.amount, self._dc_limit(permit.dc))
+                        or permit.dc in self._route_policies
+                        and self._route_policies[permit.dc].blocked_by_orphans(permit, expired))]
+        waiters = [waiter for scope, queue in self._queue.items() if scope.ready()
+                   for waiter in queue if not waiter.future.done()
+                   and blocked(scope, waiter.dc, waiter.amount, self._dc_limit(waiter.dc))]
+        return permits, waiters
 
     def _fail_blocked_orphans(self) -> None:
         now = self._clock()
         expired = [permit for permit in self._accepted.values()
                    if permit.abandoned_at is not None and not permit.raw.done()
                    and now - permit.abandoned_at >= ORPHAN_GRACE_SECONDS]
+        if not expired or not any(self._orphan_blocked(expired)):
+            return
+        # Their replies are overdue and hold up real work. Restarting that
+        # connection returns the budget; new work simply waits for it.
+        senders = {}
+        for permit in expired:
+            senders.setdefault(permit.sender, []).append(permit)
+        for sender, lost in senders.items():
+            if (watch := reply_watch(sender)) is not None and watch.restart(lost):
+                expired = [permit for permit in expired if permit.sender is not sender]
         if not expired:
             return
-        # Report a retryable local transport condition only if abandoned
-        # requests alone make a new permit impossible. A healthy in-flight
-        # request may free the budget soon; ordinary contention is not loss.
-        total = len(expired)
-        amount = sum(permit.amount for permit in expired)
-        for permit in tuple(self._accepted.values()):
-            if (permit.packed or not permit.capacity_deferred or permit.raw.done()
-                    or not permit.scope.active):
-                continue
-            same_dc = sum(old.dc == permit.dc for old in expired)
-            same_file = sum(old.scope is permit.scope for old in expired)
-            if (total >= self._hard or amount + permit.amount > self._hard * REQUEST_BYTES
-                    or same_dc >= permit.window.limit or same_file >= permit.scope.ceiling()
-                    or self._route_policy is not None and self._route_policy.blocked_by_orphans(permit, expired)):
-                if _remove_queued_request(permit.sender, permit.raw, only_unsent=True):
-                    permit.raw.set_exception(MediaTransportBusy("此前媒体请求仍等待原连接结算，稍后重试"))
-        for scope, queue in tuple(self._queue.items()):
-            if not scope.ready():
-                continue
-            for waiter in tuple(queue):
-                if waiter.future.done():
-                    continue
-                same_dc = sum(permit.dc == waiter.dc for permit in expired)
-                same_file = sum(permit.scope is scope for permit in expired)
-                if (total >= self._hard or amount + waiter.amount > self._hard * REQUEST_BYTES
-                        or same_dc >= self._windows[waiter.dc].limit or same_file >= scope.ceiling()):
-                    queue.remove(waiter)
-                    waiter.future.set_exception(MediaTransportBusy("此前媒体请求仍等待原连接结算，稍后重试"))
+        # A wire that cannot be restarted: report a retryable local transport
+        # condition without inventing a release of its real requests.
+        permits, waiters = self._orphan_blocked(expired)
+        for permit in permits:
+            if _remove_queued_request(permit.sender, permit.raw, only_unsent=True):
+                permit.raw.set_exception(MediaTransportBusy("此前媒体请求仍等待原连接结算，稍后重试"))
+        for waiter in waiters:
+            queue = self._queue[waiter.scope]
+            queue.remove(waiter)
+            waiter.future.set_exception(MediaTransportBusy("此前媒体请求仍等待原连接结算，稍后重试"))
             if not queue:
-                self._queue.pop(scope, None)
+                del self._queue[waiter.scope]
 
     def _pump(self) -> None:
         self._sync_capacity()
@@ -883,7 +1022,7 @@ class MediaTransport:
                     self._withdraw(waiter)
         raise asyncio.CancelledError
 
-    def _needs_more(self, dc: int, window: _Window, rtt: float) -> bool:
+    def _needs_more(self, dc: int, rtt: float) -> bool:
         # The transfer may have plentiful local lane tasks but a low deliberate
         # receive cap; backlog alone is not evidence that the link needs more.
         if self._bytes >= self._hard * REQUEST_BYTES:
@@ -892,7 +1031,7 @@ class MediaTransport:
             if not self._file_available(scope) or not any(w.dc == dc and not w.future.done() for w in queue):
                 continue
             rate = max(0.0, float(scope.rate()))
-            if rate == 0 or math.ceil(rate * rtt / REQUEST_BYTES) > window.limit:
+            if rate == 0 or math.ceil(rate * rtt / REQUEST_BYTES) > self._dc_limit(dc):
                 return True
         return False
 
@@ -906,62 +1045,19 @@ class MediaTransport:
                 return True
         return False
 
-    def _assist_unlimited(self, scope: FileTransport) -> bool:
-        return bool(scope.summary and scope.ready() and scope.rate() == 0 and scope.ceiling() == self._hard
-                    and not any(s.active and (s.rate() or s.ceiling() < self._hard)
-                                for s in self._file_reserved))
-
-    def _assist_demand(self, scope: FileTransport, dc: int) -> bool:
-        return bool(scope.remaining() >= ASSIST_REMAINING_BYTES or any(
-            other.summary and other.ready() and other.rate() == 0 and any(w.dc == dc and not w.future.done() for w in queue)
-            for other, queue in self._queue.items()))
-
-    def _assist_response(self, permit: _Permit, amount: int, now: float, rtt: float) -> None:
-        state = permit.window
-        if (state.limit != self._hard or not state.initial or state.last_failure is not None
-                or not self._assist_unlimited(permit.scope) or not self._assist_demand(permit.scope, permit.dc)):
-            state.reset_assist()
-            return
-        # New trial evidence belongs to one healthy primary transport
-        # generation. A prior connection or an already-trialled auxiliary
-        # line cannot certify a new one.
-        if getattr(permit.sender,"_tgdl_media_assist_owner",None) is not None:
-            return
-        if (state.assist_full_at is not None and (now-state.assist_full_at > state.assist_gap
-                or state.assist_sender is not permit.sender or state.assist_transport is not permit.transport)):
-            state.reset_assist()
-        if state.wire >= self._hard:
-            state.assist_full_at = now
-            state.assist_gap = 2*rtt+1
-            state.assist_sender = permit.sender
-            state.assist_transport = permit.transport
-            state.assist_credit = self._hard
-        # A single full burst certifies at most its own 16 replies. More
-        # credited healthy bytes require more actual full replenishments;
-        # a subsequent long disk gap cannot trigger an extra socket.
-        if state.assist_credit > 0:
-            state.assist_credit -= 1
-            state.assist_bytes = min(ASSIST_HEALTHY_BYTES, state.assist_bytes + amount)
-
-    def reset_assist_evidence(self, dc: int) -> None:
-        if state := self._windows.get(dc):
-            state.reset_assist()
-
-    def assist_safe(self, dc: int, scope: FileTransport) -> bool:
+    def wants_route(self, dc: int, scope: FileTransport) -> bool:
+        """Would another connection to this DC help a transfer nobody slows down?"""
         self._sync_capacity()
         state = self._windows.get(dc)
-        return bool(state and state.limit == self._hard and state.initial and state.last_failure is None
-                    and self._assist_unlimited(scope))
+        return bool(state is not None and state.last_failure is None and scope.summary and scope.ready()
+                    and not any(s.active and self._throttled(s) for s in (scope, *self._file_reserved))
+                    and (scope.remaining() >= ROUTE_DEMAND_BYTES or any(
+                        other.summary and other.ready() and any(w.dc == dc and not w.future.done() for w in queue)
+                        for other, queue in self._queue.items() if other is not scope)))
 
-    def may_use_assist(self, dc: int, scope: FileTransport) -> bool:
-        return self.assist_safe(dc, scope) and self._assist_demand(scope, dc)
-
-    def wants_assist(self, dc: int, scope: FileTransport, primary) -> bool:
-        state = self._windows.get(dc)
-        return bool(self.may_use_assist(dc, scope) and state.assist_full_at is not None
-                    and state.assist_sender is primary and state.assist_transport is getattr(primary,"_send_loop_handle",None)
-                    and state.assist_bytes >= ASSIST_HEALTHY_BYTES
-                    and self._clock() - state.assist_full_at <= state.assist_gap)
+    def _throttled(self, scope: FileTransport) -> bool:
+        # A speed limit, or a governor that has lowered this file's requests.
+        return bool(scope.rate()) or int(scope.cap()) < min(self._base, scope.logical_cap)
 
     def _observe(self, permit: _Permit, error, payload=None, cancelled=False) -> None:
         self._sync_capacity()
@@ -969,14 +1065,20 @@ class MediaTransport:
         now = self._clock()
         if permit.sent_at is None:
             return
+        if self._extra(permit.sender) and not permit.sender.is_connected():
+            return  # Only that extra connection is gone. Its pool accounts for it.
         route = permit.route_evidence
-        if route is not None and route.pool is not self._route_policy:
+        if route is not None and route.pool is not self._route_policies.get(permit.dc):
             route = None  # Old/retired physical generation cannot certify its successor.
         if isinstance(error, MEDIA_WAIT_ERRORS):
-            if self._route_policy is not None:
-                self._route_policy.reset_health()
+            if (pool := self._route_policies.get(permit.dc)) is not None:
+                pool.reset_health()  # Another connection needs a clean cohort.
+            if permit.keep_share is not None:
+                return  # It delays this request only, not the healthy window.
             if permit.loss_generation == state.loss_generation:
                 state.reduce(now)
+                if pool is not None:
+                    pool.reduce()
             return
         timed_out = (cancelled or not permit.interested()) and permit.idle is not None and (
             permit.idle.expired.done() and not permit.idle.expired.cancelled()
@@ -985,14 +1087,18 @@ class MediaTransport:
             if (route is not None and not permit.server_deferred and permit.uninterrupted()
                     and (timed_out or isinstance(error, (TimeoutError, errors.TimedOutError, errors.TimeoutError)))):
                 route.pool.timeout(route, now)
+            if self._extra(permit.sender):
+                return  # Its pool removes it. The original connection did not fail.
             if permit.capacity_deferred and not permit.packed:
                 return  # Local capacity wait, never a network timeout.
             if not permit.failure_observed and permit.loss_generation == state.loss_generation:
                 permit.failure_observed = True
                 state.failure(now)
             return
-        if permit.epoch != state.epoch:
+        if permit.epoch != state.epoch and not self._extra(permit.sender):
             return
+        if permit.flood_delayed and error is None and not cancelled:
+            return  # Neither credit nor blame: its pace was the server's.
         if (route is not None and error is None and not cancelled and permit.interested()
                 and not permit.server_deferred and permit.uninterrupted() and permit.scope.ready()
                 and not permit.scope.rate() and isinstance(payload, bytes) and len(payload) == permit.amount
@@ -1002,10 +1108,11 @@ class MediaTransport:
             # excluded from this RTT; it is never itself a slow response.
             demand = permit.scope.remaining() >= REQUEST_BYTES or self._slow_demand(permit)
             route.pool.success(route, demand=demand, amount=len(payload), now=now)
+        if self._extra(permit.sender):
+            return  # It has a window of its own and proves nothing about another.
         if error is not None or cancelled or not permit.healthy_consumer() or not permit.uninterrupted():
             state.reset_evidence()
             state.reset_slow()
-            state.reset_assist()
             return
         if not isinstance(payload, bytes) or len(payload) != permit.amount:
             # An EOF probe, short tail, or redirection does not prove one
@@ -1013,20 +1120,17 @@ class MediaTransport:
             return
         rtt = max(0.0, now - permit.sent_at)
         if rtt >= RECOVERY_SECONDS:
-            state.reset_assist()
             if not permit.scope.rate():
-                state.slow(now, saturated=state.wire >= state.limit, demand=self._slow_demand(permit))
+                state.slow(now, saturated=state.wire >= self._dc_limit(permit.dc), demand=self._slow_demand(permit))
             else:
                 state.reset_evidence()
                 state.reset_slow()
             return
         state.reset_slow()
-        if getattr(getattr(permit.scope.owner, "_tgdl_media_assist", None), "enabled", False):
-            self._assist_response(permit, len(payload), now, rtt)
-        needed = self._needs_more(permit.dc, state, rtt)
-        if state.wire >= state.limit and needed:
+        needed = self._needs_more(permit.dc, rtt)
+        if state.wire + state.held >= self._dc_limit(permit.dc) and needed:
             state.saturated = True
-        state.success(now, len(payload), needed, self._hard)
+        state.success(now, len(payload), needed, self._base)
 
     def _abandon(self, permit: _Permit, consumer) -> None:
         if permit.done or not consumer.cancelled() or permit.raw.done():
@@ -1038,8 +1142,8 @@ class MediaTransport:
         permit.abandoned_at = self._clock()
         self._observe(permit, None, cancelled=True)
         # Cancellation is immediate for the user. A still-owned raw request
-        # remains charged. Bounded waiters can fail/retry without fake release
-        # or disconnecting the user's shared main connection.
+        # remains charged until its reply, or until its connection has been
+        # restarted; a user's stop alone never restarts the shared wire.
         loop = asyncio.get_running_loop()
         def wake():
             if permit.done:
@@ -1062,6 +1166,9 @@ class MediaTransport:
             error = None if cancelled else future.exception()
             if isinstance(error, MEDIA_WAIT_ERRORS):
                 permit.scope.waited = True
+            if (not cancelled and (error is None or isinstance(error, errors.RPCError))
+                    and (watch := reply_watch(permit.sender)) is not None):
+                watch.answered(permit)  # Even an error is a reply on this wire.
             result = None if cancelled or error is not None else future.result()
             try:
                 self._observe(permit, error, getattr(result, "bytes", None), cancelled)
@@ -1084,7 +1191,10 @@ class MediaTransport:
             tracked = getattr(permit.sender, "_tgdl_native_media_futures", None)
             if tracked is not None:
                 tracked.pop(future, None)
-            self._release(permit)
+            if permit.keep_share is not None:
+                self._hold(permit)
+            else:
+                self._release(permit)
 
     def _dispatch(self, permit: _Permit, send):
         permit.consumer = asyncio.get_running_loop().create_future()
@@ -1100,7 +1210,7 @@ class MediaTransport:
         permit.raw = future
         self._accepted[future] = permit
         _track_native_sender(permit.sender, future, permit)
-        if (pool := self._route_policy) is not None:
+        if (pool := self._route_policies.get(permit.dc)) is not None:
             pool.accepted(permit.sender, permit.amount)
         # No cancellation propagation from this consumer-visible Future to
         # the raw Future owned by MTProtoSender. The latter alone authorizes
@@ -1112,11 +1222,13 @@ class MediaTransport:
             future.add_done_callback(lambda ready: self._settle(permit, ready))
         return permit.consumer
 
-    def send(self, scope: FileTransport, dc: int, amount: int, send):
+    def send(self, scope: FileTransport, dc: int, amount: int, send, *, share: HeldShare | None = None):
         if not 0 < amount <= MAX_REQUEST_BYTES:
             raise ValueError("Native media request exceeds the bounded request budget")
         self._sync_capacity()
         self._window(dc)
+        if share is not None and (permit := self._reclaim(share, scope, dc, amount)) is not None:
+            return self._dispatch(permit, send)
         if not self._queue and self._available(scope, dc, amount):
             return self._dispatch(self._reserve(scope, dc, amount), send)
 

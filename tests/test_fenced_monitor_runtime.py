@@ -334,7 +334,7 @@ def test_cross_volume_handoff_keeps_file_fence_and_ssd_bytes(
         async def different_volume(*_, **__):
             return False
 
-        async def transport(_client, doc, output, _flow, *, on_bytes, before_request):
+        async def transport(_client, doc, output, _flow, *, on_bytes, before_request, reference=None):
             before_request()
             network.append(doc.id)
             output.write_bytes(_HANDOFF_PAYLOAD)

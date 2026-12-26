@@ -25,13 +25,14 @@ from telethon.utils import parse_phone
 from tgdl.async_cleanup import join_cleanup
 from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.media_assist import MediaAssist, MediaAssistUnavailable, unwrap_rpc
+from tgdl.media_cdn import MediaCdn
 from tgdl.media_membership import MediaMembership, self_request
 from tgdl.media_transport import (
-    MediaAuthorizationUnavailable, MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
+    HeldShare, MediaAuthorizationUnavailable, MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
     media_transport_scope, require_native_sender_ready, wait_native_sender_ready,
 )
 from tgdl.monitor_rpc import (
-    MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines,
+    MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines, OwnWait,
     capture_request, exhausted_request, current_file_key, current_parallel_waits,
     in_monitor_media_transfer, media_requests,
 )
@@ -46,17 +47,74 @@ class _MediaCall:
     request: object
     client: object
     last_error: Exception | None = None
-    waits: int = 0
-    wait_until: float = 0
 
     def observe(self, future) -> None:
         self.last_error = None if future.cancelled() else future.exception()
-        if isinstance(self.last_error, (FloodWaitError, FloodPremiumWaitError)):
-            self.waits += 1
-            self.wait_until = time.monotonic() + max(1, self.last_error.seconds)
 
+
+@dataclass(eq=False)
+class _InlineWaits:
+    """How long one media request may stay parked before its caller decides.
+
+    A server wait only postpones the affected request. Dropping the file for
+    it would throw away every block already committed, so short waits are
+    slept here, repeatedly. One long wait, or too many short ones without a
+    single reply, goes back to the scheduler that can release the slot.
+    """
+    client: object
+    request: object
+    threshold: int
+    budget: float
+    spent: float = 0.0
+    own: OwnWait | None = None
+    share: HeldShare | None = None
+    delayed: bool = False
+    closed: bool = False
+
+    def allows(self, seconds: float) -> bool:
+        return ceil(seconds) <= self.threshold and self.spent + seconds <= self.budget
+
+    def claim(self, permit, seconds: int, wait: OwnWait) -> bool:
+        """Runs with the raw reply, before anyone else may send again."""
+        if self.closed or self.own is not None or not permit.interested() or not self.allows(seconds):
+            return False
+        self.spent += seconds
+        self.own = wait
+        self.delayed = True
+        permit.keep_share = self.keep
+        return True
+
+    def keep(self, share: HeldShare) -> None:
+        if self.closed:
+            share.release()
+        else:
+            self.share = share
+
+    def take_share(self) -> HeldShare | None:
+        share, self.share = self.share, None
+        return share
+
+    def drop_share(self) -> None:
+        if (share := self.take_share()) is not None:
+            share.release()
+
+    def close(self, ledger: MediaWaitDeadlines) -> None:
+        self.closed = True
+        # First restore the unexpired wait for everybody, then free the place.
+        if (own := self.own) is not None:
+            self.own = None
+            ledger.abandon(own)
+        self.drop_share()
+
+
+INLINE_WAIT_BUDGET = 300.0
+MONITOR_INLINE_WAIT = 15
+MONITOR_INLINE_WAIT_BUDGET = 60.0
 
 _media_call: ContextVar[_MediaCall | None] = ContextVar("tgdl_media_call", default=None)
+# The native media call that is running. Its raw waits belong to the deadline
+# loop, not to Telethon's limited retry attempts.
+_inline_waits: ContextVar[_InlineWaits | None] = ContextVar("tgdl_media_inline_waits", default=None)
 _parallel_rpc_client: ContextVar[object | None] = ContextVar("tgdl_parallel_rpc_client", default=None)
 
 _MONITOR_RECONNECT_DELAYS = (5.0, 15.0, 45.0)
@@ -117,6 +175,7 @@ class DiagnosticTelegramClient(TelegramClient):
         self._tgdl_media_membership = MediaMembership(self)
         self._tgdl_transport = MediaTransport(membership=self._tgdl_media_membership)
         self._tgdl_media_assist = MediaAssist(self)
+        self._tgdl_media_cdn = MediaCdn(self)
         self._sender._tgdl_native_route_owner = ref(self)
         self._tgdl_observe_sender(self._sender)
         self._tgdl_monitor_main_send = self._sender.send
@@ -127,6 +186,7 @@ class DiagnosticTelegramClient(TelegramClient):
         task = asyncio.current_task()
         if task is self._tgdl_monitor_connect_task:
             raise _MonitorConnectionUnverified
+        self._tgdl_media_cdn.closed = False
         if task is self._tgdl_normal_connect_task:
             return await super().connect()
         async with self._tgdl_monitor_connect_lock:
@@ -160,13 +220,19 @@ class DiagnosticTelegramClient(TelegramClient):
     async def log_out(self):
         self.disable_monitor_recovery()
         await self._join_monitor_recovery()
-        await self._tgdl_media_assist.close()
+        await self._tgdl_close_media()
         return await super().log_out()
+
+    async def _tgdl_close_media(self):
+        try:
+            await self._tgdl_media_cdn.close()
+        finally:
+            await self._tgdl_media_assist.close()
 
     async def _disconnect_coro(self):
         await self._join_monitor_recovery()
         try:
-            await self._tgdl_media_assist.close()
+            await self._tgdl_close_media()
         finally:
             await super()._disconnect_coro()
 
@@ -459,15 +525,18 @@ class DiagnosticTelegramClient(TelegramClient):
 
     @TelegramClient.flood_sleep_threshold.getter
     def flood_sleep_threshold(self):
-        configured = super().flood_sleep_threshold
-        call = _media_call.get()
-        if call is None or call.client is not self:
-            return configured
         # Telethon 1.46 consults this property (not its _call argument) for
-        # raw waits. Only one short wait may sleep inside a monitored file
-        # request. Yield longer/repeated waits to the durable scheduler before
-        # a chunk idle deadline converts a genuine server wait into a failure.
-        return min(configured, 15) if call.waits < 2 else 0
+        # raw waits, and spends one of its few retry attempts on each. Let it
+        # re-raise a media wait at once: _tgdl_call_with_media_deadline parks
+        # the same request on the account's shared absolute deadline instead.
+        waits = _inline_waits.get()
+        return 0 if waits is not None and waits.client is self else super().flood_sleep_threshold
+
+    def _tgdl_inline_waits(self, owner, request, flood_sleep_threshold) -> _InlineWaits:
+        threshold = super().flood_sleep_threshold if flood_sleep_threshold is None else flood_sleep_threshold
+        if isinstance(request, (GetFileRequest, GetCdnFileRequest)) and in_monitor_media_transfer(owner):
+            return _InlineWaits(self, request, min(threshold, MONITOR_INLINE_WAIT), MONITOR_INLINE_WAIT_BUDGET)
+        return _InlineWaits(self, request, threshold, INLINE_WAIT_BUDGET)
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         owner = getattr(self, "_tgdl_cdn_parent", self)
@@ -494,14 +563,28 @@ class DiagnosticTelegramClient(TelegramClient):
             # it shares the account's budget without claiming a file slot.
             scope = media_transport_scope(owner) if carries_media and not isinstance(request, (list, tuple)) else nullcontext()
             with scope:
-                selected = sender
-                if self is owner:
-                    selected = self._tgdl_media_assist.select(sender,request,current_file_transport(owner))
-                amount = request.limit if isinstance(request, GetFileRequest) else 0
-                with owner._tgdl_media_assist.selected_call(selected, sender, media=carries_media, amount=amount):
-                    return await self._call_with_diagnostics(selected, request, ordered, flood_sleep_threshold)
+                send = partial(self._tgdl_send_routed, ordered=ordered, flood_sleep_threshold=flood_sleep_threshold)
+                if self is owner and isinstance(request, GetFileRequest):
+                    return await self._tgdl_media_cdn.get_file(sender, request, current_file_transport(owner), send)
+                return await send(sender, request)
         finally:
             _parallel_rpc_client.reset(token)
+
+    async def _tgdl_send_routed(self, sender, request, *, ordered, flood_sleep_threshold):
+        """Send on this connection, or on one of the extra ones to the same DC."""
+        owner = getattr(self, "_tgdl_cdn_parent", self)
+        assist = owner._tgdl_media_assist
+        media = next(media_requests(request), None) is not None
+        amount = request.limit if isinstance(request, GetFileRequest) else 0
+        while True:
+            selected = assist.select(sender, request, current_file_transport(owner)) if self is owner else sender
+            try:
+                with assist.selected_call(selected, sender, media=media, amount=amount):
+                    return await self._call_with_diagnostics(selected, request, ordered, flood_sleep_threshold)
+            except Exception as exc:
+                if selected is sender or not assist.moved(selected, exc):
+                    raise
+            await asyncio.sleep(0)  # Let that connection finish its own shutdown.
 
     async def _call_with_diagnostics(self, sender, request, ordered=False, flood_sleep_threshold=None):
         # Telethon 1.46 normally replaces the last RPC exception with a
@@ -520,12 +603,6 @@ class DiagnosticTelegramClient(TelegramClient):
             return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
         self._tgdl_observe_sender(sender)
         call = _MediaCall(sender, request, self)
-        # Telethon sleeps a cached wait (>3s) before even calling sender.send.
-        # It uses the _call argument for this check but the property for a raw
-        # wait below. Count both against this request, not against its client.
-        due = getattr(self, "_flood_waited_requests", {}).get(request.CONSTRUCTOR_ID, 0)
-        if round(due - time.time()) > 3:
-            call.waits = 1
         token = _media_call.set(call)
         try:
             return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
@@ -533,11 +610,6 @@ class DiagnosticTelegramClient(TelegramClient):
             if not exhausted_request(exc):
                 raise
             last = call.last_error
-            if isinstance(last, (FloodWaitError, FloodPremiumWaitError)):
-                # An inline wait can be the last iteration in Telethon's retry
-                # loop. Keep its category, but do not start its whole delay again.
-                remaining = max(0, ceil(call.wait_until - time.monotonic()))
-                raise type(last)(request=request, capture=remaining) from exc
             if isinstance(last, (errors.TimedOutError, errors.TimeoutError)):
                 raise MediaFetchTimeout("Telegram 取文件请求超时") from exc
             cause = type(last).__name__ if last is not None else "底层原因未知"
@@ -547,57 +619,89 @@ class DiagnosticTelegramClient(TelegramClient):
 
     async def _tgdl_call_with_media_deadline(self, sender, request, ordered, flood_sleep_threshold):
         if next(media_requests(request), None) is None:
-            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            # A nested ordinary RPC keeps Telethon's own flood handling.
+            token = _inline_waits.set(None)
+            try:
+                return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            finally:
+                _inline_waits.reset(token)
+        waits = self._tgdl_inline_waits(getattr(self, "_tgdl_cdn_parent", self), request, flood_sleep_threshold)
+        try:
+            return await self._tgdl_call_through_waits(sender, request, ordered, waits)
+        finally:
+            waits.close(self._tgdl_media_waits)
+
+    async def _tgdl_call_through_waits(self, sender, request, ordered, waits: _InlineWaits):
         ledger = self._tgdl_media_waits
         owner = getattr(self, "_tgdl_cdn_parent", self)
         scope = current_parallel_waits(owner)
-        blocked = ledger.blocked(request)
-        if blocked is not None:
-            transport = current_file_transport(owner)
-            if transport is not None:
-                transport.waited = True
-            remaining = ledger.remaining(blocked)
-            threshold = self.flood_sleep_threshold if flood_sleep_threshold is None else flood_sleep_threshold
-            if ceil(remaining) > threshold:
-                raise ledger.as_error(blocked, scope)
-            # Once, and with the original cached-wait policy. Never hold a
-            # network request while sleeping. If another response extends
-            # the due time, hand it back to the existing caller/scheduler.
-            call = _media_call.get()
-            if call is not None and call.client is self:
-                call.waits = max(1, call.waits)
-            idle = current_media_idle(owner)
-            if idle is not None:
-                idle.server_wait(remaining)
-            await asyncio.sleep(remaining)
+        while True:
+            if waits.own is not None:
+                # This request alone was told to wait. It keeps its place in
+                # the window; everything else goes on.
+                remaining = ledger.own_remaining(waits.own)
+                if remaining > 0:
+                    idle = current_media_idle(owner)
+                    if idle is not None:
+                        idle.server_wait(remaining)
+                    await asyncio.sleep(remaining)
+                    continue
+                waits.own = None
             blocked = ledger.blocked(request)
             if blocked is not None:
-                raise ledger.as_error(blocked, scope)
-        await wait_native_sender_ready(sender, owner)
-        try:
-            return await super()._call(sender, request, ordered, flood_sleep_threshold)
-        except MediaAuthorizationUnavailable:
-            # A raw never-sent or retained old local queue state was
-            # rejected, not an invented RPC error. Give its consumer a
-            # still-unreported actual auth error once if one exists.
-            owner._tgdl_media_assist.raise_pending_auth()
-            raise
-        except MediaSendDeferred as deferred:
-            # The original retry loop has already checked its own mutable
-            # cache. A fresh/longer deadline can arise since that check or
-            # during its internal retries. Do not feed a synthetic response
-            # into Telethon's FLOOD exception handler or restart that loop.
-            raise ledger.as_error(deferred, scope) from None
-        except (FloodWaitError, FloodPremiumWaitError) as raw:
-            if (isinstance(request, (GetFileRequest, GetCdnFileRequest)) and not self._no_updates
-                    and raw.seconds > self.flood_sleep_threshold):
-                # Pinned Telethon writes a direct media method's cache and
-                # immediately re-raises a long raw wait without suspension.
-                # That write can be delayed relative to the raw receipt.
-                # Correct only this provably same response, not an unrelated
-                # or exhausted native wait/cache entry.
-                ledger.reconcile_raised_cache(request, raw, self._flood_waited_requests)
-            raise
+                waits.drop_share()
+                transport = current_file_transport(owner)
+                if transport is not None:
+                    transport.waited = True
+                remaining = ledger.remaining(blocked)
+                if not waits.allows(remaining):
+                    raise ledger.as_error(blocked, scope)
+                # Never hold a network permit while sleeping. Another reply
+                # can extend the due time meanwhile: check it again.
+                waits.spent += remaining
+                idle = current_media_idle(owner)
+                if idle is not None:
+                    idle.server_wait(remaining)
+                await asyncio.sleep(remaining)
+                continue
+            await wait_native_sender_ready(sender, owner)
+            if isinstance(request, (GetFileRequest, GetCdnFileRequest)):
+                # Telethon itself sleeps a cached wait (>3s) of a source other
+                # than our ledger before sending. It counts just the same.
+                cached = ledger.cached_wait(request, self._flood_waited_requests)
+                if 3 < cached <= waits.threshold:
+                    waits.spent += cached
+            token = _inline_waits.set(waits)
+            try:
+                return await super()._call(sender, request, ordered, waits.threshold)
+            except MediaAuthorizationUnavailable:
+                # A raw never-sent or retained old local queue state was
+                # rejected, not an invented RPC error. Give its consumer a
+                # still-unreported actual auth error once if one exists.
+                owner._tgdl_media_assist.raise_pending_auth()
+                raise
+            except MediaSendDeferred:
+                # A sibling's reply set or extended the deadline between our
+                # check and the real send. This request was never sent and got
+                # no response of its own: wait like any other blocked one.
+                continue
+            except (FloodWaitError, FloodPremiumWaitError) as raw:
+                if isinstance(request, (GetFileRequest, GetCdnFileRequest)) and not self._no_updates:
+                    # Pinned Telethon writes a direct media method's cache and
+                    # immediately re-raises a raw wait without suspension.
+                    # That write can be delayed relative to the raw receipt.
+                    # Correct only this provably same response, not an
+                    # unrelated native wait/cache entry.
+                    ledger.reconcile_raised_cache(request, raw, self._flood_waited_requests)
+                if waits.own is not None:
+                    continue
+                if not waits.allows(max(1, raw.seconds)):
+                    raise
+                if ledger.blocked(request) is None:
+                    # The whole wait elapsed before this task ran again.
+                    waits.spent += max(1, raw.seconds)
+            finally:
+                _inline_waits.reset(token)
 
     def _tgdl_observe_sender(self, sender) -> None:
         # Main and CDN clients are constructed before connect. Exported
@@ -613,6 +717,9 @@ class DiagnosticTelegramClient(TelegramClient):
             if owner is not actual:
                 actual._tgdl_media_waits.share_authority(owner._tgdl_media_waits)
             scope = current_file_transport(owner)
+            own = _inline_waits.get()
+            if own is not None and (own.client is not actual or own.request is not unwrap_rpc(request)):
+                own = None
 
             def perform_send(permit=None):
                 if (getattr(self, "_tgdl_monitor_connection_unverified", False)
@@ -647,6 +754,7 @@ class DiagnosticTelegramClient(TelegramClient):
                         deferred = actual._tgdl_media_waits.blocked(request)
                         return actual._tgdl_media_waits.remaining(deferred) if deferred is not None else 0.0
                     permit.wait_remaining = wait_remaining
+                    permit.flood_delayed = own is not None and own.delayed
                     if owner._tgdl_media_assist.enabled:
                         permit.authorization_rejection = lambda: owner._tgdl_media_assist.authorization_rejection(authorization, sender)
                     permit.sending(sender)
@@ -665,9 +773,12 @@ class DiagnosticTelegramClient(TelegramClient):
                     if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
                         if actual is owner and sender is owner._sender:
                             owner._tgdl_media_membership.watch_primary_media(sender, future)
-                        if permit is not None and owner._tgdl_media_assist.enabled:
+                        # What a CDN answers is no statement about the account.
+                        if (permit is not None and owner._tgdl_media_assist.enabled
+                                and not getattr(sender, "_tgdl_cdn", False)):
                             owner._tgdl_media_assist.observe_native_authorization(sender, future, authorization)
-                        actual._tgdl_media_waits.watch(raw, future, waits)
+                        actual._tgdl_media_waits.watch(
+                            raw, future, waits, partial(own.claim, permit) if own is not None and permit is not None else None)
                     if idle is not None:
                         future.add_done_callback(partial(defer_server_wait, idle))
                     call = _media_call.get()
@@ -691,7 +802,8 @@ class DiagnosticTelegramClient(TelegramClient):
 
             raw = unwrap_rpc(request)
             if scope is not None and isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
-                return owner._tgdl_transport.send(scope, actual_media_dc(actual, sender), raw.limit, perform_send)
+                return owner._tgdl_transport.send(scope, actual_media_dc(actual, sender), raw.limit, perform_send,
+                                                  share=own.take_share() if own is not None else None)
             # Low-level batch send/ordered dependencies and all non-media
             # RPCs retain the original Telethon contract. TGD's actual native
             # download iterators issue individual media requests.
