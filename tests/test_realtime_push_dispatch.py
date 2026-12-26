@@ -1,5 +1,6 @@
 """Push/queue collisions with the real slot coordinator and offline Telegram."""
 import asyncio
+import sqlite3
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -12,8 +13,9 @@ from tests.test_realtime_lifecycle import (
     ACCOUNT, GROUP, PEER, TARGET, OfflineMediaProgress, OfflineTelegram, eventually,
     make_app, payload, post, published_photos, stop_monitor,
 )
-from tgdl import gui
+from tgdl import gui, realtime_runtime
 from tgdl.history import DownloadHistory, PendingMedia
+from tgdl.realtime import RealtimeMonitor
 from tgdl.realtime_burst import RealtimeBurst
 from tgdl.realtime_runtime import RealtimeDispatch, resolve_realtime_message, start_fresh
 from tgdl.slots import SlotCoordinator, make_plan
@@ -116,6 +118,23 @@ def test_fifth_photo_uses_idle_or_just_released_slot_without_reread(tmp_path, mo
 
         monkeypatch.setattr(SlotCoordinator, "acquire", acquired)
         monkeypatch.setattr(SlotCoordinator, "release", released)
+        read = realtime_runtime.read_ledger
+
+        async def read_when_unlocked(operation, *args):
+            # On a slow disk another commit can outlast the push's short read
+            # timeout. The durable queue then has to reread the photo by ID,
+            # which test_busy_fresh_admission_defers_to_the_durable_queue covers.
+            # Here every push must stay on the fast path to test its slots.
+            while True:
+                try:
+                    return await read(operation, *args)
+                except sqlite3.OperationalError as exc:
+                    if (operation is not DownloadHistory.realtime_push_admission
+                            or not RealtimeMonitor._sqlite_busy(exc)):
+                        raise
+                await asyncio.sleep(0.01)  # The stage limits still bound a stuck ledger.
+
+        monkeypatch.setattr(realtime_runtime, "read_ledger", read_when_unlocked)
 
         async def prior_finished(mid, released_at):
             published = await progress.wait_saved(mid, ready_at=released_at)
