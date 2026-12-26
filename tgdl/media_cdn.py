@@ -261,7 +261,7 @@ class MediaCdn:
             sender = await self._connection(dc)
             try:
                 return await send(sender, request)
-            except (*MEDIA_WAIT_ERRORS, MediaAuthorizationUnavailable):
+            except (*MEDIA_WAIT_ERRORS, MediaAuthorizationUnavailable, CdnUnavailable):
                 raise
             except errors.RPCError as exc:
                 if exc.message in TOKEN_ERRORS:
@@ -295,15 +295,23 @@ class MediaCdn:
                   f"{RETRY_SECONDS:g} 秒内改向文件所在 DC 请求")
         self._down[dc] = self._clock() + RETRY_SECONDS
 
+    def send_rejection(self, sender) -> CdnUnavailable | None:
+        # A caller can wait for an account permit after obtaining the wire.
+        # Revalidate again just before first native pack, not only at dial.
+        dc = sender.dc_id
+        if self.closed or self._senders.get(dc) is not sender or self._clock() < self._down.get(dc, -math.inf):
+            return CdnUnavailable(f"CDN DC{dc} 暂时无法使用")
+        return None
+
     async def _connection(self, dc: int) -> _CdnSender:
+        if self.closed or self._clock() < self._down.get(dc, -math.inf):
+            raise CdnUnavailable(f"CDN DC{dc} 暂时无法使用")
         task = self._dials.get(dc)
         if task is None:
             sender = self._senders.get(dc)
             if sender is not None and sender.is_connected() and not sender._reconnecting:
                 self._touch(dc)
                 return sender
-            if self.closed or self._clock() < self._down.get(dc, -math.inf):
-                raise CdnUnavailable(f"CDN DC{dc} 暂时无法使用")
             # Shared by all parts, so not a piece of the first one's request.
             task = self._dials[dc] = Context().run(asyncio.create_task, self._dial(dc))
             task.add_done_callback(lambda done: self._dialed(dc, done))
@@ -312,6 +320,8 @@ class MediaCdn:
         await asyncio.wait((task,))
         if task.cancelled():
             raise CdnUnavailable("账号连接正在关闭")
+        if self.closed or self._clock() < self._down.get(dc, -math.inf):
+            raise CdnUnavailable(f"CDN DC{dc} 暂时无法使用")
         return task.result()
 
     def _dialed(self, dc: int, task) -> None:

@@ -92,7 +92,7 @@ def install_native_sender(sender) -> asyncio.Event | None:
         return None
     if not hasattr(sender, "_tgdl_native_media_futures"):
         tracked = sender._tgdl_native_media_futures = {}
-        sender._tgdl_reply_watch = ReplyWatch(sender, tracked)
+        watch = sender._tgdl_reply_watch = ReplyWatch(sender, tracked)
         ready = sender._tgdl_native_ready = asyncio.Event()
         old_loop = sender._send_loop_handle
         if old_loop is None or old_loop.done():
@@ -119,6 +119,8 @@ def install_native_sender(sender) -> asyncio.Event | None:
             for state in batch or ():
                 if (permit := tracked.get(state.future)) is not None:
                     permit.mark_packed()
+                else:
+                    watch.control_packed(state)
             return batch, wire
 
         async def get_eligible():
@@ -134,8 +136,10 @@ def install_native_sender(sender) -> asyncio.Event | None:
                         # Preserve the native packer's empty wake contract;
                         # its send loop may have ACK/exit work at the top.
                         return None, None
+                if watch.local_old_loop():
+                    return None, None
                 if not tracked:
-                    return await pack()
+                    return await pack_now()
                 blocked = []
                 plans = {}
                 until = math.inf
@@ -160,6 +164,14 @@ def install_native_sender(sender) -> asyncio.Event | None:
                         # reach it any more and nobody wants a repetition.
                         state.future.cancel()
                         continue
+                    # A CDN may enter cooldown after we accepted this raw
+                    # but before the real packer sends it. Withdraw only
+                    # never-packed states, not truly in-flight requests.
+                    if not accepted.packed and accepted.first_pack_rejection is not None:
+                        rejection = accepted.first_pack_rejection()
+                        if rejection is not None and _remove_queued_request(sender, state.future, only_unsent=True):
+                            state.future.set_exception(rejection)
+                            continue
                     rejection = accepted.authorization_rejection() if accepted.authorization_rejection is not None else None
                     if rejection is not None:
                         if not accepted.packed and _remove_queued_request(sender, state.future, only_unsent=True):
@@ -234,6 +246,7 @@ def install_native_sender(sender) -> asyncio.Event | None:
 
         async def disconnect_and_retire(*args, **kwargs):
             terminal_error = kwargs.get("error",args[0] if args else None)
+            local = watch.local_terminal_candidate()
             try:
                 return await disconnect(*args, **kwargs)
             finally:
@@ -252,6 +265,7 @@ def install_native_sender(sender) -> asyncio.Event | None:
                                 raw.set_exception(terminal_error)
                             else:
                                 raw.cancel()
+                    watch.settle_local_terminal(local, terminal_error)
 
         packer.get = get_eligible
         sender._process_message = process_and_wake
@@ -526,6 +540,7 @@ class _Permit:
     failure_observed: bool = False
     wait_remaining: Callable[[], float] | None = None
     server_deferred: bool = False
+    first_pack_rejection: Callable[[], Exception | None] | None = None
     authorization_rejection: Callable[[], MediaAuthorizationUnavailable | None] | None = None
     authorization_deferred: bool = False
     packed: bool = False
@@ -887,7 +902,7 @@ class MediaTransport:
             if not counted and not self._extra(lost[0].sender):
                 state.failure(now)
 
-    def _orphan_blocked(self, expired: list[_Permit]) -> tuple[list[_Permit], list[_Waiter]]:
+    def _orphan_blocked(self, expired: list[_Permit], *, contributing_sender=None) -> tuple[list[_Permit], list[_Waiter]]:
         """Everything that abandoned requests alone prevent from being sent.
 
         A healthy in-flight request may free the budget soon; ordinary
@@ -895,17 +910,21 @@ class MediaTransport:
         """
         total = len(expired)
         amount = sum(permit.amount for permit in expired)
+        contributors = [old for old in expired if contributing_sender is None or old.sender is contributing_sender]
 
         def blocked(scope, dc, size, limit):
-            return (total >= self._hard or amount + size > self._hard * REQUEST_BYTES
-                    or sum(old.dc == dc for old in expired) >= limit
-                    or sum(old.scope is scope for old in expired) >= scope.ceiling())
+            return ((total >= self._hard or amount + size > self._hard * REQUEST_BYTES)
+                    and bool(contributors)
+                    or sum(old.dc == dc for old in expired) >= limit and any(old.dc == dc for old in contributors)
+                    or sum(old.scope is scope for old in expired) >= scope.ceiling()
+                    and any(old.scope is scope for old in contributors))
 
         permits = [permit for permit in self._accepted.values()
                    if not permit.packed and permit.capacity_deferred and not permit.raw.done()
                    and permit.scope.active
                    and (blocked(permit.scope, permit.dc, permit.amount, self._dc_limit(permit.dc))
-                        or permit.dc in self._route_policies
+                        or (contributing_sender is None or permit.sender is contributing_sender)
+                        and permit.dc in self._route_policies
                         and self._route_policies[permit.dc].blocked_by_orphans(permit, expired))]
         waiters = [waiter for scope, queue in self._queue.items() if scope.ready()
                    for waiter in queue if not waiter.future.done()
@@ -924,8 +943,17 @@ class MediaTransport:
         senders = {}
         for permit in expired:
             senders.setdefault(permit.sender, []).append(permit)
-        for sender, lost in senders.items():
-            if (watch := reply_watch(sender)) is not None and watch.restart(lost):
+        # Prefer retiring independently owned media wires to restarting an
+        # account's main connection. Re-evaluate the remaining obstruction
+        # after each successful retirement, and never cut an unrelated DC.
+        def primary(item):
+            sender, lost = item
+            return any(getattr(permit.scope.owner, "_sender", None) is sender for permit in lost)
+
+        for sender, lost in sorted(senders.items(), key=primary):
+            if not any(self._orphan_blocked(expired, contributing_sender=sender)):
+                continue
+            if (watch := reply_watch(sender)) is not None and watch.restart(lost, blocked_orphans=True):
                 expired = [permit for permit in expired if permit.sender is not sender]
         if not expired:
             return

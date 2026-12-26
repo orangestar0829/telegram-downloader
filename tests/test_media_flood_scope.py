@@ -91,6 +91,7 @@ def test_others_continue_while_only_the_flooded_request_waits(monkeypatch, kind)
         assert window.limit == 4 and window.reserved == 4 and len(live(wire)) == 3
         assert METHOD not in client._flood_waited_requests  # Nobody else is told to wait.
         assert not client._tgdl_media_waits.has_active_wait()
+        assert client._tgdl_media_waits.has_any_wait()
         for _ in range(3):
             clock.now += .05
             before = len(wire.requests)
@@ -103,6 +104,7 @@ def test_others_continue_while_only_the_flooded_request_waits(monkeypatch, kind)
         assert all(sent is not flooded for sent in wire.requests[1:])
         await clock.advance(.002)
         assert sum(sent is flooded for sent in wire.requests) == 2
+        assert not client._tgdl_media_waits.has_any_wait()
         while not task.done():
             for i in live(wire):
                 wire.succeed(i, FULL)

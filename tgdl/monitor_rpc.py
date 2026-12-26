@@ -179,6 +179,7 @@ class MediaWaitDeadlines:
         self._pending = WeakKeyDictionary()
         self._seen = WeakSet()
         self._latest: dict[int, _MethodDeadline] = {}
+        self._owned: set[OwnWait] = set()
         # Weak provenance, including expired raw responses while their
         # actual native callers might still be handling them.
         self._raw_errors = WeakKeyDictionary()
@@ -223,6 +224,7 @@ class MediaWaitDeadlines:
         own = OwnWait(actual, method, error, deadline, scope)
         if claim is not None and claim(seconds, own):
             actual._raw_errors[error] = (method, None)
+            self._owned.add(own)
             return
         actual._raw_errors[error] = (method, deadline)
         self._share(own)
@@ -242,6 +244,7 @@ class MediaWaitDeadlines:
 
     def abandon(self, wait: OwnWait) -> None:
         """Its request is gone, but the server's unexpired answer still stands."""
+        self._authority._owned.discard(wait)
         if self.own_remaining(wait) > 0:
             self._authority._share(wait)
 
@@ -253,6 +256,7 @@ class MediaWaitDeadlines:
             if future.done():
                 self._finish(future)
         now = self._clock()
+        self._owned = {wait for wait in self._owned if wait.deadline.until > now}
         for method, deadline in tuple(self._latest.items()):
             if deadline.until <= now:
                 del self._latest[method]
@@ -261,6 +265,12 @@ class MediaWaitDeadlines:
         authority = self._authority
         authority._refresh()
         return bool(authority._latest)
+
+    def has_any_wait(self) -> bool:
+        """Existing requests may proceed during a private short wait; do not expand routes."""
+        authority = self._authority
+        authority._refresh()
+        return bool(authority._latest or authority._owned)
 
     def blocked(self, request) -> MediaSendDeferred | None:
         if self._authority is not self:

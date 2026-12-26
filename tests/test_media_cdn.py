@@ -777,3 +777,72 @@ def test_redirect_with_a_wrong_key_or_iv_length_is_rejected():
         with pytest.raises(CdnContentError):
             media_cdn._CdnFile(None, types.upload.FileCdnRedirect(CDN, b"t", key, iv, []))
     assert issubclass(CdnUnavailable, ValueError)
+
+
+def test_refused_connected_cdn_is_not_used_during_cooldown(tmp_path):
+    async def run():
+        env = Telegram(content(4 * B))
+        now = [100.0]
+        env.client._tgdl_media_cdn._clock = lambda: now[0]
+        env.cdn.answer = lambda index, raw: types.RpcError(400, "METHOD_INVALID")
+        try:
+            assert (await env.save(tmp_path / "a")).read_bytes() == env.data
+            first = env.cdn.requests
+            assert first > 0 and not env.cdn.served
+            env.cdn.answer = lambda index, raw: None
+            assert (await env.save(tmp_path / "b")).read_bytes() == env.data
+            assert env.cdn.requests == first and not env.cdn.served
+            now[0] += media_cdn.RETRY_SECONDS
+            assert (await env.save(tmp_path / "c")).read_bytes() == env.data
+            assert env.cdn.requests > first and sorted(env.cdn.served) == offsets(len(env.data))
+        finally:
+            await env.close()
+    asyncio.run(run())
+
+
+def test_cdn_cooldown_cancels_unsent_queued_parts_without_bad_bytes(tmp_path):
+    async def run():
+        env = Telegram(content(24 * B))
+        cdn = env.client._tgdl_media_cdn
+        sent_during_cooldown = []
+        def answer(index, raw):
+            if cdn._clock() < cdn._down.get(CDN, 0):
+                sent_during_cooldown.append(raw.offset)
+            if index == 1:
+                return types.RpcError(400, "METHOD_INVALID")
+            return None
+        env.cdn.answer = answer
+        try:
+            # Real CDN key exchange and encrypted native RPCs, more eligible
+            # work than the CDN's initial available request slots.
+            assert (await env.save(tmp_path, monitored=True)).read_bytes() == env.data
+            assert cdn._down.get(CDN, 0) > cdn._clock()
+            assert not sent_during_cooldown
+            await reached(env.settled)
+        finally:
+            await env.close()
+    asyncio.run(run())
+
+
+def test_parallel_cdn_parts_already_waiting_for_permits_respect_refusal(tmp_path):
+    async def run():
+        env = Telegram(content(24 * B))
+        cdn = env.client._tgdl_media_cdn
+        during = []
+        def answer(index, raw):
+            if cdn._clock() < cdn._down.get(CDN, 0):
+                during.append(raw.offset)
+            return types.RpcError(400, "METHOD_INVALID") if index == 1 else None
+        env.cdn.answer = answer
+        try:
+            with media_transport_scope(env.client, summary=True):
+                results = await asyncio.wait_for(asyncio.gather(*(
+                    env.client._call(env.client._sender, functions.upload.GetFileRequest(
+                        types.InputDocumentFileLocation(1, 2, b"x", ""), i * B, B))
+                    for i in range(24))), 10)
+            assert b"".join(result.bytes for result in results) == env.data
+            assert not during and cdn._down.get(CDN, 0) > cdn._clock()
+            await reached(env.settled)
+        finally:
+            await env.close()
+    asyncio.run(run())

@@ -1106,3 +1106,42 @@ def test_real_send_loop_acks_late_ordinary_response_while_media_packer_is_deferr
             await cancel_all([c])
             await sender.disconnect()
     asyncio.run(run())
+
+
+def test_blocked_orphans_only_recover_the_send_wires_contributing_to_the_obstruction(monkeypatch):
+    from collections import deque
+    from tgdl import media_transport
+    async def run():
+        gate = MediaTransport(clock=lambda: 100.0)
+        root = object()
+        other = object()
+        owner = SimpleNamespace(_sender=root)
+        old_scope = FileTransport(owner, active=False)
+        blocked_scope = FileTransport(owner)
+        # One old main-DC request has no bearing on the four requests that
+        # fill another actual DC's cold window. Insertion order deliberately
+        # places the main request first.
+        expired = []
+        for sender, dc in [(root, 1)] + [(other, 2)] * COLD_REQUESTS:
+            p = media_transport._Permit(gate, old_scope, dc, B, gate._window(dc))
+            p.raw = asyncio.get_running_loop().create_future()
+            p.abandoned_at = 0.0
+            p.sender = sender
+            p.packed = True
+            gate._accepted[p.raw] = p
+            expired.append(p)
+        waiter = media_transport._Waiter(blocked_scope, 2, B, asyncio.get_running_loop().create_future())
+        gate._queue[blocked_scope] = deque([waiter])
+        restarted = []
+        class Watch:
+            def __init__(self, sender):
+                self.sender = sender
+            def restart(self, lost, *, blocked_orphans=False):
+                assert blocked_orphans
+                assert all(p.sender is self.sender for p in lost)
+                restarted.append(self.sender)
+                return True
+        monkeypatch.setattr(media_transport, "reply_watch", Watch)
+        gate._fail_blocked_orphans()
+        assert restarted == [other] and not waiter.future.done()
+    asyncio.run(run())

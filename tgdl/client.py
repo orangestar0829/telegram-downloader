@@ -27,6 +27,7 @@ from tgdl.media_idle import current_media_idle, defer_server_wait
 from tgdl.media_assist import MediaAssist, MediaAssistUnavailable, unwrap_rpc
 from tgdl.media_cdn import MediaCdn
 from tgdl.media_membership import MediaMembership, self_request
+from tgdl.media_replies import reply_watch
 from tgdl.media_transport import (
     HeldShare, MediaAuthorizationUnavailable, MediaTransport, actual_media_dc, current_file_transport, install_native_sender,
     media_transport_scope, require_native_sender_ready, wait_native_sender_ready,
@@ -539,6 +540,12 @@ class DiagnosticTelegramClient(TelegramClient):
         return _InlineWaits(self, request, threshold, INLINE_WAIT_BUDGET)
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        watch = reply_watch(sender)
+        control = watch is not None and next(media_requests(request), None) is None
+        with watch.control_call() if control else nullcontext():
+            return await self._tgdl_call(sender, request, ordered, flood_sleep_threshold)
+
+    async def _tgdl_call(self, sender, request, ordered, flood_sleep_threshold):
         owner = getattr(self, "_tgdl_cdn_parent", self)
         if owner is not self:
             self._tgdl_media_waits.share_authority(owner._tgdl_media_waits)
@@ -745,8 +752,16 @@ class DiagnosticTelegramClient(TelegramClient):
                 # deadline check and the true Telethon sender enqueue.
                 if permit is not None:
                     require_native_sender_ready(sender)
+                    if getattr(sender, "_tgdl_cdn", False):
+                        def cdn_rejection():
+                            return owner._tgdl_media_cdn.send_rejection(sender)
+                        if (rejected := cdn_rejection()) is not None:
+                            raise rejected
+                        permit.first_pack_rejection = cdn_rejection
                     if not owner._tgdl_media_assist.can_send(sender,scope):
                         raise MediaAssistUnavailable("辅助媒体线已停止分派，按原调度重试")
+                    if owner._tgdl_media_assist.owns(sender):
+                        permit.first_pack_rejection = lambda: owner._tgdl_media_assist.trial_rejection(sender)
                     # Telethon's actual MessagePacker may select this same
                     # state after another request has reported a longer wait,
                     # including a library-internal requeue on reconnect.
@@ -770,6 +785,9 @@ class DiagnosticTelegramClient(TelegramClient):
                         owner._tgdl_media_assist.observe_config(sender, future)
                     if actual is owner and sender is owner._sender and self_request(raw):
                         owner._tgdl_media_membership.watch(sender, raw, future)
+                    if not isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
+                        if (watch := reply_watch(sender)) is not None:
+                            watch.watch_control(future, req)
                     if isinstance(raw, (GetFileRequest, GetCdnFileRequest)):
                         if actual is owner and sender is owner._sender:
                             owner._tgdl_media_membership.watch_primary_media(sender, future)

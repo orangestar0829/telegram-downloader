@@ -70,7 +70,7 @@ from tgdl.chunked import (
     document_suffix, download_chunked,
 )
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
-from tgdl.media_reference import DocumentReference
+from tgdl.media_reference import DocumentReference, REFERENCE_REFRESH_TIMEOUT
 from tgdl.media_transport import (
     REQUEST_BYTES, MediaAuthorizationUnavailable, media_transport_scope,
 )
@@ -214,14 +214,34 @@ def _download_media_identity(message):
     return None
 
 
-def _document_reference(client, message, document, refresh_message) -> DocumentReference | None:
+async def _reference_refresh_guard(message, manual_link, require_claim, realtime_begin, preview_admission):
+    if manual_link:
+        manual_link()
+    await ledger_step(manual_link, require_claim)
+    if manual_link:
+        manual_link()
+    if (realtime_begin is not None and callable(getattr(realtime_begin, "current", None))
+            and not realtime_begin.current()):
+        raise DownloadLeaseLost("Real-time subscription changed before reference refresh")
+    if preview_admission is not None:
+        preview_admission.check(message)
+
+
+def _document_reference(client, message, document, refresh_message, guard=None) -> DocumentReference | None:
     """How to renew this exact message's document reference mid-transfer.
 
     The parallel paths hand Telethon a bare document, so it cannot refetch
     the message by itself as it does for an ordinary message download.
     """
     identity = _download_media_identity(message)
-    peer = getattr(message, "input_chat", None) or getattr(message, "peer_id", None)
+    original_peer = getattr(message, "peer_id", None)
+    peer = original_peer
+    if (known := getattr(message, "input_chat", None)) is not None:
+        try:
+            if utils.get_peer_id(known) == utils.get_peer_id(original_peer):
+                peer = known
+        except (TypeError, ValueError):
+            pass
     get_messages = getattr(client, "get_messages", None)
     if identity is None or (refresh_message is None and (peer is None or not callable(get_messages))):
         return None
@@ -235,7 +255,7 @@ def _document_reference(client, message, document, refresh_message) -> DocumentR
             return None  # Deleted, or edited to other media.
         return chunkable_document(download_target(updated), 2)
 
-    return DocumentReference(document, refetch)
+    return DocumentReference(document, refetch, guard)
 
 
 def _selected_photo_size(photo: Photo):
@@ -1546,7 +1566,10 @@ async def _download_one(
     use_chunks = tdln is None and document is not None and callable(getattr(client, "iter_download", None))
     # A push whose reference is already dead belongs to the durable queue,
     # which may deduplicate it or find the message deleted.
-    reference = (_document_reference(client, message, document, refresh_message)
+    async def reference_guard():
+        await _reference_refresh_guard(message, manual_link, require_claim, realtime_begin, preview_admission)
+
+    reference = (_document_reference(client, message, document, refresh_message, reference_guard)
                  if use_chunks and realtime_publish is None else None)
     transfer = TransferProgress(
         f"{peer_id or 0}:{message.id}:{base}",
@@ -2023,6 +2046,16 @@ async def _download_with_retry(
         )
         progress(*row, state)
 
+    def require_refresh_claim():
+        if account_id is not None or claim_token is not None:
+            if (history is None or peer_id is None or not account_id or not claim_token
+                    or not history.owns_claim(account_id, peer_id, message.id, token=claim_token)):
+                raise DownloadLeaseLost(f"Monitor lease no longer owns message {message.id}")
+
+    async def verify_reference_retry():
+        await _reference_refresh_guard(message, manual_link, require_refresh_claim,
+                                       realtime_begin, preview_admission)
+
     delay = 0
     refreshed = False
     for attempt in range(retries + 1 + int(refresh_message is not None)):
@@ -2125,9 +2158,14 @@ async def _download_with_retry(
                 if not refreshed:
                     refreshed = True
                     try:
-                        updated = await refresh_message()
-                    except asyncio.CancelledError:
+                        await verify_reference_retry()
+                        updated = await asyncio.wait_for(refresh_message(), REFERENCE_REFRESH_TIMEOUT)
+                        await verify_reference_retry()
+                    except (asyncio.CancelledError, DownloadLeaseLost):
                         report("已取消", existing_only=True)
+                        raise
+                    except preview_policy.PreviewFiltered:
+                        report("已跳过", existing_only=True)
                         raise
                     except (FloodWaitError, FloodPremiumWaitError):
                         report("限流等待")

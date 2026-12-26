@@ -394,8 +394,16 @@ def test_file_uses_the_added_capacity_and_survives_its_loss(tmp_path, monkeypatc
             env.client, make_message(len(env.data), 1), tmp_path, "pool", skip_existing=False,
             stats=downloader.DownloadStats(), monitor_flow=flow, chunk_concurrency=1))
         try:
-            await reached(lambda: len(env.wire.active) > 40 or task.done())
+            # Verify that the actual in-flight window exceeds single-line
+            # capacity with several usable extras, then drop them while live.
+            # Absolute peak >40 depends on CPU/disk pacing and can miss the
+            # fault-injection point even when all eight connections work.
+            def enough_active():
+                active_senders = {sender for sender, _ in env.wire.active}
+                return len(active_senders.intersection(env.extras())) >= 2 and len(env.wire.active) > MAX_REQUESTS
+            await reached(lambda: enough_active() or task.done())
             assert not task.done(), (env.wire.peak, task)
+            assert enough_active()
             for a in tuple(env.manager.members):
                 env.wire.drop(a.sender)
             await eventually(lambda: not env.manager.members)
@@ -443,5 +451,140 @@ def test_speed_limit_or_lowered_governor_adds_no_connection(monkeypatch):
                 await env.client._call(env.client._sender, request(1))
                 assert env.manager.members
         finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
+def test_private_short_flood_allows_siblings_but_not_new_connections(monkeypatch):
+    from telethon.tl.core import RpcResult
+    async def run():
+        env = Env(monkeypatch, 1024 * 1024, rtt=.003)
+        env.client.flood_sleep_threshold = 60
+        await env.wire.config_reply()
+        original = env.wire.reply
+        flooded = False
+        async def reply(sender, state, raw, aux):
+            nonlocal flooded
+            if not aux and not flooded:
+                flooded = True
+                await sender._handle_rpc_result(SimpleNamespace(obj=RpcResult(
+                    state.msg_id, None, types.RpcError(420, "FLOOD_WAIT_15"))))
+            else:
+                await original(sender, state, raw, aux)
+        env.wire.reply = reply
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                waiting = asyncio.create_task(env.client._call(env.client._sender, request(1)))
+                await eventually(lambda: env.gate._held == 1)
+                for i in range(1, 8):
+                    result = await env.client._call(env.client._sender, request(1, i * B))
+                    assert result.bytes == env.data[i * B:(i + 1) * B]
+                assert not waiting.done() and env.gate._held == 1
+                assert env.client._tgdl_media_waits.has_any_wait()
+                assert not env.client._tgdl_media_waits.has_active_wait()
+                assert env.wire.aux_connects == 0 and not env.manager.members
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+        finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("trial_already_packed", [False, True])
+def test_dial_or_trial_before_private_wait_never_activates_route_until_wait_expires(monkeypatch, trial_already_packed):
+    from telethon.tl.core import RpcResult
+    async def run():
+        env = Env(monkeypatch, 16 * B, rtt=.003)
+        env.client.flood_sleep_threshold = 60
+        await env.wire.config_reply()
+        warm(env.client)
+        original = env.wire.reply
+        primary_entered, allow_flood = asyncio.Event(), asyncio.Event()
+        trial_entered, allow_trial = asyncio.Event(), asyncio.Event()
+        async def reply(sender, state, raw, aux):
+            if not aux and not primary_entered.is_set():
+                primary_entered.set()
+                await allow_flood.wait()
+                env.wire.active.pop((sender,state.msg_id), None)
+                await sender._handle_rpc_result(SimpleNamespace(obj=RpcResult(
+                    state.msg_id, None, types.RpcError(420, "FLOOD_WAIT_1"))))
+            elif aux and not trial_entered.is_set():
+                trial_entered.set()
+                await allow_trial.wait()
+                await original(sender,state,raw,aux)
+            else:
+                await original(sender,state,raw,aux)
+        env.wire.reply = reply
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                waiting = asyncio.create_task(env.client._call(env.client._sender, request(1)))
+                await eventually(lambda: primary_entered.is_set() and opened(env.manager))
+                a = env.manager.members[0]
+                trial = None
+                if trial_already_packed:
+                    trial = asyncio.create_task(env.client._call(env.client._sender, request(1, B)))
+                    await asyncio.wait_for(trial_entered.wait(), 1)
+                allow_flood.set()
+                await eventually(lambda: env.gate._held == 1)
+                allow_trial.set()
+                if trial is not None:
+                    assert (await trial).bytes == env.data[B:2*B]
+                for i in range(2,6):
+                    assert (await env.client._call(env.client._sender, request(1, i*B))).bytes == env.data[i*B:(i+1)*B]
+                assert not a.ready and env.gate._held == 1 and env.gate.request_capacity() == MAX_REQUESTS
+                assert env.wire.counts.get(a.sender,0) == int(trial_already_packed)
+                assert (await asyncio.wait_for(waiting, 3)).bytes == env.data[:B]
+                assert not env.client._tgdl_media_waits.has_any_wait()
+                # The connection becomes eligible again without resetting
+                # its proof or remaining disabled forever.
+                assert (await env.client._call(env.client._sender, request(1, 6*B))).bytes == env.data[6*B:7*B]
+                await eventually(lambda: a.ready)
+        finally:
+            allow_trial.set();allow_flood.set()
+            await env.wire.close()
+    asyncio.run(run())
+
+
+def test_eight_real_provider_routes_pack_128_requests_without_disk_pacing(monkeypatch):
+    """Warm actual provider, then hold wire replies to exercise the full gate."""
+    async def run():
+        env=Env(monkeypatch,rtt=.002)
+        await env.wire.config_reply()
+        held=[]
+        original=env.wire.schedule
+        tasks=[]
+        try:
+            with media_transport_scope(env.client,summary=True,remaining=lambda:32*1024*1024) as scope:
+                routes=await pooled(env,7)
+                assert env.wire.aux_connects==7 and len(env.extras())==7
+                for route in routes.routes.values():
+                    route.limit=16
+                env.gate._sync_capacity()
+                assert scope.ceiling()==MAX_DC_REQUESTS==128
+                env.wire.peak=env.wire.peak_bytes=0
+                env.wire.schedule=lambda *args:held.append(args)
+                tasks=[asyncio.create_task(env.client._call(env.client._sender,request(1)))
+                       for _ in range(140)]
+                await reached(lambda:len(env.wire.active)==128 and len(held)==128)
+                assert env.gate._reserved==env.gate._packed==128
+                assert env.gate._bytes==128*B==16*1024*1024
+                assert all(sum(sender is link for sender,msgid in env.wire.active)==16
+                           for link in env.wire.links)
+                assert all(len([state for state in sender._pending_state.values()
+                                if state.future in sender._tgdl_native_media_futures])==16
+                           for sender in env.wire.links)
+                assert sum(map(len,env.gate._queue.values()))==12
+                assert env.wire.peak==128 and env.wire.peak_bytes==128*B
+                env.wire.schedule=original
+                for args in held:
+                    original(*args)
+                assert all(result.bytes==b"x"*B for result in await asyncio.wait_for(asyncio.gather(*tasks),5))
+                assert env.settled() and not env.wire.active
+        finally:
+            env.wire.schedule=original
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
             await env.wire.close()
     asyncio.run(run())

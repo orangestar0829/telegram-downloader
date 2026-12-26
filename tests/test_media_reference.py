@@ -235,3 +235,98 @@ def test_renewals_are_bounded_and_shared_between_concurrent_lanes():
         assert raised.value is error and len(calls) == media_reference.MAX_RENEWALS
 
     asyncio.run(run())
+
+
+@MODES
+def test_unanswered_reference_lookup_times_out_once_for_the_file(tmp_path, monkeypatch, monitored):
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        data = content(20 * B)
+        server = Server(client, data)
+        calls = []
+        async def get_messages(chat, ids=None):
+            calls.append(ids)
+            await asyncio.Future()
+        client.get_messages = get_messages
+        result = await asyncio.wait_for(save(client, message(len(data), b"stale"), tmp_path,
+                                             monitored=monitored), 2)
+        assert result is None and calls == [5] and not server.served
+        assert not list(tmp_path.rglob("*.mp4"))
+        await drained(client)
+    monkeypatch.setattr(media_reference, "REFERENCE_REFRESH_TIMEOUT", .05)
+    asyncio.run(run())
+
+
+@MODES
+def test_reference_refetch_rejects_changed_access_hash(tmp_path, monitored):
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        data = content(20 * B)
+        server = Server(client, data)
+        original = message(len(data), b"stale")
+        updated = message(len(data), b"fresh-0")
+        updated.media.document.access_hash = original.media.document.access_hash + 1
+        async def get_messages(chat, ids=None):
+            return updated
+        client.get_messages = get_messages
+        assert await save(client, original, tmp_path, monitored=monitored) is None
+        assert original.media.document.file_reference == b"stale" and not server.served
+        await drained(client)
+    asyncio.run(run())
+
+
+def test_reference_refresh_guard_runs_on_both_sides_of_lookup():
+    async def run():
+        doc = document(4 * B)
+        doc.file_reference = b"old"
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        calls = []
+        async def refetch():
+            entered.set()
+            await resume.wait()
+            fresh = document(4 * B)
+            fresh.file_reference = b"fresh"
+            return fresh
+        async def guard():
+            calls.append(True)
+            if len(calls) == 2:
+                raise downloader.DownloadLeaseLost("claim no longer current")
+        reference = DocumentReference(doc, refetch, guard)
+        task = asyncio.create_task(reference.renew(b"old", errors.FileReferenceExpiredError(None)))
+        await entered.wait()
+        resume.set()
+        with pytest.raises(downloader.DownloadLeaseLost):
+            await task
+        assert len(calls) == 2 and doc.file_reference == b"old"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lose_during_lookup", [False, True])
+def test_outer_comment_retry_validates_live_claim_at_lookup_boundaries(tmp_path, monkeypatch, lose_during_lookup):
+    from tgdl.history import DownloadHistory
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        msg = message(4 * B, b"stale")
+        peer = -1000000000123
+        history = DownloadHistory(tmp_path / "history.sqlite3")
+        account = "test-account"
+        token = history.try_claim(account, peer, msg.id, manual_link=True)
+        assert token
+        calls = []
+        async def download_one(*args, **kwargs):
+            if not lose_during_lookup:
+                assert history.release_claim(account, peer, msg.id, token=token)
+            raise errors.FileReferenceExpiredError(None)
+        async def refetch():
+            calls.append(history.owns_claim(account, peer, msg.id, token=token))
+            assert history.release_claim(account, peer, msg.id, token=token)
+            return message(4 * B, b"fresh-0")
+        monkeypatch.setattr(downloader, "_download_one", download_one)
+        with pytest.raises(downloader.DownloadLeaseLost):
+            await downloader._download_with_retry(client, msg, tmp_path, "test", downloader.DownloadStats(),
+                skip_existing=False, retries=0, history=history, peer_id=peer, account_id=account,
+                claim_token=token, refresh_message=refetch)
+        assert calls == ([True] if lose_during_lookup else [])
+        history.close()
+    asyncio.run(run())

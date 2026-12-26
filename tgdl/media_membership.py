@@ -206,6 +206,14 @@ class MediaMembership:
     def identity(self):
         return self.source(), self.owner._self_id
 
+    def verified_current_identity(self) -> bool:
+        """Existing passive, standard full self proof for this generation."""
+        self._observe_ready()
+        source, user_id = self.identity()
+        return bool(source is not None and user_id and self._verified == (source, user_id)
+                    and self._proof is not None
+                    and (self._proof.source, self._proof.user_id) == (source, user_id))
+
     def _fresh(self, identity=None) -> bool:
         proof = self._proof
         return bool(proof and (proof.source, proof.user_id) == (self.identity() if identity is None else identity)

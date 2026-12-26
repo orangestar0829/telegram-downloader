@@ -205,6 +205,7 @@ class _Auxiliary:
     setup: asyncio.Task | None = None
     trial: bool = False  # One request is proving this connection.
     trial_raw: asyncio.Future | None = None
+    trial_verified: bool = False
     ready: bool = False
     retiring: bool = False
     calls: int = 0
@@ -528,7 +529,14 @@ class MediaAssist:
     def can_send(self, sender, scope) -> bool:
         if not self.owns(sender):
             return True
-        return bool(self._usable(_auxiliary(sender)) and sender.is_connected() and not sender._reconnecting)
+        a = _auxiliary(sender)
+        return bool(self._usable(a) and sender.is_connected() and not sender._reconnecting
+                    and (a.ready or not self.owner._tgdl_media_waits.has_any_wait()))
+
+    def trial_rejection(self, sender):
+        if self.owns(sender) and not _auxiliary(sender).ready and self.owner._tgdl_media_waits.has_any_wait():
+            return MediaAssistUnavailable("服务端等待期间暂停新媒体连接试探")
+        return None
 
     def moved(self, sender, error) -> bool:
         """Is this failure only the loss of one extra connection?
@@ -605,11 +613,18 @@ class MediaAssist:
                 self._lost(a)
         if members and self._config_ending():
             self._renew_config()
-        self._expand(pool, scope, now)
-        for a in members:
-            if not (a.ready or a.trial or a.retiring or a.setup is not None or a.sender._reconnecting):
-                a.trial = True
-                return self._take(a)
+        # A dial or trial can have started before the wait arrived. Keep
+        # healthy ready connections usable, but do not admit a new route.
+        if not self.owner._tgdl_media_waits.has_any_wait():
+            for a in members:
+                if a.trial_verified and not a.ready and not a.retiring:
+                    self._activate(a)
+            self._expand(pool, scope, now)
+            for a in members:
+                if not (a.ready or a.trial_verified or a.trial or a.retiring
+                        or a.setup is not None or a.sender._reconnecting):
+                    a.trial = True
+                    return self._take(a)
         a = _auxiliary(pool.routes.choose(request.limit))
         return self._take(a) if a is not None else primary
 
@@ -621,7 +636,7 @@ class MediaAssist:
     def _expand(self, pool: _Pool, scope, now: float) -> None:
         if any(not a.ready or a.retiring for a in self._of(pool)):
             return  # One change at a time, each judged by its own replies.
-        if (not pool.routes.can_expand(demand=True, blocked=self.owner._tgdl_media_waits.has_active_wait(), now=now)
+        if (not pool.routes.can_expand(demand=True, blocked=self.owner._tgdl_media_waits.has_any_wait(), now=now)
                 or not self.owner._tgdl_transport.wants_route(pool.dc, scope)
                 or (pool.dc, pool.authorization.key_id) in self._refused):
             return
@@ -663,7 +678,7 @@ class MediaAssist:
 
     async def _open(self, a: _Auxiliary) -> None:
         def allowed():
-            return self._usable(a) and not self.owner._tgdl_media_waits.has_active_wait()
+            return self._usable(a) and not self.owner._tgdl_media_waits.has_any_wait()
 
         try:
             # Recheck even after scheduling: a late FLOOD/changed primary
@@ -732,6 +747,8 @@ class MediaAssist:
     def _activate(self, a: _Auxiliary) -> None:
         # The first accepted media reply makes this connection a route of its
         # own, with a cold window. The others keep what they have proven.
+        if self.owner._tgdl_media_waits.has_any_wait():
+            return  # Real trial reply can settle, but not widen the budget yet.
         pool, gate = a.pool, self.owner._tgdl_transport
         try:
             if not self._usable(a):
@@ -761,9 +778,10 @@ class MediaAssist:
                 a.trial_raw = None
             if (not future.cancelled() and error is None
                     and isinstance(future.result(), (types.upload.File, types.upload.FileCdnRedirect))):
+                a.trial_verified = True
                 self._activate(a)
             elif future.cancelled() or isinstance(error, (*MEDIA_WAIT_ERRORS, errors.BadRequestError,
-                                                          errors.InvalidDCError)):
+                                                          errors.InvalidDCError, MediaAssistUnavailable)):
                 a.trial = a.trial_raw is not None  # About this request, not this connection.
             elif not a.retiring and not isinstance(error, _AUTH_ERRORS):
                 a.pool.routes.refused(self.owner._tgdl_transport._clock())
