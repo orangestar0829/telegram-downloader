@@ -436,6 +436,16 @@ class MediaFetchTimeout(MediaTransferFailure):
     """A monitored Telegram media RPC exhausted Telethon's retries with a timeout."""
 
 
+def exhausted_block(exc: BaseException) -> bool:
+    """Did the server keep failing one request, in Telethon's or our attributed form?
+
+    Subclasses such as a CDN or local transport failure have their own recovery.
+    """
+    if type(exc) in (MediaTransferFailure, MediaFetchTimeout) and exc.__cause__ is not None:
+        exc = exc.__cause__
+    return exhausted_request(exc)
+
+
 def in_monitor_media_transfer(client: object) -> bool:
     scope = _transfer.get()
     return bool(scope and scope.active and scope.client is client)

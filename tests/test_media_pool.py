@@ -412,6 +412,46 @@ async def pooled(env, extra=1):
     return env.manager._pools[1].routes
 
 
+def test_only_a_failed_extra_connection_delays_the_next_one(monkeypatch):
+    async def run():
+        env = Env(monkeypatch, rtt=.002)
+        env.gate._clock = lambda: 100.0
+        primary = env.client._sender
+        await env.wire.config_reply()
+
+        async def reconnect_primary():
+            primary._send_loop_handle.cancel()
+            await eventually(lambda: not env.manager.members)
+            env.wire.attach(primary, primary._connection, aux=False)
+            await env.wire.config_reply()
+
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                routes = await pooled(env, 2)
+                for _ in range(3):
+                    former = routes
+                    await reconnect_primary()
+                    routes = await pooled(env, 2)  # At once: nothing had failed.
+                    assert routes is not former
+                    assert not any(routes.retirements) and routes.retry_after == 0
+                assert env.wire.aux_connects == 8
+                # The server closing one of them is a failure, and stays one
+                # when the original connection is replaced afterwards.
+                dropped = env.extras()[-1]
+                env.wire.drop(dropped)
+                await eventually(lambda: not dropped.is_connected())
+                await env.client._call(primary, request(1))
+                await eventually(lambda: len(env.manager.members) == 1)
+                assert routes.retirements[2] == 1 and routes.retry_after == 116
+                await reconnect_primary()
+                await env.client._call(primary, request(1))
+                routes = env.manager._pools[1].routes
+                assert routes.retirements == [0, 0, 1, 0, 0, 0, 0, 0] and routes.retry_after == 116
+        finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
 def test_limit_follows_the_usable_connections(monkeypatch):
     async def run():
         env = Env(monkeypatch, rtt=.002)

@@ -18,7 +18,7 @@ from tgdl.download_window import DownloadWindows
 from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.media_reference import REFERENCE_ERRORS, DocumentReference
 from tgdl.media_transport import current_file_transport
-from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, parallel_media_waits
+from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaFetchTimeout, exhausted_block, parallel_media_waits
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
 from tgdl.chunked import (
     CHUNK_IDLE_TIMEOUT, CHUNK_RETRIES, ChunkDownloadStalled, REQUEST_BYTES,
@@ -313,6 +313,7 @@ async def monitor_download_document(
                 position = start
                 handed_off = False
                 attempt = 0
+                server_failures = 0  # In a row, at the current position.
                 while position < end:
                     stream = None
                     iterator = None
@@ -367,8 +368,8 @@ async def monitor_download_document(
                                     active, current, _ = limits()
                                     # DiagnosticTelegramClient wraps exhausted
                                     # media RPC timeouts in MediaFetchTimeout.
-                                    # Observe it here, but let the same exception
-                                    # reach the existing file retry policy.
+                                    # Observe it here; the same exception still
+                                    # reaches the retry policy below.
                                     if (sample is not None and current is sample
                                             and not idle.server_wait_until
                                             and sample.stall(epoch, min(allowed, active), time.monotonic())):
@@ -390,6 +391,7 @@ async def monitor_download_document(
                                 notify()
                             await writer.commit(position, memoryview(block)[:count])
                             position += count
+                            server_failures = 0
                             await flow.limiter.consume(count, pause=flow.pause)
                             if on_bytes:
                                 on_bytes(count)
@@ -406,6 +408,14 @@ async def monitor_download_document(
                             ) from exc
                         attempt += 1
                         await asyncio.sleep(min(2 ** (attempt - 1), 8))
+                    except ValueError as exc:
+                        # Only this block failed: keep the file and repeat it.
+                        # A lasting failure reaches the file retry policy as
+                        # the same exception, not as an ordinary fallback.
+                        if not exhausted_block(exc) or server_failures >= CHUNK_RETRIES:
+                            raise
+                        server_failures += 1
+                        await asyncio.sleep(min(2 ** (server_failures - 1), 8))
                     finally:
                         await close_chunk_stream(stream)
                     if handed_off:

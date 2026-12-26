@@ -596,6 +596,75 @@ def test_unconfirmed_cancelled_control_needs_new_verified_root_generation(quick)
     asyncio.run(run())
 
 
+CONTROL_ANSWERS={
+    "success":(bytes(types.messages.Messages([],[],[],[])),None),
+    "rejected":(None,types.RpcError(400,"CHAT_ID_INVALID")),
+    "malformed":(b"bad",None),
+    "internal":(None,types.RpcError(500,"RPC_CALL_FAIL")),
+    "timeout":(None,types.RpcError(-503,"Timeout")),
+    "wait":(None,types.RpcError(420,"FLOOD_WAIT_45")),
+    "revoked":(None,types.RpcError(401,"SESSION_REVOKED")),
+}
+
+
+@pytest.mark.parametrize("reconnects",[1,2])
+@pytest.mark.parametrize("kind",CONTROL_ANSWERS)
+def test_answer_to_resent_cancelled_control_also_settles_its_earlier_copies(quick,kind,reconnects):
+    async def run():
+        async with linked(lambda index,raw:None if index==2 else .005) as (client,link):
+            sender=client._sender
+            watch=sender._tgdl_reply_watch
+            req=control_request()
+            control=sender.send(req)
+            await actual_control(link,req,1)
+            control.cancel()
+            await asyncio.sleep(0)
+            for wire in range(2,reconnects+2):
+                sender._start_reconnect(ConnectionError("ordinary offline transport loss"))
+                msg=await actual_control(link,req,wire)
+                await eventually(lambda:not watch.restarting())
+                assert watch._control_facts_blocking()  # Sent again is not answered.
+            link.inbox.put_nowait(TLMessage(17,1,RpcResult(msg,*CONTROL_ANSWERS[kind])))
+            await eventually(lambda:msg not in sender._pending_state)
+            settled=kind in ("success","rejected")
+            assert watch._control_facts_blocking() is not settled
+            # A real wait or lost login is known now, no longer uncertain.
+            assert bool(watch._control_unknown) is (kind in ("malformed","internal","timeout"))
+            assert (await client._call(sender,request(1))).bytes==link.data[:B]
+            lost=asyncio.create_task(client._call(sender,request(1,B)))
+            await eventually(lambda:len(link.sent)==2)
+            if settled:
+                assert (await asyncio.wait_for(lost,3)).bytes==link.data[B:2*B]
+                assert link.connects==reconnects+2
+            else:
+                await asyncio.sleep(.4)
+                assert link.connects==reconnects+1 and not lost.done()
+                await cancel_all([lost])
+    asyncio.run(run())
+
+
+def test_answer_under_another_credential_does_not_settle_the_earlier_copy(quick):
+    async def run():
+        async with linked(lambda index,raw:.005) as (client,link):
+            sender=client._sender
+            watch=sender._tgdl_reply_watch
+            req=control_request()
+            control=sender.send(req)
+            await actual_control(link,req,1)
+            control.cancel()
+            await asyncio.sleep(0)
+            former=watch._credential(watch._source())
+            sender.auth_key.key=bytes((i+3)%256 for i in range(256))
+            sender._start_reconnect(ConnectionError("offline new credential transport"))
+            msg=await actual_control(link,req,2)
+            assert watch._credential(watch._source())!=former
+            link.inbox.put_nowait(TLMessage(17,1,RpcResult(msg,*CONTROL_ANSWERS["success"])))
+            await eventually(lambda:msg not in sender._pending_state)
+            assert not watch._control_facts_blocking()
+            assert [watch._credential(old) for old in watch._control_unknown.values()]==[former]
+    asyncio.run(run())
+
+
 def test_actual_cancelled_control_malformed_result_does_not_claim_success(quick):
     async def run():
         async with linked(lambda index,raw:None) as (client,link):

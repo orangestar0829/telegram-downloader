@@ -21,7 +21,7 @@ from tgdl.media_idle import MediaIdle, MediaIdleTimeout
 from tgdl.media_reference import REFERENCE_ERRORS, DocumentReference
 from tgdl.media_transport import MIN_LANE_BLOCKS, PREMIUM_MAX_REQUESTS, current_file_transport
 from tgdl.chunk_io import ChunkWriteError, ChunkWriter
-from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, parallel_media_waits
+from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, ParallelMediaWaits, exhausted_block, parallel_media_waits
 from tgdl.temp_cleanup import prepare_staging_file, run_staging_write
 
 REQUEST_BYTES = 128 * 1024
@@ -286,8 +286,9 @@ async def download_chunked(
         state = states[index]
         start = offset = state["start"]
         attempt = 0
+        server_failures = 0  # In a row, at the current offset.
         while True:
-            state["attempt"] = attempt + 1
+            state["attempt"] = attempt + server_failures + 1
             if before_request:
                 before_request()
             # The stream copies the reference when it opens. Remember which
@@ -341,6 +342,7 @@ async def download_chunked(
                     finally:
                         state["writing"] = False
                     offset += take
+                    server_failures = 0
                     state["offset"] = offset
                     state["last"] = time.monotonic()
                     state["bytes"] += take
@@ -370,6 +372,17 @@ async def download_chunked(
                 print(f"[分块] 区间 {start}:{state['end']} 停顿，{delay}s 后重试 "
                       f"({attempt + 1}/{retries}): {exc}")
                 attempt += 1
+                await asyncio.sleep(delay)
+            except ValueError as exc:
+                # Only this block failed. Ask for it again and keep what every
+                # range has written. The ordinary fallback starts from zero, so
+                # a lasting failure goes to the caller's retry policy unchanged.
+                if not exhausted_block(exc) or server_failures >= retries:
+                    raise
+                delay = min(2 ** server_failures, 8)
+                server_failures += 1
+                print(f"[分块] 区间 {start}:{state['end']} 在 {offset} 处服务器反复报错，{delay}s 后从原处重试 "
+                      f"({server_failures}/{retries}): {exc}")
                 await asyncio.sleep(delay)
             finally:
                 try:

@@ -48,6 +48,7 @@ class _Control:
     state_id: int | None = None
     msg_id: int | None = None
     received: bool = False
+    earlier: tuple[int, ...] = ()  # Unanswered copies of this same request on older wires.
 
 
 class MediaRecoveryVeto(RuntimeError):
@@ -176,11 +177,15 @@ class ReplyWatch:
             self._control_unavailable = True
             return
         if observed.source != source:
+            earlier = ()
             if future.cancelled() and observed.msg_id is not None and not observed.received:
                 self._unknown_control(observed)
+                earlier = tuple(token for token in (*observed.earlier, observed.token)
+                                if token in self._control_unknown)
             observed = self._new_control(future, id(state.request), source)
             if observed is None:
                 return
+            observed.earlier = earlier
         observed.state_id = id(state)
         observed.msg_id = state.msg_id
         observed.received = False
@@ -246,6 +251,15 @@ class ReplyWatch:
                 return
         observed.received = True
         self._control_unknown.pop(observed.token, None)
+        if raw.error is None or 0 < raw.error.error_code < 500:
+            # The server has now judged this same request. Whatever the lost
+            # answers to its earlier copies said about this authorization or
+            # a wait, this one says too. An internal error judges nothing.
+            credential = self._credential(observed.source)
+            for token in observed.earlier:
+                old = self._control_unknown.get(token)
+                if old is not None and self._credential(old) == credential:
+                    del self._control_unknown[token]
         if raw.error is not None:
             self._note_control_error(observed, errors.rpc_message_to_error(raw.error, state.request))
         if future.cancelled():

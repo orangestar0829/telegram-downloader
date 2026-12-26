@@ -212,6 +212,13 @@ def test_fresh_monitor_uses_full_existing_ceiling(tmp_path, size, ceiling):
 def test_real_exhausted_rpc_timeout_feedback_preserves_file_retry_boundary(tmp_path, monkeypatch):
     B = monitor_flow.REQUEST_BYTES
     monkeypatch.setattr(monitor_flow, "WINDOW_BYTES", B)
+    real, delays = asyncio.sleep, []
+
+    async def sleep(delay):
+        delays.append(delay)
+        await real(0)
+    names = {name: getattr(asyncio, name) for name in dir(asyncio) if not name.startswith("__")}
+    monkeypatch.setattr(monitor_flow, "asyncio", SimpleNamespace(**{**names, "sleep": sleep}))
 
     async def run():
         class Client:
@@ -238,20 +245,22 @@ def test_real_exhausted_rpc_timeout_feedback_preserves_file_retry_boundary(tmp_p
         window = limiter.download_windows.get(client, 1, policy.generation)
         for index in range(2):
             # Telethon's exhausted RPC is normalized to this ValueError subclass
-            # by DiagnosticTelegramClient._call. Keep its exact type, identity,
-            # and original monitor-level retry boundary.
+            # by DiagnosticTelegramClient._call. The block is asked for again in
+            # place; then its exact type and identity reach the file retry policy.
             client.timeout = MediaFetchTimeout("Telegram 取文件请求超时")
+            client.timeout.__cause__ = ValueError("Request was unsuccessful 6 time(s)")
             client.requests.clear()
+            delays.clear()
             with pytest.raises(MediaFetchTimeout) as raised:
                 await monitor_flow.monitor_download_document(client, doc, tmp_path / str(index), flow)
             assert raised.value is client.timeout
-            assert client.requests.count(0) == 1
-            assert window.limit == (None if index == 0 else 2)
+            assert client.requests.count(0) == 1 + monitor_flow.CHUNK_RETRIES and delays == [1, 2]
+            assert window.limit == (2 if index == 0 else 1)  # Every second timeout halves it.
         client.timeout = None
         client.requests.clear()
         file = await monitor_flow.monitor_download_document(client, doc, tmp_path / "healthy", flow)
         assert sorted(client.requests) == [n*B for n in range(8)]
         assert file.read_bytes() == b"".join(bytes([i])*B for i in range(8))
-        assert window.limit == 2  # Immediate recovery does not bypass cooling.
+        assert window.limit == 1  # Immediate recovery does not bypass cooling.
 
     asyncio.run(run())

@@ -314,7 +314,10 @@ class SenderPoolPolicy:
         # Old true raw results still settle and may report real server
         # waits/global faults, but cannot seed a new pool's health/debt.
         self.retire_epoch = object()
-        self._penalize(route.ordinal, now)
+        if reason != "provider":
+            # The provider closes healthy connections too, such as all extra
+            # ones when the primary reconnects. That is not their failure.
+            self._penalize(route.ordinal, now)
         self.reset_health()
         if notify and self.on_retire is not None:
             self.on_retire(route, reason)
