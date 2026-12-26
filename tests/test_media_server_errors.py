@@ -16,7 +16,9 @@ from tgdl import chunked, downloader, monitor_flow
 from tgdl.client import DiagnosticTelegramClient
 from tgdl.media_cdn import CdnUnavailable
 from tgdl.media_idle import MediaIdleTimeout
-from tgdl.monitor_rpc import MediaFetchTimeout, MediaTransferFailure, exhausted_block, mark_exhausted_block
+from tgdl.monitor_rpc import (
+    MediaFetchTimeout, MediaTransferFailure, exhausted_block, mark_control_failure, monitor_media_requests,
+)
 
 ROUND = 6  # Requests in one Telethon call: the first one and five retries.
 BLOCKS = 49
@@ -199,6 +201,37 @@ def test_failed_preparation_of_another_dc_is_not_a_failed_block(tmp_path, monkey
     asyncio.run(run())
 
 
+@MODES
+def test_control_failure_inside_the_call_for_a_block_is_not_a_failed_block(tmp_path, monkeypatch, monitored):
+    async def run():
+        client = offline(DiagnosticTelegramClient)
+        delays = quick_retries(monkeypatch, monitored)
+        monkeypatch.setattr(DiagnosticTelegramClient, "_config", None)
+        asked = Counter()
+
+        def send(request, ordered=False):
+            future = asyncio.get_running_loop().create_future()
+            asked[type(request)] += 1
+            # Telethon looks the other DC up itself, before it repeats the request.
+            future.set_exception(errors.UserMigrateError(request, capture=4)
+                                 if isinstance(request, functions.upload.GetFileRequest)
+                                 else errors.RpcCallFailError(request))
+            return future
+        client._sender.send = send
+        client._sender._tgdl_observed = False
+        client._tgdl_observe_sender(client._sender)
+        document, part = message(B).media.document, tmp_path / "part"
+        with contextlib.redirect_stdout(io.StringIO()), pytest.raises(ValueError) as raised:
+            if monitored:
+                with monitor_media_requests(client, None):
+                    await monitor_flow.monitor_download_document(client, document, part, flow(1))
+            else:
+                await chunked.download_chunked(client, document, part, parts=1)
+        assert type(raised.value) is (MediaTransferFailure if monitored else ValueError)
+        assert asked == {functions.upload.GetFileRequest: 1, functions.help.GetConfigRequest: ROUND} and not delays
+    asyncio.run(run())
+
+
 def test_only_an_exhausted_file_request_is_repeated_in_place():
     exhausted = ValueError("Request was unsuccessful 6 time(s)")
 
@@ -206,11 +239,12 @@ def test_only_an_exhausted_file_request_is_repeated_in_place():
         error = kind("offline")
         error.__cause__ = exhausted
         return error
-    assert not exhausted_block(exhausted)  # Any request ends like this, also one that carries no block.
+    assert exhausted_block(exhausted)
     assert exhausted_block(attributed(MediaTransferFailure)) and exhausted_block(attributed(MediaFetchTimeout))
     # These have their own recovery, or are not about one request at all.
     for other in (attributed(CdnUnavailable), attributed(MediaIdleTimeout), MediaFetchTimeout("offline"),
                   MediaTransferFailure("offline"), ValueError("offline")):
         assert not exhausted_block(other)
-    mark_exhausted_block(exhausted)
-    assert exhausted_block(exhausted)
+    mark_control_failure(exhausted)  # Any request ends like this, also one that carries no block.
+    for other in (exhausted, attributed(MediaTransferFailure), attributed(MediaFetchTimeout)):
+        assert not exhausted_block(other)

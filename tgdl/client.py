@@ -34,7 +34,7 @@ from tgdl.media_transport import (
 )
 from tgdl.monitor_rpc import (
     MediaFetchTimeout, MediaRequest, MediaSendDeferred, MediaTransferFailure, MediaWaitDeadlines, OwnWait,
-    capture_request, exhausted_request, current_file_key, current_parallel_waits, mark_exhausted_block,
+    capture_request, exhausted_request, current_file_key, current_parallel_waits, mark_control_failure,
     in_monitor_media_transfer, media_requests,
 )
 from tgdl.config import SESSION_PATH, Settings
@@ -619,14 +619,14 @@ class DiagnosticTelegramClient(TelegramClient):
                 idle.server_wait(max(0, round(due - time.time())))
             self._tgdl_observe_sender(sender)
         if not isinstance(request, (GetFileRequest, GetCdnFileRequest)):
-            return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
-        if not in_monitor_media_transfer(owner):
             try:
                 return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
             except ValueError as exc:
                 if exhausted_request(exc):
-                    mark_exhausted_block(exc)
+                    mark_control_failure(exc)
                 raise
+        if not in_monitor_media_transfer(owner):
+            return await self._tgdl_call_with_media_deadline(sender, request, ordered, flood_sleep_threshold)
         self._tgdl_observe_sender(sender)
         call = _MediaCall(sender, request, self)
         token = _media_call.set(call)

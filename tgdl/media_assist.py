@@ -592,7 +592,7 @@ class MediaAssist:
         self._former[pool.dc] = pool
         pool.primary_loop.remove_done_callback(pool.on_primary_end)
         self.owner._tgdl_transport.clear_route_policy(pool.routes)
-        self._notice_lost(pool)  # Before closing the healthy ones, which is not their failure.
+        self._notice_lost()  # Before closing the healthy ones, which is not their failure.
         for a in self._of(pool):
             self._close(a, reason)
 
@@ -609,7 +609,6 @@ class MediaAssist:
         pool.last_used = now
         self._drop_unverified()
         members = self._of(pool)
-        self._notice_lost(pool)
         if members and self._config_ending():
             self._renew_config()
         # A dial or trial can have started before the wait arrived. Keep
@@ -869,8 +868,8 @@ class MediaAssist:
             a.drain_timer = asyncio.get_running_loop().call_later(
                 TIMEOUT_DRAIN_SECONDS, self._close, a, "媒体连接因多次超时被移除")
 
-    def _notice_lost(self, pool: _Pool) -> None:
-        for a in self._of(pool):
+    def _notice_lost(self) -> None:
+        for a in tuple(self.members):
             if not a.retiring and a.setup is None and not a.sender.is_connected():
                 self._lost(a)
 
@@ -880,6 +879,7 @@ class MediaAssist:
         self._drain(a, "额外的媒体连接已断开，未完成的请求改由其他连接发送", cause="lost")
 
     def _drop_unverified(self) -> None:
+        self._notice_lost()  # An endpoint that is gone does not excuse an earlier failure.
         for a in tuple(self.members):
             if not a.retiring and not self._endpoint_current(a):
                 self._drain(a, "原媒体专用端点已无法核实，停止新的分派")

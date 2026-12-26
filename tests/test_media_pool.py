@@ -517,6 +517,38 @@ def test_extra_connection_lost_just_before_the_original_one_still_counts(monkeyp
     asyncio.run(run())
 
 
+def test_extra_connection_lost_just_before_its_endpoint_is_withdrawn_still_counts(monkeypatch):
+    async def run():
+        start = datetime.now(timezone.utc)
+        env = Env(monkeypatch, rtt=.002, cfg=config(endpoints(), date=start))
+        env.gate._clock = lambda: 100.0
+        primary = env.client._sender
+        await env.wire.config_reply()
+
+        async def official(options, seconds):
+            env.wire.cfg = config(options, date=start + timedelta(seconds=seconds))
+            await env.client(functions.help.GetConfigRequest())
+        try:
+            with media_transport_scope(env.client, summary=True, remaining=lambda: 32 * 1024 * 1024):
+                routes = await pooled(env, 2)
+                dropped = env.extras()[-1]
+                env.wire.drop(dropped)
+                await eventually(lambda: not dropped.is_connected())
+                assert not any(routes.retirements)  # No request came by to notice it.
+                await official(endpoints()[:1], 1)
+                await eventually(lambda: not env.manager.members)
+                await official(endpoints(), 2)
+                for _ in range(3):
+                    warm(env.client)
+                    await env.client._call(primary, request(1))
+                # Closing the healthy one was not its failure.
+                assert routes.retirements == [0, 0, 1, 0, 0, 0, 0, 0] and routes.retry_after == 116
+                assert env.wire.aux_connects == 2
+        finally:
+            await env.wire.close()
+    asyncio.run(run())
+
+
 def closing_slowly(senders, release):
     """Closing these sockets takes until `release`."""
     for sender in senders:
