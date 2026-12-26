@@ -548,12 +548,17 @@ def test_primary_generation_end_closes_only_extras_and_resends_their_requests(mo
                 raw=next(iter(a.sender._tgdl_native_media_futures))
                 # A real existing sender task reaches a terminal generation
                 # (simulating its native reconnect) and is replaced.
+                old_pool=manager._pools[1]
                 old=client._sender._send_loop_handle
                 old.cancel();await asyncio.gather(old,return_exceptions=True)
                 client._sender._send_loop_handle=asyncio.create_task(wire.drive(client._sender,False))
                 assert (await asyncio.wait_for(task,1)).bytes==b"x"*B
                 assert isinstance(raw.exception(),ConnectionError)
                 await eventually(lambda:not manager.members)
+                new_pool=manager._pools[1]
+                assert new_pool.primary is old_pool.primary and new_pool is not old_pool
+                assert new_pool.trace.token != old_pool.trace.token
+                assert new_pool.primary_trace.token != old_pool.primary_trace.token
                 assert a.sender in wire.closed_links and client._sender not in wire.closed_links
                 assert wire.counts[client._sender]==2 and wire.aux_connects==1
                 assert client._sender.is_connected() and client._tgdl_transport._reserved==0
