@@ -343,15 +343,14 @@ def _migrate_known_legacy(db, catalog) -> None:
     if not _matches(db, catalog, _LEGACY_DDL, _LEGACY_COLUMNS):
         raise _SchemaError("schema_incompatible")
 
-    # ALTER TABLE may rewrite dependent definitions. Refuse unknown objects
-    # referencing either legacy table rather than changing any business SQL.
-    for kind, name, owner, sql in db.execute(
-            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"):
-        if name not in _LEGACY_DDL and name not in _SCHEMA_DDL and (
-                owner in (*_LEGACY_TABLES, _MARKER, *_LEGACY_ARCHIVES) or re.search(
-                    r"\b(?:download_event_intent|download_completion_events|download_ledger_schema|"
-                    r"download_event_intent_legacy_v0|download_completion_events_legacy_v0)\b",
-                    sql, re.IGNORECASE)):
+    # ALTER TABLE may rewrite dependent definitions; retained hybrid tables
+    # can also run unknown triggers later. Refuse any unknown object which
+    # owns or refers to a ledger table/index/trigger, including existing gaps.
+    references = re.compile(r"\b(?:" + "|".join(map(re.escape, _KNOWN_OBJECTS)) + r")\b", re.IGNORECASE)
+    for name, owner, sql in db.execute(
+            "SELECT name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"):
+        if name.casefold() not in _LEGACY_DDL and name.casefold() not in _SCHEMA_DDL and (
+                owner.casefold() in _KNOWN_OBJECTS or references.search(sql)):
             raise _SchemaError("schema_dependency_conflict")
     db.execute("DROP TRIGGER download_event_retire_intent")
     for name in _EVENT_INDEXES:

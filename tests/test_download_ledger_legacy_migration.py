@@ -187,12 +187,21 @@ def test_concurrent_initialization_serializes_one_migration(tmp_path):
     "DROP INDEX download_events_run_idx",
     "CREATE TRIGGER unknown_marker_mutation AFTER UPDATE ON download_ledger_schema "
     "BEGIN DELETE FROM downloaded_media; END",
+    "CREATE TRIGGER unknown_gap_mutation AFTER INSERT ON download_completion_gaps "
+    "BEGIN DELETE FROM downloaded_media; END",
+    "CREATE INDEX unknown_gap_index ON download_completion_gaps(reason)",
+    "CREATE VIEW unknown_gap_dependency AS SELECT * FROM download_completion_gaps",
     "CREATE VIEW unknown_dependency AS SELECT * FROM download_event_intent",
     f"DROP TRIGGER {OLD_TRIGGER}",
 ])
 def test_unknown_or_collision_fails_closed_without_altering_original_schema(tmp_path, caplog, mutation):
     p, (old_events, old_intents, old_gaps), _ = make_old(tmp_path)
     with closing(sqlite3.connect(p.db)) as db, db:
+        # Unrelated already saved media must not be erased by a later
+        # gap-insert trigger when the old native intent is recovered.
+        db.execute("INSERT INTO downloaded_media(peer_id,message_id,kind,original_path,saved_at,account_id) "
+                   "VALUES (?,?,?,?,?,?)", (101, 9, "video", str(p.source), "2026-12-30", "main"))
+        original_saved = rows(db, "downloaded_media")
         db.execute(mutation)
         before = catalog(db)
         retained = rows(db, INTENT)
@@ -200,9 +209,16 @@ def test_unknown_or_collision_fails_closed_without_altering_original_schema(tmp_
         assert not h._completion_accounting
         assert catalog(h._connection) == before
         actual_publish(p, h)  # distinct new message; existing old trigger unchanged
+        assert all(row in rows(h._connection, "downloaded_media") for row in original_saved)
         assert rows(h._connection, EVENT) == old_events
         assert rows(h._connection, INTENT) == retained
         assert rows(h._connection, GAP) == old_gaps
+        if "unknown_gap_mutation" in mutation:
+            assert h.recover_local_realtime_publications() == [(77, 9)]
+            assert h.contains(101, 9) and h.contains(42, 1) and h.contains(77, 9)
+            assert all(row in rows(h._connection, "downloaded_media") for row in original_saved)
+            assert rows(h._connection, GAP) == old_gaps
+            assert catalog(h._connection) == before
     assert sum("phase=schema_init" in r.message for r in caplog.records) == 1
     assert not any("phase=prepare" in r.message or "phase=completion" in r.message for r in caplog.records)
 
