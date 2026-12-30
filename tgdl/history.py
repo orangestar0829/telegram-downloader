@@ -147,6 +147,7 @@ class DownloadHistory:
         self._lock = threading.RLock()
         self._busy_timeout_ms = max(0, int(busy_timeout_ms))
         self._completion_accounting = False
+        self._completion_schema_cookie: int | None = None
         # Only unresolved local vetoes; bounded and retired after real business commit.
         self._completion_veto: dict[str, tuple[int, int]] = {}
         self._connection = sqlite3.connect(
@@ -180,8 +181,12 @@ class DownloadHistory:
                     PRIMARY KEY (peer_id, message_id)
                 )"""
             )
+            def initialize_accounting():
+                initialize_publication_events(self._connection)
+                self._completion_schema_cookie = self._connection.execute("PRAGMA schema_version").fetchone()[0]
+
             self._completion_accounting = accounting_process_available() and accounting_write(
-                self._connection, lambda: initialize_publication_events(self._connection))
+                self._connection, initialize_accounting, phase="schema_init")
             self._connection.execute(
                 """CREATE TABLE IF NOT EXISTS scan_state (
                     peer_id INTEGER PRIMARY KEY,
@@ -1620,8 +1625,12 @@ class DownloadHistory:
 
     def _completion_accounting_current_locked(self) -> bool:
         if self._completion_accounting:
-            self._completion_accounting = (accounting_process_available()
-                                           and accounting_schema_current(self._connection))
+            if accounting_process_available():
+                self._completion_schema_cookie = accounting_schema_current(
+                    self._connection, self._completion_schema_cookie)
+                self._completion_accounting = self._completion_schema_cookie is not None
+            else:
+                self._completion_accounting = False
         return self._completion_accounting
 
     def _track_completion_veto_locked(self, token, peer, mid):
@@ -1667,11 +1676,12 @@ class DownloadHistory:
         token, _, _, _, account = intent
         db = self._connection
         if unconfirmed:
-            resolved = accounting_confirmed(db, lambda: abandon_publication_event(db, peer, mid, token, account))
+            resolved = accounting_confirmed(db, lambda: abandon_publication_event(db, peer, mid, token, account),
+                                            phase="abandon")
             if not resolved:
                 resolved = failed_publication_accounting(db, "unconfirmed_prior_publication", peer, mid, token, account)
         if resolved:
-            accounting_write(db, lambda: retire_publication_event(db, token))
+            accounting_write(db, lambda: retire_publication_event(db, token), phase="retire")
         # Otherwise retain side evidence (possibly an orphan after business
         # commit). It is not a completion, and export can report the uncertainty.
 
@@ -1686,7 +1696,7 @@ class DownloadHistory:
 
         if reason is None:
             try:
-                if not accounting_write(db, prepare):
+                if not accounting_write(db, prepare, phase="prepare"):
                     reason = "prepare_write_failed"
             except sqlite3.Error:
                 # A real outer rollback remains a real publication error. Keep
@@ -1697,7 +1707,7 @@ class DownloadHistory:
             self._veto_completion_locked(token, peer, mid)
             # The separate savepoints ensure a gap failure cannot undo a
             # durable invalidation of the original side metadata.
-            accounting_write(db, lambda: invalidate_publication_event(db, token))
+            accounting_write(db, lambda: invalidate_publication_event(db, token), phase="invalidate")
             failed_publication_accounting(db, reason, peer, mid, token, account,
                                           preparing=True, completion=completion, identity=identity)
 
@@ -1710,12 +1720,12 @@ class DownloadHistory:
         if self._completion_accounting_current_locked():
             if intent is None:
                 accounting_write(db, lambda: record_gap(
-                    db, "missing_publication_metadata", None, peer, mid, account))
+                    db, "missing_publication_metadata", None, peer, mid, account), phase="record_gap")
             else:
                 token, _, identity, _, _ = intent
                 resolved = accounting_confirmed(db, lambda: finish_publication_event(
                     db, peer, mid, token, account, identity, recovered=recovered,
-                    vetoed=publication_vetoed(token)))
+                    vetoed=publication_vetoed(token)), phase="completion")
                 if not resolved:
                     resolved = failed_publication_accounting(db, "completion_write_failed", peer, mid, token, account)
                 self._retire_completion_metadata(peer, mid, intent, resolved=resolved)
@@ -2193,7 +2203,8 @@ class DownloadHistory:
                     # This callback has no durable publication ID or verified bytes.
                     db = self._connection
                     accounting_write(db, lambda: record_gap(
-                        db, "uncovered_compat_publication", None, peer_id, message_id, account_id, current=True))
+                        db, "uncovered_compat_publication", None, peer_id, message_id, account_id, current=True),
+                                     phase="record_gap")
             self._record_saved_locked(peer_id, message_id, kind, path, account_id)
             self._connection.execute(
                 "DELETE FROM realtime_publication WHERE peer_id=? AND message_id=?",

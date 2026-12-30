@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tgdl.download_ledger import SCHEMA_VERSION, _ENGINES, _FIELDS, _SOURCE_KINDS, _label
+from tgdl.download_ledger import (SCHEMA_VERSION, _ENGINES, _FIELDS, _SOURCE_KINDS, _label,
+                                  legacy_archive_counts)
 
 REPORT_VERSION = 1
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -323,6 +324,9 @@ def _read(journal, start, end, run_id):
                 else:
                     gaps.append(dict(value, type="gap", journal=name))
             unconfirmed, invalid_intents = _unconfirmed(db, name, run_id)
+            legacy = legacy_archive_counts(db)
+            if legacy is not None:
+                info["legacy_archive"] = legacy
             info.update(status="ok", initialized_ms=initialized, snapshot_started_ms=started,
                         snapshot_finished_ms=_now_ms(), invalid_rows=invalid + invalid_intents)
         return events, gaps + unconfirmed, known_runs
@@ -479,7 +483,7 @@ def read_report(root: Path, start_ms: int, end_ms: int, *, run_id: str | None = 
         "covered": ["durable GUI scheduled/realtime/comment, claimed manual, link/link_comment, Bot"],
         "covered_source_kinds": sorted(_SOURCE_KINDS),
         "uncovered": ["unclaimed CLI/compatibility/old scan retries", "secondary basic groups",
-                      "parser/HTTP/torrent", "pre-ledger history", "unrecorded accounting failures"],
+                      "parser/HTTP/torrent", "pre-ledger history", "legacy_v0 archives", "unrecorded accounting failures"],
         "snapshot_policy": "Independent per-journal SQLite snapshots; token checks use later independent snapshots, not a cross-journal transaction.",
         "bot_locations": locations, "journals": [journal.info for journal in journals],
         "duplicate_event_observations": duplicate_observations, "conflicted_publication_ids": len(conflict),
