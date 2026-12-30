@@ -334,8 +334,8 @@ def test_loss_evidence_is_not_erased_by_one_success_or_kept_after_healthy_recove
 
 
 @pytest.mark.parametrize("monitored", [False, True], ids=["fixed","monitor"])
-@pytest.mark.parametrize("size", [B-1, B+1, 1024*1024+1, 8*1024*1024+1])
-def test_actual_native_downloads_ignore_legacy_lane_count_and_preserve_bytes(tmp_path, monitored, size):
+@pytest.mark.parametrize("size", [B-1, B+1, 1024*1024+1, 8*1024*1024+1, 16*1024*1024+1])
+def test_actual_native_downloads_ignore_legacy_lane_count_and_preserve_bytes(tmp_path, monitored, size, capsys):
     async def run():
         client = offline(DiagnosticTelegramClient)
         data = (bytes(range(256))*((size+255)//256))[:size]
@@ -379,6 +379,15 @@ def test_actual_native_downloads_ignore_legacy_lane_count_and_preserve_bytes(tmp
         assert wire.peak_bytes <= MAX_REQUEST_BYTES
         assert not client._tgdl_transport._queue and client._tgdl_transport._reserved == 0
     asyncio.run(run())
+    output = capsys.readouterr().out.splitlines()
+    summaries = [line for line in output if line.startswith("[网络诊断] 原生请求窗口｜")]
+    assert len(summaries) == 1
+    if size >= 16*1024*1024:
+        assert float(summaries[0].split("tail97_scope_exit_s=")[1].split()[0]) >= 0
+        assert "tail97_scope_exit_kind=normal" in summaries[0]
+    else:
+        assert "tail97_scope_exit_s=" not in summaries[0]
+    assert all("tail97_scope_exit_s=" not in line for line in output if line.startswith("[下载完成]"))
 
 
 @pytest.mark.parametrize("slow_raw", [False, True], ids=["same-time-local-write", "slow-network"])

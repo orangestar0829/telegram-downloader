@@ -17,6 +17,7 @@ from tgdl.media_idle import current_media_idle
 from tgdl.media_replies import ReplyWatch, reply_watch
 from tgdl.media_routes import PackedRoute, SenderPoolPolicy, BLOCK_BYTES, MAX_ROUTE, MAX_ROUTES
 from tgdl.monitor_rpc import MEDIA_WAIT_ERRORS, MediaTransferFailure
+from tgdl.progress import NativeTailObservation
 
 REQUEST_BYTES = 128 * 1024
 COLD_REQUESTS = 4
@@ -316,6 +317,7 @@ class FileTransport:
     remaining: Callable[[], int] = lambda: 0
     summary: bool = False
     diagnostic_label: str = ""
+    native_tail: NativeTailObservation | None = None
     active: bool = True
     requests: int = 0
     wire: int = 0
@@ -365,15 +367,29 @@ def media_transport_scope(owner: object, **controls) -> Iterator[FileTransport]:
                                  else controls["logical_cap"])
     scope = FileTransport(owner, **controls)
     token = _file_transport.set(scope)
+    exit_kind = "normal"
     try:
         yield scope
+    except BaseException as exc:
+        exit_kind = "cancelled" if isinstance(exc, asyncio.CancelledError) else "exception"
+        raise
     finally:
         scope.active = False
         _file_transport.reset(token)
         if scope.summary and scope.requests:
-            print(f"[网络诊断] 原生请求窗口｜sender已接纳请求{scope.requests}｜本文件峰值已接纳在途{scope.peak}｜"
-                  f"峰值已首次打包尚未结算{scope.peak_packed}｜观测窗口上限{scope.peak_window}｜服务端等待{'有' if scope.waited else '无'}"
-                  f"{scope.diagnostic_label}")
+            tail = ""
+            if scope.native_tail is not None:
+                try:
+                    tail = scope.native_tail.suffix(time.monotonic())
+                except Exception:
+                    tail = "｜tail97_scope_exit_s=unknown"
+                tail += f" tail97_scope_exit_kind={exit_kind}"
+            try:
+                print(f"[网络诊断] 原生请求窗口｜sender已接纳请求{scope.requests}｜本文件峰值已接纳在途{scope.peak}｜"
+                      f"峰值已首次打包尚未结算{scope.peak_packed}｜观测窗口上限{scope.peak_window}｜服务端等待{'有' if scope.waited else '无'}"
+                      f"{scope.diagnostic_label}{tail}")
+            except Exception:
+                pass  # Diagnostics are not part of file settlement.
 
 
 @dataclass(eq=False)
