@@ -42,6 +42,7 @@ from telethon.tl.types import (
     ChatEmpty,
     ChatForbidden,
     Document,
+    DocumentAttributeAudio,
     DocumentAttributeFilename,
     Message,
     MessageMediaDocument,
@@ -151,8 +152,21 @@ def kind_from_document(document: object) -> str | None:
 
 
 def classify_message(message: Message) -> str | None:
-    if message.sticker or message.voice or message.audio:
+    if message.sticker:
         return None
+    voice = message.voice
+    audio = None if voice else message.audio
+    if (voice or audio) and not message.video:
+        # Telegram documents can carry both video and audio attributes.
+        # With no explicit video attribute, accept ordinary audio metadata
+        # only when a specific video MIME agrees with the existing classifier.
+        # A filename alone must never override an audio/voice exclusion.
+        if (voice or not isinstance(audio, Document)
+                or not re.fullmatch(r"video/[a-z0-9][a-z0-9!#$&^_.+-]*", (audio.mime_type or "").lower())
+                or any(isinstance(attr, DocumentAttributeAudio) and attr.voice
+                       for attr in audio.attributes)
+                or kind_from_document(audio) != "video"):
+            return None
 
     media = message.media
     if isinstance(media, MessageMediaWebPage):
