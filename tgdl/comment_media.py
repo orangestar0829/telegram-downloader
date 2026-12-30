@@ -1,8 +1,11 @@
 """Optional scheduled discovery of media in verified broadcast comment threads."""
 from __future__ import annotations
 
-from dataclasses import replace
+import asyncio
+from dataclasses import dataclass, replace
+import threading
 import time
+from weakref import ref
 
 from telethon import utils
 from telethon.errors import (
@@ -13,6 +16,7 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetRepliesRequest
 from telethon.tl.types import Channel, Message, MessageEmpty, MessageService, PeerChannel
 
+from tgdl.async_cleanup import join_cleanup
 from tgdl.disk_probe import finish_file_write
 from tgdl.downloader import DownloadStats, manual_history_scope, monitor_media
 from tgdl.history import DownloadHistory, PendingMedia
@@ -84,9 +88,8 @@ def channel_id(peer):
     return peer.channel_id if isinstance(peer, PeerChannel) else None
 
 
-async def discussion_group(client, item):
-    source = await resolve_realtime_peer(client, item["comment_parent"],
-                                         expected_peer_id=item.get("expected_source"))
+async def _discussion_group(client, parent, expected_source):
+    source = await resolve_realtime_peer(client, parent, expected_peer_id=expected_source)
     if not source.broadcast:
         raise ValueError("评论监控仅适用于广播频道")
     full = await client(GetFullChannelRequest(source))
@@ -95,6 +98,134 @@ async def discussion_group(client, item):
         raise ValueError("频道没有关联讨论组")
     # The linked group may not be independently readable or resolvable.
     return source, group_id
+
+
+def _owner_current(owner, client, account_id, generation, loop) -> bool:
+    """Only an actual monitor owner's current account and running loop."""
+    try:
+        if (owner is None or client is None or not isinstance(generation, threading.Event)
+                or generation.is_set() or getattr(owner, "_monitor_scan_stop", None) is not generation
+                or getattr(owner, "client", None) is not client):
+            return False
+        account = getattr(owner, "account", None)
+        if account is None:
+            # The primary GUI owns the default account on its AsyncLoop.
+            return (account_id == "default" and getattr(owner, "_monitor_active", False) is True
+                    and getattr(getattr(owner, "loop", None), "loop", None) is loop)
+        # The secondary runtime's actual account task owns its scanner and worker.
+        task = getattr(owner, "_run_task", None)
+        return (getattr(account, "id", None) == account_id and getattr(owner, "monitoring", False) is True
+                and isinstance(task, asyncio.Task) and not task.done() and task.get_loop() is loop)
+    except Exception:
+        return False  # Unknown provenance cannot authorize sharing.
+
+@dataclass(eq=False)
+class _DiscussionFlight:
+    task: asyncio.Task
+    finished: asyncio.Future
+    waiters: int = 0
+    closing: bool = False
+
+
+class DiscussionLookupScope:
+    """In-flight-only coalescing within one real monitor owner/generation."""
+
+    def __init__(self, owner, client, account_id, generation, loop):
+        self.owner = ref(owner)
+        self.client = ref(client)
+        self.loop = ref(loop)
+        self.account_id = account_id
+        self.generation = generation
+        self.flights: dict[tuple[str, int, str], _DiscussionFlight] = {}
+
+    def current(self, client, account_id) -> bool:
+        owner = self.owner()
+        try:
+            loop = asyncio.get_running_loop()
+            return (self.client() is client and self.account_id == account_id and self.loop() is loop
+                    and getattr(owner, "_discussion_lookup_scope", None) is self
+                    and _owner_current(owner, client, account_id, self.generation, loop))
+        except Exception:
+            return False
+
+    def _finished(self, key, flight):
+        # A completed task is never a cache entry, even if a later caller
+        # replaced it before this done callback ran.
+        if self.flights.get(key) is flight:
+            del self.flights[key]
+        if not flight.task.cancelled():
+            flight.task.exception()  # No unobserved errors when all callers left.
+        if not flight.finished.done():
+            flight.finished.set_result(None)
+
+    async def resolve(self, client, account_id, parent, expected_source, epoch):
+        key = (parent, expected_source, epoch)
+        while self.current(client, account_id):
+            flight = self.flights.get(key)
+            if flight is not None and flight.task.done():
+                # Do not reuse even a successful result awaiting cleanup.
+                if self.flights.get(key) is flight:
+                    del self.flights[key]
+                flight = None
+            if flight is not None and flight.closing:
+                # The last departed consumer already cancelled this
+                # producer. Its actual cleanup must finish before a new
+                # same-key request; this waiter never joins that result.
+                await asyncio.shield(flight.finished)
+                continue
+            if flight is None:
+                # Capture immutable lookup arguments before the task first
+                # executes. Never read the caller's mutable monitor row in
+                # the producer or persist the result for serial lookups.
+                task = asyncio.create_task(_discussion_group(client, parent, expected_source))
+                flight = _DiscussionFlight(task, asyncio.get_running_loop().create_future())
+                self.flights[key] = flight
+                task.add_done_callback(lambda _done, key=key, flight=flight: self._finished(key, flight))
+            flight.waiters += 1
+            try:
+                return await asyncio.shield(flight.task)
+            finally:
+                flight.waiters -= 1
+                if flight.waiters == 0 and not flight.task.done():
+                    flight.closing = True
+                    flight.task.cancel()
+                    # The producer no longer has a consumer. Join its real
+                    # cancellation cleanup, even if this waiter is cancelled
+                    # again. Do not shield any new ordinary lookup.
+                    await join_cleanup(asyncio.gather(flight.task, return_exceptions=True))
+        # Stop/owner/client generation changes disable sharing, not existing
+        # admitted work. Preserve each original caller's guards and behavior.
+        return await _discussion_group(client, parent, expected_source)
+
+
+def discussion_lookup_scope(owner, client, account_id, generation) -> DiscussionLookupScope | None:
+    """Obtain the same owner-local scope only while the monitor is eligible."""
+    try:
+        loop = asyncio.get_running_loop()
+        if not _owner_current(owner, client, account_id, generation, loop):
+            return None
+        existing = getattr(owner, "_discussion_lookup_scope", None)
+        if isinstance(existing, DiscussionLookupScope) and existing.current(client, account_id):
+            return existing
+        scope = DiscussionLookupScope(owner, client, account_id, generation, loop)
+        owner._discussion_lookup_scope = scope
+        return scope
+    except Exception:
+        return None  # Unknown ownership cannot authorize coalescing.
+
+
+async def discussion_group(client, item, *, lookup_scope=None, account_id="default"):
+    # The original direct route also snapshots these values before awaiting.
+    parent = item["comment_parent"]
+    expected_source = item.get("expected_source")
+    epoch = item.get("comments_epoch")
+    if (isinstance(lookup_scope, DiscussionLookupScope) and type(expected_source) is int
+            and expected_source > 0 and type(parent) is str and parent and parent == parent.strip()
+            and type(epoch) is str and epoch and epoch == epoch.strip() and epoch != "initial"):
+        return await lookup_scope.resolve(client, account_id, parent, expected_source, epoch)
+    # No reliable canonical identity/enrollment/owner, or a caller explicitly
+    # requires fresh reference/timeout verification: do the original lookup.
+    return await _discussion_group(client, parent, expected_source)
 
 
 async def resolve_thread(client, source, group_id, post):
@@ -121,8 +252,10 @@ async def resolve_thread(client, source, group_id, post):
     return group, roots[0].id
 
 
-async def transfer_comment(client, history, item, account_id, expected_group, mid):
-    source, group_id = await discussion_group(client, item)
+async def transfer_comment(client, history, item, account_id, expected_group, mid, *, lookup_scope=None):
+    source, group_id = await discussion_group(
+        client, item, **({"lookup_scope": lookup_scope, "account_id": account_id} if lookup_scope is not None else {}),
+    )
     if group_id != expected_group or source.id != item.get("source_peer"):
         raise ValueError("关联讨论组已变动，等待下次评论扫描")
     post = await finish_file_write(history.comment_parent_post, route_key(item, account_id, source.id),
@@ -228,7 +361,7 @@ async def _choose_thread(history, state, now, *, newest, cycle):
 
 
 async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit=20,
-                        account_id="default", stop_event=None, should_pause=None):
+                        account_id="default", stop_event=None, should_pause=None, lookup_scope=None):
     """Discover every original post and independently page its authorized replies."""
     def interrupted():
         return ((stop_event is not None and stop_event.is_set())
@@ -243,7 +376,9 @@ async def scan_comments(client, *, item, bind, types, slice_size=20, match_limit
         raise ValueError("评论扫描数量必须为正数")
     if interrupted():
         return paused()
-    source, group_id = await discussion_group(client, item)
+    source, group_id = await discussion_group(
+        client, item, **({"lookup_scope": lookup_scope, "account_id": account_id} if lookup_scope is not None else {}),
+    )
     if interrupted():
         return paused()
     bind(source.id, group_id)
