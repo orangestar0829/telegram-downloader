@@ -184,17 +184,22 @@ def test_statistics_trigger_rollback_is_not_fake_business_success(p):
     assert len(p.rows()) == 1 and not p.rows("download_event_intent")
 
 
-def test_missing_or_malformed_side_schema_does_not_hide_gap(p):
+def test_unknown_side_schema_disables_only_accounting_without_claiming_complete_coverage(p, caplog):
     with closing(sqlite3.connect(p.db)) as db, db:
         db.execute("CREATE TABLE download_event_intent (junk TEXT)")
     with closing(DownloadHistory(p.db)) as h:
+        assert not h._completion_accounting
         claim = p.claim(h)
         with h.publication_owner(p.token):
             p.step(h, claim)
             assert p.step(h, claim, link=True) == ("finished", (p.target, True))
-        assert h.contains(42, 1)
-    assert not p.rows() and {g["reason"] for g in p.rows("download_completion_gaps")} == {
-        "prepare_write_failed", "completion_write_failed"}
+        assert h.contains(42, 1) and not h.active_claims()
+    with closing(sqlite3.connect(p.db)) as db:
+        assert db.execute("PRAGMA table_info(download_event_intent)").fetchone()[1] == "junk"
+        assert db.execute("SELECT name FROM sqlite_master WHERE name IN "
+                          "('download_ledger_schema','download_completion_events','download_completion_gaps')").fetchall() == []
+    assert sum("phase=schema_init" in r.message for r in caplog.records) == 1
+    assert not any("phase=prepare" in r.message or "phase=completion" in r.message for r in caplog.records)
 
 
 def test_replacing_unconfirmed_prior_token_keeps_gap_same_token_reselection_is_not_a_gap(p):
