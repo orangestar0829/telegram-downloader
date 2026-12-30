@@ -22,6 +22,7 @@ import time
 from telethon import types as tl
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
+from tgdl.download_ledger import completion_source
 from tgdl.bot_rules import _BASENAME, LEGACY_PLUGIN_ID, RulesError, SavePath, kind_dir, safe_component
 from tgdl.cache_budget import CacheBusy, GIB, MIN_FREE_BYTES
 from tgdl.disk_probe import finish_file_write, read_disk, read_ssd
@@ -436,7 +437,7 @@ async def _fetch(client, bot, ticket, item):
 
 
 async def _one(client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress, *,
-               on_saved=None, freeze_name=None, volumes=None, progress_label="Bot"):
+               on_saved=None, freeze_name=None, volumes=None, progress_label="Bot", completion_label=None):
     account = ticket.account_id
     key = bot.id, item.message_id
     slot_key = (0, item.media_id)
@@ -507,6 +508,8 @@ async def _one(client, settings, ticket, bot, ledger, item, slots, check, progre
             client, message, dest, base, stats,
             skip_existing=False, retries=settings.media_retries,
             chunk_concurrency=settings.chunk_concurrency, history=ledger, peer_id=bot.id,
+            completion_context=completion_source(account, "bot", bot.id, completion_label,
+                                                bot_media_id=item.media_id),
             temp_download_dir=settings.temp_download_dir, on_progress=on_progress,
             on_saved=on_saved, refresh_message=refetch, progress_source=progress_label, manual_admission=admit, **claim,
         )
@@ -565,6 +568,7 @@ async def download_confirmed(client, settings, ticket, *, account_id, slots, can
                     client, settings, ticket, bot, ledger, item, slots, check, progress, on_progress,
                     on_saved=on_saved, freeze_name=freeze_name, volumes=volumes,
                     progress_label=batch.display if durable else "Bot",
+                    completion_label=batch.display if durable else getattr(bot, "first_name", None),
                 )
 
             await counts.run(

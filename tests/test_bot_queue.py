@@ -114,6 +114,10 @@ def test_explicit_subset_native_publish_and_restart_after_backup(session, tmp_pa
     assert relaunched.run(relaunched.ticket(_msg(99, 400))) == queue.DownloadReport(0, 1, 0, 0)
     assert relaunched.fetches == relaunched.transfers == []
     db, = (tmp_path / "state/bots/history").glob("downloads-*.sqlite3")
+    with closing(queue.sqlite3.connect(db)) as connection:
+        assert connection.execute("""SELECT account_id, source_kind, source_id, peer_id, message_id,
+            bot_media_id, saved_bytes, engine FROM download_completion_events""").fetchall() == [
+                ("a", "bot", 777, 777, 9, 400, 4, "native_direct")]
     for secret in (b"private-reference", b"private-caption", b"unsafe-name", b"unsafe-folder", b"secret-hash"):
         assert secret not in db.read_bytes()
 

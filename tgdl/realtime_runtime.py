@@ -17,6 +17,7 @@ from pathlib import Path
 from dataclasses import dataclass, field, replace
 
 from tgdl import preview_policy
+from tgdl.download_ledger import completion_source
 from tgdl.disk_probe import _volume as disk_volume_key
 from tgdl.disk_probe import (
     disk_volume_view, finish_file_write, ledger_step, prime_disk_volume, read_disk, read_ledger, read_owner_marker,
@@ -448,7 +449,8 @@ async def _owned_publication(ledger, token):
 
 async def publish_staged(ledger, job, account, kind, source, size, folder, suffix, *,
                          current, epoch=None, claim_token=None, on_commit=None, on_outcome=None,
-                         ssd_source=False, hold_revision=None, manual_link=False, claim_finalize=None):
+                         ssd_source=False, hold_revision=None, manual_link=False, claim_finalize=None,
+                         completion=None):
     """Serialize same-message finalization, never Telegram transfers or other DB writers."""
     from tgdl.downloader import DownloadLeaseLost, _publish_noclobber
 
@@ -501,6 +503,7 @@ async def publish_staged(ledger, job, account, kind, source, size, folder, suffi
                         pending_path=pending, candidate=candidate, recovered=recovered,
                         existing=existing, publish=publish_current, claim_token=claim_token,
                         defer_commit=True, inactive_intent=inactive_intent, hold_revision=hold_revision,
+                        completion=completion,
                     )
 
                 # If a manual heartbeat sees a lost lease, it waits only for this
@@ -616,7 +619,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
 
     ticket = slots.realtime_races.entry((job.peer_id, job.message_id), account)
 
-    async def publish(source, size, suffix, *, on_outcome):
+    async def publish(source, size, suffix, *, on_outcome, completion=None):
         await _await_push_durable(push, slots, watch, account, path)
 
         def require_current():
@@ -640,7 +643,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
                 ledger, job, account, kind_dir, staged, size, folder, suffix,
                 current=watch.current,
                 epoch=str(push.item.get("realtime_epoch") or ""), on_outcome=finish,
-                hold_revision=hold_revision,
+                hold_revision=hold_revision, completion=completion,
             )
 
         try:
@@ -696,6 +699,7 @@ async def transfer_push(push, *, ready, slots, client, account, path, root, flow
             skip_existing=False, retries=0, peer_id=job.peer_id, monitor_flow=flow,
             on_saved=saved, on_progress=progress, realtime_publish=publish, realtime_account=account,
             realtime_begin=begin_transport, realtime_ticket=ticket,
+            completion_context=completion_source(account, "realtime", job.peer_id, job.title),
         )
         if stats.media_retry_reason:
             if watch.current():

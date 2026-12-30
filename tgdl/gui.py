@@ -30,6 +30,7 @@ from pathlib import Path
 from telethon.errors import AuthKeyDuplicatedError, FloodPremiumWaitError, FloodWaitError, UnauthorizedError
 
 from tgdl import preview_policy
+from tgdl.download_ledger import completion_source
 from tgdl.disk_probe import finish_file_write
 from tgdl.accounts import AccountRegistry, DEFAULT_ACCOUNT
 from tgdl.account_context import current_account_id
@@ -2480,6 +2481,10 @@ class _App(LinkDownloadUI, ManualQueueUI):
                             retries=getattr(self, "_monitor_live_retries", retries),
                             chunk_concurrency=chunks, history=history,
                             peer_id=job.peer_id, account_id="default", claim_token=claim_token,
+                            completion_context=completion_source(
+                                "default", "comment" if is_comment else "realtime" if realtime else "scheduled",
+                                getattr(entity, "id", None) if is_comment else job.peer_id,
+                                getattr(entity, "title", None) or (None if is_comment else job.title)),
                             on_claim_committed=claim_committed,
                             **({"realtime_ticket": ticket} if ticket is not None else {}),
                             **({"realtime_begin": admission} if admission and admission.push is not None else {}),

@@ -9,6 +9,10 @@ if __name__ == "__main__":
         from tgdl.build_runtime import run_build_probe
 
         raise SystemExit(run_build_probe())
+    elif sys.argv[1:2] == ["ledger-export"]:
+        from tgdl.cli import main
+
+        main()
     else:
         from tgdl.gui import run_gui
 

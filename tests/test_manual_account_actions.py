@@ -309,6 +309,9 @@ def test_bulk_and_gallery_share_channel_success_but_not_private_group_ids(tmp_pa
         assert first.files[0].is_relative_to(tmp_path / "b")
         with closing(DownloadHistory(db)) as history:
             assert history.contains(entity.id, b.reply.id)
+            assert history._connection.execute("""SELECT account_id, source_kind, source_id, peer_id,
+                message_id, saved_bytes FROM download_completion_events""").fetchall() == [
+                    ("b", "manual", entity.id, entity.id, b.reply.id, 4)]
         second = await downloader.download_channel(
             a, target="@shared", download_dir=tmp_path / "a", types={"video"},
             account_id="default", gui_slots=slots, limit=None, since=None, until=None,
@@ -329,6 +332,10 @@ def test_bulk_and_gallery_share_channel_success_but_not_private_group_ids(tmp_pa
             assert result.saved == 1
             paths.append(result.files[0])
         assert paths[0] != paths[1] and all(p.read_bytes() == b"1234" for p in paths)
+        with closing(DownloadHistory(db)) as history:
+            assert sorted(history._connection.execute("""SELECT account_id, source_kind, source_id, saved_bytes
+                FROM download_completion_events""").fetchall()) == [
+                    ("b", "manual", b.group.id, 4), ("default", "manual", -44, 4)]
 
     asyncio.run(case())
 
