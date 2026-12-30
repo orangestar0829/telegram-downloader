@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -143,15 +144,11 @@ def _identity_size(identity: str, *, stable_only: bool) -> int | None:
         return None
 
 
-def initialize_publication_events(db: sqlite3.Connection) -> None:
-    """Installed in a savepoint of the existing journal's schema transaction."""
-    db.execute("""CREATE TABLE IF NOT EXISTS download_ledger_schema (
+_SCHEMA_DDL = {
+    "download_ledger_schema": """CREATE TABLE IF NOT EXISTS download_ledger_schema (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-        version INTEGER NOT NULL, initialized_ms INTEGER NOT NULL)""")
-    db.execute("INSERT OR IGNORE INTO download_ledger_schema VALUES (1, ?, ?)", (SCHEMA_VERSION, _now_ms()))
-    if db.execute("SELECT version FROM download_ledger_schema WHERE singleton=1").fetchone() != (SCHEMA_VERSION,):
-        raise ValueError("Unsupported download ledger schema")
-    db.execute("""CREATE TABLE IF NOT EXISTS download_event_intent (
+        version INTEGER NOT NULL, initialized_ms INTEGER NOT NULL)""",
+    "download_event_intent": """CREATE TABLE IF NOT EXISTS download_event_intent (
         publication_id TEXT PRIMARY KEY NOT NULL,
         run_id TEXT NOT NULL, account_id TEXT NOT NULL, account_label TEXT,
         source_kind TEXT NOT NULL, source_id INTEGER NOT NULL CHECK(typeof(source_id)='integer' AND source_id!=0),
@@ -164,8 +161,8 @@ def initialize_publication_events(db: sqlite3.Connection) -> None:
         resumed_payload_bytes INTEGER CHECK(resumed_payload_bytes IS NULL OR
             (typeof(resumed_payload_bytes)='integer' AND resumed_payload_bytes>=0
              AND resumed_payload_bytes<=saved_bytes)),
-        invalid INTEGER NOT NULL DEFAULT 0 CHECK(invalid IN (0,1)))""")
-    db.execute("""CREATE TABLE IF NOT EXISTS download_completion_events (
+        invalid INTEGER NOT NULL DEFAULT 0 CHECK(invalid IN (0,1)))""",
+    "download_completion_events": """CREATE TABLE IF NOT EXISTS download_completion_events (
         publication_id TEXT PRIMARY KEY NOT NULL,
         run_id TEXT NOT NULL, account_id TEXT NOT NULL, account_label TEXT,
         source_kind TEXT NOT NULL, source_id INTEGER NOT NULL CHECK(typeof(source_id)='integer' AND source_id!=0),
@@ -180,38 +177,258 @@ def initialize_publication_events(db: sqlite3.Connection) -> None:
              AND resumed_payload_bytes<=saved_bytes)),
         occurred_ms INTEGER CHECK(occurred_ms IS NULL OR (typeof(occurred_ms)='integer' AND occurred_ms>=0)),
         recorded_ms INTEGER NOT NULL CHECK(typeof(recorded_ms)='integer' AND recorded_ms>=0),
-        recorded_run_id TEXT NOT NULL)""")
-    db.execute("""CREATE INDEX IF NOT EXISTS download_events_occurred_idx
-        ON download_completion_events(occurred_ms)""")
-    db.execute("""CREATE INDEX IF NOT EXISTS download_events_run_idx
-        ON download_completion_events(run_id, occurred_ms)""")
-    db.execute("""CREATE TABLE IF NOT EXISTS download_completion_gaps (
+        recorded_run_id TEXT NOT NULL)""",
+    "download_events_occurred_idx": """CREATE INDEX IF NOT EXISTS download_events_occurred_idx
+        ON download_completion_events(occurred_ms)""",
+    "download_events_run_idx": """CREATE INDEX IF NOT EXISTS download_events_run_idx
+        ON download_completion_events(run_id, occurred_ms)""",
+    "download_completion_gaps": """CREATE TABLE IF NOT EXISTS download_completion_gaps (
         gap_id TEXT PRIMARY KEY NOT NULL, publication_id TEXT,
         reason TEXT NOT NULL, recorded_ms INTEGER NOT NULL,
         recorded_run_id TEXT NOT NULL, run_id TEXT, account_id TEXT,
-        source_kind TEXT, source_id INTEGER, peer_id INTEGER, message_id INTEGER)""")
-    db.execute("""CREATE INDEX IF NOT EXISTS download_gaps_recorded_idx
-        ON download_completion_gaps(recorded_ms)""")
+        source_kind TEXT, source_id INTEGER, peer_id INTEGER, message_id INTEGER)""",
+    "download_gaps_recorded_idx": """CREATE INDEX IF NOT EXISTS download_gaps_recorded_idx
+        ON download_completion_gaps(recorded_ms)""",
+}
+
+# Exact layout from the original pre-versioned preview, not an arbitrary
+# incomplete v1 journal. Its trigger must never follow a renamed side table.
+_LEGACY_DDL = {
+    "download_event_intent": """CREATE TABLE IF NOT EXISTS download_event_intent (
+        peer_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+        publication_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL, saved_bytes INTEGER NOT NULL CHECK(saved_bytes>0),
+        PRIMARY KEY (peer_id, message_id))""",
+    "download_completion_events": """CREATE TABLE IF NOT EXISTS download_completion_events (
+        publication_id TEXT PRIMARY KEY NOT NULL,
+        occurred_ms INTEGER,
+        run_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        peer_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        saved_bytes INTEGER NOT NULL CHECK(saved_bytes>0))""",
+    "download_event_retire_intent": """CREATE TRIGGER IF NOT EXISTS download_event_retire_intent
+        AFTER DELETE ON realtime_publication
+        BEGIN DELETE FROM download_event_intent
+        WHERE peer_id=OLD.peer_id AND message_id=OLD.message_id; END""",
+}
+_LEGACY_TABLES = ("download_event_intent", "download_completion_events")
+_LEGACY_ARCHIVES = tuple(name + "_legacy_v0" for name in _LEGACY_TABLES)
+_EVENT_INDEXES = ("download_events_occurred_idx", "download_events_run_idx")
+_MARKER = "download_ledger_schema"
+_GAP_OBJECTS = ("download_completion_gaps", "download_gaps_recorded_idx")
+_LEGACY_DDL.update({name: _SCHEMA_DDL[name] for name in _EVENT_INDEXES})
+_ARCHIVE_DDL = {archive: _LEGACY_DDL[table].replace(
+    "EXISTS " + table, "EXISTS " + archive, 1)
+    for table, archive in zip(_LEGACY_TABLES, _LEGACY_ARCHIVES)}
+
+# Check actual column order, affinity and primary-key position, as well as
+# the known CREATE statements (including constraints/defaults and ownership).
+_RECEIPT_COLUMNS = ("publication_id", "run_id", "account_id", "account_label",
+                    "source_kind", "source_id", "source_label", "peer_id", "message_id",
+                    "bot_media_id", "engine", "saved_bytes", "resumed_payload_bytes")
+_CURRENT_COLUMNS = {
+    _MARKER: (("singleton", "version", "initialized_ms"), ("singleton",)),
+    "download_event_intent": ((*_RECEIPT_COLUMNS, "invalid"), ("publication_id",)),
+    "download_completion_events": ((*_RECEIPT_COLUMNS, "occurred_ms", "recorded_ms", "recorded_run_id"),
+                                   ("publication_id",)),
+    "download_completion_gaps": (("gap_id", "publication_id", "reason", "recorded_ms",
+                                  "recorded_run_id", "run_id", "account_id", "source_kind",
+                                  "source_id", "peer_id", "message_id"), ("gap_id",)),
+}
+_LEGACY_COLUMNS = {
+    "download_event_intent": (("peer_id", "message_id", "publication_id", "run_id",
+                               "source_kind", "saved_bytes"), ("peer_id", "message_id")),
+    "download_completion_events": (("publication_id", "occurred_ms", "run_id", "account_id",
+                                    "source_kind", "peer_id", "message_id", "saved_bytes"), ("publication_id",)),
+}
+_ARCHIVE_COLUMNS = {archive: _LEGACY_COLUMNS[table]
+                    for table, archive in zip(_LEGACY_TABLES, _LEGACY_ARCHIVES)}
+_INTEGER_COLUMNS = frozenset(("singleton", "version", "initialized_ms", "invalid", "source_id",
+                              "peer_id", "message_id", "bot_media_id", "saved_bytes",
+                              "resumed_payload_bytes", "occurred_ms", "recorded_ms"))
+_KNOWN_OBJECTS = tuple(dict.fromkeys((*_SCHEMA_DDL, *_LEGACY_DDL, *_LEGACY_ARCHIVES)))
 
 
-_FIELDS = ("publication_id, run_id, account_id, account_label, source_kind, source_id, source_label, "
-           "peer_id, message_id, bot_media_id, engine, saved_bytes, resumed_payload_bytes")
+class _SchemaError(ValueError):
+    """Fixed diagnostic category, no content derived from user records."""
 
 
-def accounting_schema_current(db: sqlite3.Connection) -> bool:
-    """A live old handle must not write a newly upgraded journal."""
+def _schema_catalog(db: sqlite3.Connection) -> dict:
+    return {name.casefold(): (kind, owner, sql) for kind, name, owner, sql in db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name COLLATE NOCASE IN ("
+        + ",".join("?" for _ in _KNOWN_OBJECTS) + ")", _KNOWN_OBJECTS)}
+
+
+def _canonical_ddl(sql):
+    # Ignore only SQLite's formatting differences. Preserve quoted string
+    # literals exactly (e.g. the CHECK constraints); quotes around a renamed
+    # identifier are the one identifier spelling SQLite itself introduces.
+    if not isinstance(sql, str):
+        return None
+    tokens = re.findall(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|[^\s]""", sql)
+    tokens = [part if part.startswith("'") else part.strip('"').casefold() for part in tokens]
+    if tokens[2:5] == ["if", "not", "exists"]:
+        del tokens[2:5]
+    if tokens and tokens[-1] == ";":
+        tokens.pop()
+    return tuple(tokens)
+
+
+def _matches(db, catalog, ddl, columns) -> bool:
+    for name, expected in ddl.items():
+        row = catalog.get(name)
+        if row is None or _canonical_ddl(row[2]) != _canonical_ddl(expected):
+            return False
+        if name in columns:
+            names, pk = columns[name]
+            if row[:2] != ("table", name):
+                return False
+            shape = tuple((r[1], r[2].upper(), r[5]) for r in db.execute(f'PRAGMA table_info("{name}")'))
+            expected_shape = tuple((field, "INTEGER" if field in _INTEGER_COLUMNS else "TEXT",
+                                    pk.index(field) + 1 if field in pk else 0) for field in names)
+            if shape != expected_shape:
+                return False
+        elif name in _EVENT_INDEXES and row[:2] != ("index", "download_completion_events"):
+            return False
+        elif name == "download_gaps_recorded_idx" and row[:2] != ("index", "download_completion_gaps"):
+            return False
+        elif name == "download_event_retire_intent" and row[:2] != ("trigger", "realtime_publication"):
+            return False
+    return True
+
+
+def _marker_current(db) -> bool:
+    rows = db.execute("SELECT singleton,version,initialized_ms FROM download_ledger_schema LIMIT 2").fetchall()
+    return (len(rows) == 1 and rows[0][:2] == (1, SCHEMA_VERSION)
+            and all(type(value) is int for value in rows[0]) and _integer(rows[0][2]))
+
+
+def _archive_valid(db, catalog) -> bool:
+    present = set(_LEGACY_ARCHIVES).intersection(catalog)
+    return not present or _matches(db, catalog, _ARCHIVE_DDL, _ARCHIVE_COLUMNS)
+
+
+def _current_layout(db, catalog) -> bool:
+    return ("download_event_retire_intent" not in catalog
+            and _matches(db, catalog, _SCHEMA_DDL, _CURRENT_COLUMNS)
+            and _archive_valid(db, catalog))
+
+
+def legacy_archive_counts(db) -> dict | None:
+    """Read-only archive metadata; old rows lack the v1 receipt contract."""
+    catalog = _schema_catalog(db)
+    if not set(_LEGACY_ARCHIVES).intersection(catalog):
+        return None
+    if not _archive_valid(db, catalog):
+        return {"status": "schema_incompatible"}
+    return {"status": "archived_v0",
+            "intent_count": db.execute("SELECT COUNT(*) FROM download_event_intent_legacy_v0").fetchone()[0],
+            "event_count": db.execute("SELECT COUNT(*) FROM download_completion_events_legacy_v0").fetchone()[0],
+            "scope": "all archived rows, excluded from v1 totals"}
+
+
+def _migrate_known_legacy(db, catalog) -> None:
+    if set(_LEGACY_ARCHIVES).intersection(catalog):
+        raise _SchemaError("archive_collision")
+    # The old preview has either no marker/gap tables, or the precise hybrid
+    # created by the faulty v1 initialization. Preserve already recorded gaps.
+    new_objects = {_MARKER, *_GAP_OBJECTS} & set(catalog)
+    if new_objects and (new_objects != {_MARKER, *_GAP_OBJECTS}
+                        or not _matches(db, catalog, {name: _SCHEMA_DDL[name] for name in new_objects},
+                                        _CURRENT_COLUMNS)
+                        or not _marker_current(db)):
+        raise _SchemaError("schema_incompatible")
+    if not _matches(db, catalog, _LEGACY_DDL, _LEGACY_COLUMNS):
+        raise _SchemaError("schema_incompatible")
+
+    # ALTER TABLE may rewrite dependent definitions. Refuse unknown objects
+    # referencing either legacy table rather than changing any business SQL.
+    for kind, name, owner, sql in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"):
+        if name not in _LEGACY_DDL and name not in _SCHEMA_DDL and (
+                owner in (*_LEGACY_TABLES, _MARKER, *_LEGACY_ARCHIVES) or re.search(
+                    r"\b(?:download_event_intent|download_completion_events|download_ledger_schema|"
+                    r"download_event_intent_legacy_v0|download_completion_events_legacy_v0)\b",
+                    sql, re.IGNORECASE)):
+            raise _SchemaError("schema_dependency_conflict")
+    db.execute("DROP TRIGGER download_event_retire_intent")
+    for name in _EVENT_INDEXES:
+        db.execute(f"DROP INDEX {name}")
+    for table, archive in zip(_LEGACY_TABLES, _LEGACY_ARCHIVES):
+        db.execute(f"ALTER TABLE {table} RENAME TO {archive}")
+    for name, ddl in _SCHEMA_DDL.items():
+        if name not in new_objects:
+            db.execute(ddl)
+    if not _current_layout(db, _schema_catalog(db)):
+        raise _SchemaError("schema_incompatible")
+    # A polluted marker was not proof of working v1 coverage; replace only its
+    # support-start time after the full new structure has been verified.
+    if _MARKER in new_objects:
+        db.execute("UPDATE download_ledger_schema SET initialized_ms=? WHERE singleton=1", (_now_ms(),))
+    else:
+        db.execute("INSERT INTO download_ledger_schema VALUES (1, ?, ?)", (SCHEMA_VERSION, _now_ms()))
+    if not _marker_current(db):
+        raise _SchemaError("schema_incompatible")
+
+
+def initialize_publication_events(db: sqlite3.Connection) -> None:
+    """Verify or migrate only the known layout in the existing savepoint."""
+    catalog = _schema_catalog(db)
+    if not catalog:
+        for ddl in _SCHEMA_DDL.values():
+            db.execute(ddl)
+        if not _current_layout(db, _schema_catalog(db)):
+            raise _SchemaError("schema_incompatible")
+        db.execute("INSERT INTO download_ledger_schema VALUES (1, ?, ?)", (SCHEMA_VERSION, _now_ms()))
+        if not _marker_current(db):
+            raise _SchemaError("schema_incompatible")
+        return
+    if _MARKER in catalog:
+        if not _matches(db, catalog, {_MARKER: _SCHEMA_DDL[_MARKER]}, _CURRENT_COLUMNS):
+            raise _SchemaError("schema_incompatible")
+        if not _marker_current(db):
+            raise _SchemaError("schema_unsupported")
+        if _current_layout(db, catalog):
+            return
+    # Nothing outside the exact old pair is ever renamed or recreated.
+    _migrate_known_legacy(db, catalog)
+
+
+_FIELDS = ", ".join(_RECEIPT_COLUMNS)
+
+
+def accounting_schema_current(db: sqlite3.Connection, previous_cookie: int | None) -> int | None:
+    """Recheck the marker each transaction, full layout on actual schema DDL."""
     try:
-        valid = db.execute("SELECT version FROM download_ledger_schema WHERE singleton=1").fetchone() == (SCHEMA_VERSION,)
-    except sqlite3.Error:
+        cookie = db.execute("PRAGMA schema_version").fetchone()[0]
+        valid = ((cookie == previous_cookie or _current_layout(db, _schema_catalog(db)))
+                 and _marker_current(db))
+    except sqlite3.Error as exc:
         if not db.in_transaction:
             raise
-        valid = False
+        _LOG.warning("[下载流水] 统计结构或版本不可核实；已停止本连接统计写入 (phase=schema_check, %s)",
+                     _failure_details(exc))
+        return None
     if not valid:
-        _LOG.warning("[下载流水] 统计版本不可核实；已停止本连接统计写入")
-    return valid
+        _LOG.warning("[下载流水] 统计结构或版本不可核实；已停止本连接统计写入 (phase=schema_check, schema=not_current)")
+    return cookie if valid else None
 
 
-def accounting_write(db: sqlite3.Connection, work) -> bool:
+def _failure_details(exc) -> str:
+    # Only SQLite's fixed error name/code or an allowlisted schema category.
+    name = getattr(exc, "sqlite_errorname", None)
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(name, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]+", name) and type(code) is int:
+        return f"{type(exc).__name__}, {name}/{code}"
+    if isinstance(exc, _SchemaError) and exc.args[0] in {
+            "schema_incompatible", "schema_unsupported", "archive_collision", "schema_dependency_conflict"}:
+        return f"schema={exc.args[0]}"
+    return type(exc).__name__
+
+
+def accounting_write(db: sqlite3.Connection, work, *, phase: str) -> bool:
     """Fail open for optional accounting, never for the actual business transaction.
 
     A fatal SQLite error that rolled back the outer transaction, or an
@@ -224,7 +441,7 @@ def accounting_write(db: sqlite3.Connection, work) -> bool:
     except sqlite3.Error as exc:
         if not db.in_transaction:
             raise
-        _LOG.warning("[下载流水] 统计写入不可用；覆盖不完整 (%s)", type(exc).__name__)
+        _LOG.warning("[下载流水] 统计写入不可用；覆盖不完整 (phase=%s, %s)", phase, _failure_details(exc))
         return False
     try:
         work()
@@ -233,13 +450,13 @@ def accounting_write(db: sqlite3.Connection, work) -> bool:
             raise
         db.execute("ROLLBACK TO download_accounting")
         db.execute("RELEASE download_accounting")
-        _LOG.warning("[下载流水] 统计记录未写入；覆盖不完整 (%s)", type(exc).__name__)
+        _LOG.warning("[下载流水] 统计记录未写入；覆盖不完整 (phase=%s, %s)", phase, _failure_details(exc))
         return False
     db.execute("RELEASE download_accounting")
     return True
 
 
-def accounting_confirmed(db, work) -> bool:
+def accounting_confirmed(db, work, *, phase: str) -> bool:
     """Both the savepoint and the actual event/gap acknowledgement must succeed."""
     confirmed = False
 
@@ -247,7 +464,7 @@ def accounting_confirmed(db, work) -> bool:
         nonlocal confirmed
         confirmed = work()
 
-    return accounting_write(db, write) and confirmed
+    return accounting_write(db, write, phase=phase) and confirmed
 
 
 def _intent(db, token):
@@ -393,7 +610,7 @@ def failed_publication_accounting(db, reason, peer, mid, token, account, *, prep
             except (ValueError, TypeError, OverflowError):
                 pass  # Keep only what this failed attempt actually established.
         recorded = record_gap(db, reason, token, peer, mid, account, row=row, current=preparing)
-    return accounting_write(db, write) and recorded
+    return accounting_write(db, write, phase="record_gap") and recorded
 
 
 def retire_publication_event(db, token) -> None:
